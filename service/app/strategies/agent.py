@@ -107,6 +107,104 @@ def _column_bands(ink: np.ndarray, cx0: int, cx1: int, H: int) -> list[list[int]
     return out
 
 
+def _detect_figure_boxes(ink: np.ndarray, W: int, H: int) -> list[list[int]]:
+    """Find tall, wide ink components (floating geometry figures) that can bridge text rows."""
+    try:
+        import cv2
+    except Exception:
+        return []
+    n, _labels, stats, _cent = cv2.connectedComponentsWithStats(ink.astype(np.uint8), 8)
+    min_h = max(60, int(H * 0.03))
+    boxes: list[list[int]] = []
+    for i in range(1, n):
+        x, y, w, h, area = stats[i]
+        # Only right-margin floating figures (e.g. geometry sketches beside text rows);
+        # large formulas in the body are not figures and must not be split out.
+        if h < min_h or w < 45 or w > W * 0.35 or x < W * 0.70 or area < 250:
+            continue
+        # include nearby axis labels / small detached parts of the same figure
+        ex0, ey0 = max(0, int(x) - 55), max(0, int(y) - 25)
+        ex1, ey1 = min(W, int(x + w) + 65), min(H, int(y + h) + 30)
+        reg = ink[ey0:ey1, ex0:ex1]
+        ys, xs = np.where(reg)
+        if len(xs):
+            boxes.append([ex0 + int(xs.min()), ey0 + int(ys.min()),
+                          ex0 + int(xs.max()) + 1, ey0 + int(ys.max()) + 1])
+    # merge overlapping figure boxes
+    merged: list[list[int]] = []
+    for b in sorted(boxes, key=lambda t: (t[1], t[0])):
+        placed = False
+        for m in merged:
+            if not (b[2] < m[0] - 8 or b[0] > m[2] + 8 or b[3] < m[1] - 8 or b[1] > m[3] + 8):
+                m[0], m[1] = min(m[0], b[0]), min(m[1], b[1])
+                m[2], m[3] = max(m[2], b[2]), max(m[3], b[3])
+                placed = True
+                break
+        if not placed:
+            merged.append(b[:])
+    return merged
+
+
+def _split_figure_bridged_bands(ink: np.ndarray, bands: list[list[int]], w: int,
+                                 figures: list[list[int]], H: int) -> list[list[int]]:
+    """Split a merged band (e.g. option line + next question bridged by a right-side figure)
+    into text-row bands using only text ink; figure pixels are handled separately."""
+    if not figures or not bands:
+        return bands
+    heights = sorted(b[1] - b[0] for b in bands)
+    med = heights[len(heights) // 2] if heights else 30
+    out: list[list[int]] = []
+    gap = max(4, int(round(H * 0.002)))
+    for b in bands:
+        y0, y1 = b[0], b[1]
+        ov = False
+        for fx0, fy0, fx1, fy1 in figures:
+            oy = min(y1, fy1) - max(y0, fy0)
+            if oy > 0 and (y1 - y0) > max(70, med * 2.2) and oy >= 0.5 * min(y1 - y0, fy1 - fy0):
+                ov = True
+                break
+        if not ov:
+            out.append(b)
+            continue
+        mask = ink.copy()
+        for fx0, fy0, fx1, fy1 in figures:
+            mask[max(0, fy0):min(H, fy1), max(0, fx0):min(w, fx1)] = False
+        sub = mask[y0:y1, :]
+        ys = np.where(sub.any(axis=1))[0]
+        if not len(ys):
+            out.append(b)
+            continue
+        st = prev = int(ys[0])
+        runs: list[tuple[int, int]] = []
+        for y in list(ys[1:]) + [None]:
+            if y is not None and int(y) - prev < gap:
+                prev = int(y)
+                continue
+            if prev - st + 1 >= 4:
+                runs.append((y0 + st, y0 + prev + 1))
+            if y is not None:
+                st = prev = int(y)
+        if len(runs) <= 1:
+            # no textual rows separated inside this band; keep original
+            if not runs:
+                out.append(b)
+            else:
+                t0, t1 = runs[0]
+                reg = sub[t0 - y0:t1 - y0]
+                xs = np.where(reg.any(axis=0))[0]
+                if len(xs):
+                    out.append([t0, t1, int(xs.min()), int(xs.max()) + 1])
+                else:
+                    out.append(b)
+            continue
+        for t0, t1 in runs:
+            reg = sub[t0 - y0:t1 - y0]
+            xs = np.where(reg.any(axis=0))[0]
+            if len(xs):
+                out.append([t0, t1, int(xs.min()), int(xs.max()) + 1])
+    return out
+
+
 def _build_band_guides(im: Image.Image, page_no: int, col_data: list[dict[str, Any]],
                        out_dir: Path) -> list[Path]:
     """For dense/multi-column pages: one readable strip per ink band with a big label."""
@@ -150,8 +248,13 @@ def _prepare_page(page_path: Path, page_no: int, out_path: Path) -> dict[str, An
     multi = len(cols) > 1
     col_data: list[dict[str, Any]] = []
     min_center_gap = 999.0
+    figures: list[list[int]] = []
+    if not multi:
+        figures = _detect_figure_boxes(ink, W, H)
     for ci, (cx0, cx1) in enumerate(cols):
         bands = _column_bands(ink, cx0, cx1, H)
+        if not multi and figures:
+            bands = _split_figure_bridged_bands(ink, bands, W, figures, H)
         col_data.append({"col": ci, "x": [cx0, cx1], "bands": bands})
         centers = [(b[0] + b[1]) / 2 for b in bands]
         for a, b in zip(centers, centers[1:]):
@@ -182,7 +285,7 @@ def _prepare_page(page_path: Path, page_no: int, out_path: Path) -> dict[str, An
         guides = _build_band_guides(im, page_no, col_data, out_path.parent)
     prep = {"page": page_no, "width": W, "height": H, "multi": multi,
             "columns": col_data, "annotated": out_path, "original": page_path,
-            "guides": guides, "use_guides": use_guides}
+            "guides": guides, "use_guides": use_guides, "figures": figures}
     prep["call_images"] = ([page_path] + guides) if use_guides else [out_path]
     return prep
 
@@ -362,6 +465,39 @@ def _fragment_bbox(frag: dict[str, Any], prep: dict[str, Any]) -> dict[str, Any]
     return {"page": pi, "col": col, "bbox_px": [int(x0), int(y0), int(x1), int(y1)], "bbox": [int(x0), int(y0), int(x1), int(y1)]}
 
 
+def _attach_figures(fb: dict[str, Any], prep: dict[str, Any]) -> list[dict[str, Any]]:
+    """Attach a floating figure to the question whose text bands it overlaps; keep it as
+    its own rectangle so neighbouring option lines are never pulled into the crop."""
+    if prep.get("multi") or not prep.get("figures"):
+        return []
+    pi = prep["page"]
+    qy0, qy1 = fb["bbox_px"][1], fb["bbox_px"][3]
+    qh = max(1, qy1 - qy0)
+    out: list[dict[str, Any]] = []
+    for fx0, fy0, fx1, fy1 in prep["figures"]:
+        oy = min(qy1, fy1) - max(qy0, fy0)
+        if oy <= 0:
+            continue
+        fh = max(1, fy1 - fy0)
+        if oy / max(1, min(qh, fh)) >= 0.30:
+            box = [int(fx0), int(fy0), int(fx1), int(fy1)]
+            out.append({"page": pi, "col": fb.get("col"), "bbox_px": box[:], "bbox": box[:],
+                        "source": "figure"})
+    return out
+
+
+def _dedupe_frags(frags: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen = set()
+    out = []
+    for f in frags:
+        key = (f.get("page"), tuple(f.get("bbox_px") or []))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(f)
+    return out
+
+
 def _apply_blocks(all_blocks: list[dict[str, Any]], preps_by_page: dict[int, dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Convert agent blocks to questions. Returns (questions, rejected_notes)."""
     questions: list[dict[str, Any]] = []
@@ -381,11 +517,13 @@ def _apply_blocks(all_blocks: list[dict[str, Any]], preps_by_page: dict[int, dic
                 fb = _fragment_bbox(f, prep)
                 if fb:
                     frags.append(fb)
+                    frags.extend(_attach_figures(fb, prep))
+            frags = _dedupe_frags(frags)
             if not frags:
                 continue
             if kind == "continuation":
                 if last is not None:
-                    last["fragments"].extend(frags)
+                    last["fragments"] = _dedupe_frags(last["fragments"] + frags)
                 else:
                     rejected.append(f"p{pi}: continuation without previous question")
             elif kind == "question":
