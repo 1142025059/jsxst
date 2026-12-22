@@ -1,0 +1,555 @@
+"""Agent-style vision extraction strategy.
+
+This mirrors the pure-agent experiment: no OCR, no reference annotations, only the
+original page images plus a local Python "tool" that computes ink projection bands
+and draws band indices on a copy of each page. A deepseek-flash vision agent then
+classifies each page's content blocks (questions / section headers / continuation /
+other) and selects ink-band ranges. The local side only converts the agent's chosen
+bands into pixel bboxes and crops the pages; it never deletes or paints content.
+"""
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import os
+import re
+import shutil
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from ..config import DATA_DIR, ensure_runtime_env, get_env
+from .common import (
+    StrategyError,
+    StrategyResult,
+    deepseek_cost_cny,
+    make_usage,
+    token_counts,
+)
+
+DEEPSEEK_HOST = "api.deepseek.com"
+DEEPSEEK_MODEL = "deepseek-flash"
+MARGIN_PX = 72
+
+
+def _font(size: int = 18):
+    for path in (r"C:\Windows\Fonts\arial.ttf", r"C:\Windows\Fonts\msyh.ttc", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def _detect_columns(ink: np.ndarray, W: int) -> list[tuple[int, int]]:
+    """Detect vertical-text columns separated by a full-height blank gutter."""
+    col_has = ink.any(axis=0)
+    runs: list[list[int]] = []
+    st = None
+    for x, v in enumerate(col_has):
+        if v and st is None:
+            st = x
+        elif not v and st is not None:
+            runs.append([st, x - 1])
+            st = None
+    if st is not None:
+        runs.append([st, W - 1])
+    if not runs:
+        return [(0, W)]
+    merged: list[list[int]] = [runs[0][:]]
+    min_gap = max(28, int(W * 0.018))
+    for r in runs[1:]:
+        if r[0] - merged[-1][1] - 1 < min_gap:
+            merged[-1][1] = r[1]
+        else:
+            merged.append(r[:])
+    if len(merged) < 2:
+        return [(0, W)]
+    if any((r[1] - r[0] + 1) < W * 0.16 for r in merged):
+        return [(0, W)]
+    cuts = [0]
+    for a, b in zip(merged, merged[1:]):
+        cuts.append((a[1] + b[0]) // 2)
+    cuts.append(W)
+    return [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1)]
+
+
+def _column_bands(ink: np.ndarray, cx0: int, cx1: int) -> list[list[int]]:
+    sub = ink[:, cx0:cx1]
+    row = sub.sum(axis=1)
+    ys = np.where(row > 0)[0]
+    out: list[list[int]] = []
+    if not len(ys):
+        return out
+    st = int(ys[0])
+    prev = int(ys[0])
+    for y in list(ys[1:]) + [None]:
+        if y is not None and int(y) - prev < 10:
+            prev = int(y)
+            continue
+        if prev - st + 1 >= 4:
+            band_ink = sub[st:prev + 1]
+            xs = np.where(band_ink.any(axis=0))[0]
+            if len(xs):
+                out.append([st, prev + 1, int(xs.min()) + cx0, int(xs.max()) + 1 + cx0])
+        if y is not None:
+            st = int(y)
+            prev = int(y)
+    return out
+
+
+def _prepare_page(page_path: Path, page_no: int, out_path: Path) -> dict[str, Any]:
+    im = Image.open(page_path).convert("RGB")
+    W, H = im.size
+    ink = np.array(im.convert("L")) < 200
+    cols = _detect_columns(ink, W)
+    multi = len(cols) > 1
+    col_data: list[dict[str, Any]] = []
+    for ci, (cx0, cx1) in enumerate(cols):
+        bands = _column_bands(ink, cx0, cx1)
+        col_data.append({"col": ci, "x": [cx0, cx1], "bands": bands})
+
+    # Annotate a copy with a left margin so band labels never cover page content.
+    canvas = Image.new("RGB", (W + MARGIN_PX, H), "white")
+    canvas.paste(im, (MARGIN_PX, 0))
+    dr = ImageDraw.Draw(canvas)
+    font = _font(18)
+    for cd in col_data:
+        ci = cd["col"]
+        for bi, b in enumerate(cd["bands"]):
+            cy = (b[0] + b[1]) // 2
+            label = f"c{ci}b{bi}" if multi else f"b{bi}"
+            dr.line([(MARGIN_PX - 18, cy), (MARGIN_PX, cy)], fill=(230, 30, 30), width=3)
+            dr.text((3, cy - 10), label, fill=(210, 0, 0), font=font)
+            dr.line([(MARGIN_PX + cd["x"][0], b[0]), (MARGIN_PX + cd["x"][1] - 1, b[0])],
+                    fill=(120, 190, 255), width=1)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_path, "JPEG", quality=90)
+    return {"page": page_no, "width": W, "height": H, "multi": multi,
+            "columns": col_data, "annotated": out_path}
+
+
+def _bands_text(prep: dict[str, Any]) -> str:
+    multi = prep["multi"]
+    parts: list[str] = []
+    for cd in prep["columns"]:
+        lines = []
+        for bi, b in enumerate(cd["bands"]):
+            label = f"c{cd['col']}b{bi}" if multi else f"b{bi}"
+            lines.append(f"  {label}: y[{b[0]},{b[1]}] x[{b[2]},{b[3]}]")
+        if not lines:
+            continue
+        header = f"Column {cd['col']} (x {cd['x'][0]}..{cd['x'][1]}):" if multi else "墨迹带 [y0,y1,x0,x1]:"
+        parts.append(header + "\n" + "\n".join(lines))
+    return "\n".join(parts)
+
+
+def _page_prompt(prep: dict[str, Any]) -> str:
+    pi = prep["page"]
+    multi = prep["multi"]
+    if multi:
+        layout_hint = (
+            "本页检测到多栏：墨迹带按列编号为 c{列号}b{带号}（例如 c0b0、c1b2）。"
+            "每个 fragment 必须填写 col（列号，从 0 开始）以及该列内的 band_start/band_end。"
+        )
+        frag_example = f'{{"page":{pi},"col":0,"band_start":0,"band_end":0,"x0":0,"x1":0}}'
+    else:
+        layout_hint = "本页为单栏：墨迹带编号 b0,b1,...；fragment 的 col 固定为 0。"
+        frag_example = f'{{"page":{pi},"col":0,"band_start":0,"band_end":0,"x0":0,"x1":0}}'
+    return f"""你是试卷题目切分 Agent。附件是第 {pi} 页原图（页面尺寸 {prep['width']}x{prep['height']}）。图片左侧 {MARGIN_PX}px 是白色标注边距，上面用红色刻度标出了墨迹带编号；原图内容未被遮挡。{layout_hint}
+请按从上到下的阅读顺序，把本页划分为若干连续内容块并分类：
+- kind="question"：一道以印刷题号开头的题目（包含它的题干/选项/小问/配图，直到下一题或下一个大题标题前）；printed_number 填图上印刷的题号（如 "1"）；summary 用一句中文简述该题。
+- kind="continuation"：本页顶部承接上一页未结束题目的续片（没有印刷题号，例如上一题的剩余选项/配图/小问）；没有则不要输出。
+- kind="section_header"：大题标题及其说明（例如“一、单选题…”“二、多选题…”“三、填空题…”“四、解答题…”）。
+- kind="other"：页眉、页脚、页码、考生须知、空白等。
+用墨迹带编号表示 y 范围：band_start 到 band_end（含端点）。要求：
+1. 大题标题不是题目，不能归入任何 question；每道题必须包含它第一行到最后一行所在的全部墨迹带，不能漏带或错带；
+2. 题号按图上实际印刷数字填写，不要自行重编号；
+3. 跨栏题目在同一题的 fragments 里放多个片段；本页顶部承接上一页的续片用 kind="continuation"；
+4. x0/x1 用原图像素 x 坐标，尽量包住该块内容；y 由你选择的墨迹带边界精确决定。
+{_bands_text(prep)}
+
+只输出严格 JSON：{{"blocks":[{{"kind":"question|section_header|continuation|other","printed_number":"","fragments":[{frag_example}],"summary":""}}]}}，不要 Markdown。"""
+
+
+def _repair_prompt(preps: list[dict[str, Any]], current: list[dict[str, Any]], issue: str) -> str:
+    tables = []
+    for prep in preps:
+        tables.append(f"=== Page {prep['page']} (size {prep['width']}x{prep['height']}) ===\n{_bands_text(prep)}")
+    return f"""你是试卷切分 Agent，进入自检修正轮。下面附上每页的带墨迹带编号原图、每页墨迹带表，以及一轮提取结果。
+一轮结果存在问题：{issue}
+请检查并修正：大题标题是否被误当成题目、是否漏题/重复题号/跳号、跨页续片是否归入上一题、每道题的 band_start/band_end 是否覆盖该题全部墨迹带。
+只输出严格 JSON：{{"pages":[{{"page":1,"blocks":[{{"kind":"question|section_header|continuation|other","printed_number":"","fragments":[{{"page":1,"col":0,"band_start":0,"band_end":0,"x0":0,"x1":0}}],"summary":""}}]}}]}}，不要 Markdown。
+--- 墨迹带表 ---
+{chr(10).join(tables)}
+--- 一轮结果 ---
+{json.dumps({"questions": current}, ensure_ascii=False)}"""
+
+
+def _call_agent(content_blocks: list[dict[str, Any]], max_tokens: int = 4096) -> dict[str, Any]:
+    """Call deepseek-flash with up to 2 attempts; return parsed JSON + summed usage."""
+    key = get_env("DEEPSEEK_API_KEY")
+    if not key:
+        raise StrategyError("缺少 DEEPSEEK_API_KEY，无法运行 Agent 策略")
+    body = {
+        "model": DEEPSEEK_MODEL,
+        "messages": [{"role": "user", "content": content_blocks}],
+        "temperature": 0,
+        "max_tokens": max_tokens,
+        "stream": False,
+        "thinking": {"type": "disabled"},
+        "response_format": {"type": "json_object"},
+    }
+    payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    usage_all: dict[str, Any] = {}
+    errors: list[str] = []
+    calls = 0
+    seconds = 0.0
+    reported_models: set[str] = set()
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        t0 = time.perf_counter()
+        calls += 1
+        conn = None
+        try:
+            conn = http.client.HTTPSConnection(DEEPSEEK_HOST, timeout=240)
+            conn.request("POST", "/chat/completions", payload, {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + key,
+            })
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", "replace")
+            elapsed = time.perf_counter() - t0
+            seconds += elapsed
+            try:
+                data = json.loads(raw)
+            except Exception:
+                data = {}
+            if resp.status != 200:
+                err = (data.get("error") or {}).get("message") if isinstance(data, dict) else ""
+                raise RuntimeError(f"HTTP {resp.status}: {err or raw[:200]}")
+            usage = data.get("usage") or {}
+            for k, v in usage.items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    usage_all[k] = int(usage_all.get(k, 0)) + int(v)
+            if data.get("model"):
+                reported_models.add(str(data.get("model")))
+            choice = (data.get("choices") or [{}])[0]
+            msg = choice.get("message") or {}
+            txt = (msg.get("content") or "").strip()
+            if not txt:
+                raise RuntimeError(f"empty content (finish={choice.get('finish_reason')})")
+            txt = re.sub(r"^```(?:json)?\s*", "", txt)
+            txt = re.sub(r"\s*```$", "", txt)
+            parsed = json.loads(txt)
+            return {
+                "json": parsed, "usage": usage_all, "calls": calls,
+                "seconds": seconds, "errors": errors,
+                "reported_models": sorted(reported_models),
+            }
+        except Exception as exc:
+            last_exc = exc
+            errors.append(f"{type(exc).__name__}: {exc}")
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            if attempt == 0:
+                time.sleep(1.0)
+    raise StrategyError(f"Agent LLM 调用失败: {last_exc}", []) from last_exc
+
+
+def _fragment_bbox(frag: dict[str, Any], prep: dict[str, Any]) -> dict[str, Any] | None:
+    pi = prep["page"]
+    W, H = prep["width"], prep["height"]
+    try:
+        col = int(frag.get("col", 0) or 0)
+    except Exception:
+        col = 0
+    if col < 0 or col >= len(prep["columns"]):
+        col = 0
+    cd = prep["columns"][col]
+    bands = cd["bands"]
+    if not bands:
+        return None
+    try:
+        s = int(frag.get("band_start"))
+        e = int(frag.get("band_end"))
+    except Exception:
+        return None
+    s = max(0, min(len(bands) - 1, s))
+    e = max(s, min(len(bands) - 1, e))
+    y0 = bands[s][0]
+    y1 = bands[e][1]
+    x0 = frag.get("x0")
+    x1 = frag.get("x1")
+    try:
+        x0 = int(x0) if x0 is not None else min(bands[j][2] for j in range(s, e + 1))
+        x1 = int(x1) if x1 is not None else max(bands[j][3] for j in range(s, e + 1))
+    except Exception:
+        x0 = min(bands[j][2] for j in range(s, e + 1))
+        x1 = max(bands[j][3] for j in range(s, e + 1))
+    x0 = max(0, min(W - 1, x0))
+    x1 = max(x0 + 1, min(W, x1))
+    return {"page": pi, "col": col, "bbox_px": [int(x0), int(y0), int(x1), int(y1)], "bbox": [int(x0), int(y0), int(x1), int(y1)]}
+
+
+def _apply_blocks(all_blocks: list[dict[str, Any]], preps_by_page: dict[int, dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Convert agent blocks to questions. Returns (questions, rejected_notes)."""
+    questions: list[dict[str, Any]] = []
+    last: dict[str, Any] | None = None
+    rejected: list[str] = []
+    for pb in all_blocks:
+        pi = int(pb.get("page") or 0)
+        prep = preps_by_page.get(pi)
+        if prep is None:
+            continue
+        for b in pb.get("blocks") or []:
+            kind = str(b.get("kind") or "").strip().lower()
+            num = str(b.get("printed_number") or "").strip()
+            num = re.sub(r"[^0-9A-Za-z]", "", num)
+            frags = []
+            for f in b.get("fragments") or []:
+                fb = _fragment_bbox(f, prep)
+                if fb:
+                    frags.append(fb)
+            if not frags:
+                continue
+            if kind == "continuation":
+                if last is not None:
+                    last["fragments"].extend(frags)
+                else:
+                    rejected.append(f"p{pi}: continuation without previous question")
+            elif kind == "question":
+                if not num:
+                    rejected.append(f"p{pi}: question without printed_number")
+                    continue
+                q = {
+                    "number": num,
+                    "fragments": frags,
+                    "summary": str(b.get("summary") or "").strip(),
+                }
+                questions.append(q)
+                last = q
+    return questions, rejected
+
+
+def _numbers_ok(questions: list[dict[str, Any]]) -> tuple[bool, str]:
+    nums = [q["number"] for q in questions]
+    if not nums:
+        return False, "未识别到任何题目"
+    if not all(re.fullmatch(r"\d+", n) for n in nums):
+        return False, f"存在非数字题号: {nums}"
+    ints = [int(n) for n in nums]
+    if len(set(ints)) != len(ints):
+        return False, f"题号重复: {nums}"
+    if sorted(ints) != list(range(1, len(ints) + 1)):
+        return False, f"题号不连续: {nums}"
+    return True, ""
+
+
+def _normalize_questions(questions: list[dict[str, Any]], preps_by_page: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+    # keep model reading order if numbers are numeric; sort by numeric number for stable output
+    def key(q):
+        n = q.get("number", "")
+        return (0, int(n)) if str(n).isdigit() else (1, 0)
+    out = []
+    for i, q in enumerate(sorted(questions, key=key), 1):
+        frags_out = []
+        for f in q["fragments"]:
+            pi = f["page"]
+            W, H = preps_by_page[pi]["width"], preps_by_page[pi]["height"]
+            x0, y0, x1, y1 = f["bbox_px"]
+            frags_out.append({
+                "page": pi,
+                "col": f.get("col"),
+                "bbox_px": [float(x0), float(y0), float(x1), float(y1)],
+                "bbox_norm": [round(x0 / W, 6), round(y0 / H, 6), round(x1 / W, 6), round(y1 / H, 6)],
+            })
+        out.append({
+            "order": i,
+            "question_no": str(q["number"]),
+            "page": frags_out[0]["page"] if frags_out else 1,
+            "fragments": frags_out,
+            "text": q.get("summary") or "",
+            "crop_path": None,
+            "source": {"kind": "agent_band_layout", "summary": q.get("summary") or ""},
+        })
+    return out
+
+
+def run_agent(page_rows: list[dict], run_dir: Path, config: dict[str, Any] | None = None) -> StrategyResult:
+    ensure_runtime_env()
+    if not get_env("DEEPSEEK_API_KEY"):
+        raise StrategyError("缺少 DEEPSEEK_API_KEY，无法运行 Agent 策略")
+
+    work = run_dir / "agent"
+    pages_dir = work / "pages"
+    annotated_dir = work / "annotated"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    annotated_dir.mkdir(parents=True, exist_ok=True)
+    page_paths: list[Path] = []
+    for idx, row in enumerate(page_rows, 1):
+        src = DATA_DIR / row["preview_path"]
+        dst = pages_dir / f"page{idx:04d}.jpg"
+        shutil.copyfile(src, dst)
+        page_paths.append(dst)
+
+    t_all = time.perf_counter()
+    preps: list[dict[str, Any]] = []
+    for i, p in enumerate(page_paths, 1):
+        preps.append(_prepare_page(p, i, annotated_dir / f"page{i:04d}_bands.jpg"))
+    preps_by_page = {p["page"]: p for p in preps}
+    t_prepare_end = time.perf_counter()
+
+    workers = max(1, min(4, int(os.environ.get("JSXST_AGENT_WORKERS", "4") or 4), len(preps)))
+    t_calls = time.perf_counter()
+    results: dict[int, dict[str, Any]] = {}
+
+    def run_page(prep: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        img_b64 = base64.b64encode(prep["annotated"].read_bytes()).decode("ascii")
+        content = [
+            {"type": "text", "text": _page_prompt(prep)},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + img_b64}},
+        ]
+        return prep["page"], _call_agent(content, max_tokens=4096)
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(run_page, p) for p in preps]
+        for fut in as_completed(futs):
+            pi, res = fut.result()
+            results[pi] = res
+
+    usage_all: dict[str, Any] = {}
+    total_calls = 0
+    total_seconds = 0.0
+    page_errors: list[str] = []
+    page_models: set[str] = set()
+    for pi in sorted(results):
+        res = results[pi]
+        _merge = lambda dst, src: [dst.__setitem__(k, int(dst.get(k, 0)) + int(v))
+                                   for k, v in (src or {}).items()
+                                   if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        _merge(usage_all, res.get("usage"))
+        total_calls += int(res.get("calls") or 0)
+        total_seconds += float(res.get("seconds") or 0.0)
+        page_models.update(res.get("reported_models") or [])
+        page_errors.extend(res.get("errors") or [])
+
+    all_blocks: list[dict[str, Any]] = []
+    for pi in sorted(results):
+        for b in (results[pi]["json"].get("blocks") or []):
+            if isinstance(b, dict):
+                all_blocks.append({"page": pi, "blocks": [b]})
+
+    questions_raw, rejected = _apply_blocks(all_blocks, preps_by_page)
+    ok, issue = _numbers_ok(questions_raw)
+    repair_calls = 0
+    repair_errors: list[str] = []
+
+    if not ok:
+        # One self-check/repair agent call with all annotated pages + band tables.
+        content: list[dict[str, Any]] = [{"type": "text", "text": _repair_prompt(preps, questions_raw, issue)}]
+        for prep in preps:
+            content.append({
+                "type": "image_url",
+                "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(prep["annotated"].read_bytes()).decode("ascii")},
+            })
+        try:
+            rr = _call_agent(content, max_tokens=4096)
+            repair_calls = int(rr.get("calls") or 0)
+            total_calls += repair_calls
+            total_seconds += float(rr.get("seconds") or 0.0)
+            for k, v in (rr.get("usage") or {}).items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    usage_all[k] = int(usage_all.get(k, 0)) + int(v)
+            page_models.update(rr.get("reported_models") or [])
+            repair_errors.extend(rr.get("errors") or [])
+            rep = rr["json"]
+            all_blocks2: list[dict[str, Any]] = []
+            for pg in rep.get("pages") or []:
+                try:
+                    pi2 = int(pg.get("page"))
+                except Exception:
+                    continue
+                all_blocks2.append({"page": pi2, "blocks": pg.get("blocks") or []})
+            if all_blocks2:
+                q2, rejected2 = _apply_blocks(all_blocks2, preps_by_page)
+                if q2:
+                    questions_raw = q2
+                    rejected.extend(rejected2)
+                    ok, issue = _numbers_ok(questions_raw)
+        except Exception as exc:
+            repair_errors.append(f"{type(exc).__name__}: {exc}")
+
+    questions = _normalize_questions(questions_raw, preps_by_page)
+    if not questions:
+        prompt_tokens, completion_tokens, total_tokens = token_counts(usage_all)
+        err_usage = make_usage(
+            "deepseek", DEEPSEEK_MODEL, "agent_extract", calls=total_calls,
+            duration_ms=round(total_seconds * 1000), prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens, total_tokens=total_tokens,
+            cost_cny=deepseek_cost_cny(usage_all), cost_usd=0.0,
+            detail={"errors": page_errors[-4:] + repair_errors[-2:], "rejected": rejected[:8]},
+        )
+        raise StrategyError("Agent 策略未提取到任何有效题目", [err_usage])
+
+    prompt_tokens, completion_tokens, total_tokens = token_counts(usage_all)
+    cache_hit = int(usage_all.get("prompt_cache_hit_tokens") or 0)
+    cache_miss = int(usage_all.get("prompt_cache_miss_tokens") or max(0, prompt_tokens - cache_hit))
+    cost_cny = deepseek_cost_cny(usage_all)
+    n_pages = len(preps)
+    usage = make_usage(
+        "deepseek",
+        DEEPSEEK_MODEL,
+        "agent_extract",
+        calls=total_calls,
+        duration_ms=round(total_seconds * 1000),
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        cost_cny=cost_cny,
+        cost_usd=0.0,
+        detail={
+            "page_calls": total_calls - repair_calls,
+            "repair_calls": repair_calls,
+            "pages": n_pages,
+            "workers": workers,
+            "reported_models": sorted(page_models),
+            "repair_errors": repair_errors,
+            "numbering_ok": ok,
+            "numbering_issue": issue,
+            "rejected": rejected[:8],
+            "retry_errors": page_errors[:8],
+            "thinking": False,
+            "pricing_note": "按 deepseek-flash 人民币高峰价估算：缓存命中 ¥0.04/M、未命中 ¥2/M、输出 ¥8/M；空闲时段 5 折。",
+        },
+    )
+
+    total_ms = round((time.perf_counter() - t_all) * 1000)
+    stage_prepare = round((t_prepare_end - t_all) * 1000)
+    stage_agent = round((time.perf_counter() - t_calls) * 1000)
+    return StrategyResult(
+        questions=questions,
+        usage=[usage],
+        total_pages=n_pages,
+        meta={
+            "stages_ms": {"prepare_bands": stage_prepare, "agent_calls": stage_agent, "total": total_ms},
+            "strategy_note": "Agent 视觉提取：墨迹投影带辅助 + deepseek-flash 视觉 Agent 逐页版面分类（题目/大题标题/续片），跨页续片合并；不调用 OCR，不做规则涂白或删减。",
+            "pages": n_pages,
+            "page_calls": total_calls - repair_calls,
+            "repair_calls": repair_calls,
+            "numbering_ok": ok,
+            "numbering_issue": issue,
+            "workers": workers,
+            "rejected": rejected[:8],
+            "columns": {str(p["page"]): len(p["columns"]) for p in preps},
+        },
+    )

@@ -11,6 +11,7 @@ from .files import crop_image_from_pages, get_page_previews, media_url
 from .strategies.common import StrategyError, StrategyResult, make_usage
 from .strategies.tencent import run_tencent_async
 from .strategies.workflow import run_workflow
+from .strategies.agent import run_agent
 
 LLM_PROVIDERS = {"dashscope", "deepseek", "openai", "qwen", "tencent_llm"}
 
@@ -70,6 +71,8 @@ def execute_run(task_id: int, strategy: str, config: dict[str, Any] | None = Non
             result = run_tencent_async(page_rows, run_dir, config or {})
         elif strategy == "workflow_7bad":
             result = run_workflow(page_rows, run_dir, config or {})
+        elif strategy == "agent_vision":
+            result = run_agent(page_rows, run_dir, config or {})
         else:
             raise StrategyError(f"未知解析策略: {strategy}")
         usage_records = result.usage

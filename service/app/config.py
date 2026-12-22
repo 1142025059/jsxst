@@ -63,6 +63,12 @@ STRATEGIES = {
         "description": "",
         "cost_hint": "",
     },
+    "agent_vision": {
+        "id": "agent_vision",
+        "name": "Agent 视觉提取",
+        "description": "",
+        "cost_hint": "",
+    },
 }
 
 TENCENT_SID_NAMES = ("TENCENTCLOUD_SECRET_ID", "TENCENT_SECRET_ID", "TC_SECRET_ID")
@@ -123,6 +129,9 @@ def missing_credentials(strategy: str) -> list[str]:
     elif strategy == "workflow_7bad":
         if not get_env("DASHSCOPE_API_KEY", "QWEN_API_KEY"):
             missing.append("DASHSCOPE_API_KEY")
+        if not get_env("DEEPSEEK_API_KEY"):
+            missing.append("DEEPSEEK_API_KEY")
+    elif strategy == "agent_vision":
         if not get_env("DEEPSEEK_API_KEY"):
             missing.append("DEEPSEEK_API_KEY")
     return missing
