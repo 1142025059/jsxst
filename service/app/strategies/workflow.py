@@ -1,7 +1,7 @@
 """Legacy A1-36 workflow strategy (validated on the historical 7 bad cases).
 
 Stages (same implementation as scripts/A1-36/run_stages.py):
-  1. extract_qwen35_ocr.py       qwen3.5-ocr line-level OCR (external DashScope calls)
+  1. extract_qwen35_ocr.py       qwen3.5-ocr line-level OCR (parallel DashScope calls, default 4 workers)
   2. build_candidates_nomerge.py local candidate blocks (RapidOCR probe cache may be used)
   3. run_grouping_v32.py         deepseek-flash semantic grouping (external DeepSeek calls)
   4. postprocess_expand.py       bounded blanking + expanded boxes (local, existing workflow logic)

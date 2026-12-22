@@ -1,5 +1,6 @@
 """A1-22: extract qwen3.5-ocr line-level OCR (bbox_2d 0-1000 + text) for electronic_v2 (10 Task / 31 pages)."""
-import json, re, sys, time
+import json, os, re, sys, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from PIL import Image
 HERE = Path(__file__).resolve().parent
@@ -42,43 +43,72 @@ def parse_loc(content, w, h):
     return lines
 
 
+def _ocr_workers():
+    try:
+        return max(1, int(os.environ.get("JSXST_OCR_WORKERS", "4")))
+    except ValueError:
+        return 4
+
+
+def _process_page(ti, pi, name, only):
+    """Run one page OCR. Each page is an independent HTTP request and output file."""
+    tag = f"t{ti}_p{pi}"
+    if only != "all" and only != tag:
+        return None
+    dst = OUT / f"{tag}_loc.json"
+    if dst.exists() and only == "all":
+        d = json.loads(dst.read_text(encoding="utf8"))
+        return dict(tag=tag, kind="cached", lines=len(d.get("lines", [])))
+    p = INPUT / name; w, h = Image.open(p).size
+    t0 = time.perf_counter()
+    content = ""
+    try:
+        r = chat_images("qwen3.5-ocr", [p], PROMPT, max_tokens=MAX_TOKENS)
+        content = extract_chat_text(r)
+        data = r.get("data") or {}
+        finish = (data.get("choices") or [{}])[0].get("finish_reason")
+        lines = parse_loc(content, w, h)
+        doc = dict(engine="qwen3.5-ocr", mode="loc", image=name, width=w, height=h,
+                   lines=lines, seconds=r["seconds"], wall_seconds=round(time.perf_counter() - t0, 2),
+                   finish=finish, usage=data.get("usage"), request=r["request_meta"],
+                   raw_text=content)
+        dst.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf8")
+        return dict(tag=tag, kind="ok", lines=len(lines), finish=finish, seconds=r["seconds"],
+                    usage=data.get("usage"), summary=dict(task=ti, page=pi, lines=len(lines),
+                    finish=finish, seconds=r["seconds"], usage=data.get("usage")))
+    except Exception as e:
+        doc = dict(engine="qwen3.5-ocr", mode="loc", image=name, width=w, height=h,
+                   error=f"{type(e).__name__}: {e}", wall_seconds=round(time.perf_counter() - t0, 2),
+                   raw_text=content)
+        dst.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf8")
+        return dict(tag=tag, kind="error", error=doc["error"])
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     only = sys.argv[1] if len(sys.argv) > 1 else "all"
+    jobs = [(ti, pi, name, only) for ti, imgs in TASKS.items() for pi, name in enumerate(imgs, 1)]
+    results = []
+    active = [j for j in jobs if only == "all" or only == f"t{j[0]}_p{j[1]}"]
+    workers = min(_ocr_workers(), len(active)) if active else 1
+    if workers <= 1:
+        results = [_process_page(*j) for j in jobs]
+    else:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="qwen-ocr") as ex:
+            results = list(ex.map(lambda j: _process_page(*j), jobs))
+
     summary = []
-    for ti, imgs in TASKS.items():
-        for pi, name in enumerate(imgs, 1):
-            tag = f"t{ti}_p{pi}"
-            if only != "all" and only != tag:
-                continue
-            dst = OUT / f"{tag}_loc.json"
-            if dst.exists() and only == "all":
-                d = json.loads(dst.read_text(encoding="utf8"))
-                print(tag, "cached lines", len(d.get("lines", [])), flush=True)
-                continue
-            p = INPUT / name; w, h = Image.open(p).size
-            t0 = time.perf_counter()
-            content = ""
-            try:
-                r = chat_images("qwen3.5-ocr", [p], PROMPT, max_tokens=MAX_TOKENS)
-                content = extract_chat_text(r)
-                data = r.get("data") or {}
-                finish = (data.get("choices") or [{}])[0].get("finish_reason")
-                lines = parse_loc(content, w, h)
-                doc = dict(engine="qwen3.5-ocr", mode="loc", image=name, width=w, height=h,
-                           lines=lines, seconds=r["seconds"], wall_seconds=round(time.perf_counter() - t0, 2),
-                           finish=finish, usage=data.get("usage"), request=r["request_meta"],
-                           raw_text=content)
-                dst.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf8")
-                print(tag, "lines", len(lines), "finish", finish, "sec", r["seconds"], flush=True)
-                summary.append(dict(task=ti, page=pi, lines=len(lines), finish=finish,
-                                    seconds=r["seconds"], usage=data.get("usage")))
-            except Exception as e:
-                doc = dict(engine="qwen3.5-ocr", mode="loc", image=name, width=w, height=h,
-                           error=f"{type(e).__name__}: {e}", wall_seconds=round(time.perf_counter() - t0, 2),
-                           raw_text=content)
-                dst.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf8")
-                print(tag, "ERROR", doc["error"], flush=True)
+    for res in results:
+        if not res:
+            continue
+        if res["kind"] == "cached":
+            print(res["tag"], "cached lines", res["lines"], flush=True)
+        elif res["kind"] == "error":
+            print(res["tag"], "ERROR", res["error"], flush=True)
+        else:
+            print(res["tag"], "lines", res["lines"], "finish", res["finish"],
+                  "sec", res["seconds"], flush=True)
+            summary.append(res["summary"])
     if summary:
         (OUT / "summary.json").write_text(json.dumps(dict(rows=summary), ensure_ascii=False, indent=2), encoding="utf8")
 
