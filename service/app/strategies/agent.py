@@ -63,7 +63,8 @@ def _detect_columns(ink: np.ndarray, W: int) -> list[tuple[int, int]]:
     if not runs:
         return [(0, W)]
     merged: list[list[int]] = [runs[0][:]]
-    min_gap = max(28, int(W * 0.018))
+    # Narrow newspaper gutters can be 12-25 px on 1600px-wide landscape pages.
+    min_gap = max(10, int(W * 0.006))
     for r in runs[1:]:
         if r[0] - merged[-1][1] - 1 < min_gap:
             merged[-1][1] = r[1]
@@ -80,17 +81,19 @@ def _detect_columns(ink: np.ndarray, W: int) -> list[tuple[int, int]]:
     return [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1)]
 
 
-def _column_bands(ink: np.ndarray, cx0: int, cx1: int) -> list[list[int]]:
+def _column_bands(ink: np.ndarray, cx0: int, cx1: int, H: int) -> list[list[int]]:
     sub = ink[:, cx0:cx1]
     row = sub.sum(axis=1)
     ys = np.where(row > 0)[0]
     out: list[list[int]] = []
     if not len(ys):
         return out
+    # Dense landscape layouts (small fonts / tight leading) need a smaller gap threshold.
+    gap_thresh = max(3, int(round(H * 0.0045)))
     st = int(ys[0])
     prev = int(ys[0])
     for y in list(ys[1:]) + [None]:
-        if y is not None and int(y) - prev < 10:
+        if y is not None and int(y) - prev < gap_thresh:
             prev = int(y)
             continue
         if prev - st + 1 >= 4:
@@ -104,6 +107,41 @@ def _column_bands(ink: np.ndarray, cx0: int, cx1: int) -> list[list[int]]:
     return out
 
 
+def _build_band_guides(im: Image.Image, page_no: int, col_data: list[dict[str, Any]],
+                       out_dir: Path) -> list[Path]:
+    """For dense/multi-column pages: one readable strip per ink band with a big label."""
+    paths: list[Path] = []
+    font = _font(22)
+    left = 98
+    pad = 6
+    for cd in col_data:
+        bands = cd["bands"]
+        if not bands:
+            continue
+        cx0, cx1 = cd["x"]
+        col_w = cx1 - cx0
+        rows: list[tuple[str, Image.Image]] = []
+        for bi, b in enumerate(bands):
+            label = f"c{cd['col']}b{bi}"
+            strip = im.crop((cx0, b[0], cx1, b[1]))
+            rows.append((label, strip))
+        total_h = sum(max(28, strip.height) + pad for _, strip in rows) + pad
+        sheet = Image.new("RGB", (left + col_w + pad, total_h), "white")
+        dr = ImageDraw.Draw(sheet)
+        y = pad
+        for label, strip in rows:
+            rh = max(28, strip.height)
+            dr.text((5, y + max(0, (rh - 22) // 2)), label, fill=(205, 0, 0), font=font)
+            dr.line([(left - 8, y + rh // 2), (left - 2, y + rh // 2)], fill=(230, 30, 30), width=2)
+            sheet.paste(strip, (left, y + (rh - strip.height) // 2))
+            dr.line([(0, y + rh + pad // 2), (sheet.width - 1, y + rh + pad // 2)], fill=(225, 225, 225), width=1)
+            y += rh + pad
+        out = out_dir / f"page{page_no:04d}_col{cd['col']}_bands.jpg"
+        sheet.save(out, "JPEG", quality=92)
+        paths.append(out)
+    return paths
+
+
 def _prepare_page(page_path: Path, page_no: int, out_path: Path) -> dict[str, Any]:
     im = Image.open(page_path).convert("RGB")
     W, H = im.size
@@ -111,9 +149,13 @@ def _prepare_page(page_path: Path, page_no: int, out_path: Path) -> dict[str, An
     cols = _detect_columns(ink, W)
     multi = len(cols) > 1
     col_data: list[dict[str, Any]] = []
+    min_center_gap = 999.0
     for ci, (cx0, cx1) in enumerate(cols):
-        bands = _column_bands(ink, cx0, cx1)
+        bands = _column_bands(ink, cx0, cx1, H)
         col_data.append({"col": ci, "x": [cx0, cx1], "bands": bands})
+        centers = [(b[0] + b[1]) / 2 for b in bands]
+        for a, b in zip(centers, centers[1:]):
+            min_center_gap = min(min_center_gap, b - a)
 
     # Annotate a copy with a left margin so band labels never cover page content.
     canvas = Image.new("RGB", (W + MARGIN_PX, H), "white")
@@ -131,8 +173,18 @@ def _prepare_page(page_path: Path, page_no: int, out_path: Path) -> dict[str, An
                     fill=(120, 190, 255), width=1)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(out_path, "JPEG", quality=90)
-    return {"page": page_no, "width": W, "height": H, "multi": multi,
-            "columns": col_data, "annotated": out_path}
+
+    # Dense landscape / multi-column pages: labels on the full page overlap, so use
+    # per-column band strip sheets (one readable row per band) as an extra tool view.
+    guides: list[Path] = []
+    use_guides = multi or min_center_gap < 18
+    if use_guides:
+        guides = _build_band_guides(im, page_no, col_data, out_path.parent)
+    prep = {"page": page_no, "width": W, "height": H, "multi": multi,
+            "columns": col_data, "annotated": out_path, "original": page_path,
+            "guides": guides, "use_guides": use_guides}
+    prep["call_images"] = ([page_path] + guides) if use_guides else [out_path]
+    return prep
 
 
 def _bands_text(prep: dict[str, Any]) -> str:
@@ -153,26 +205,39 @@ def _bands_text(prep: dict[str, Any]) -> str:
 def _page_prompt(prep: dict[str, Any]) -> str:
     pi = prep["page"]
     multi = prep["multi"]
+    if prep.get("use_guides"):
+        intro = (
+            f"附件共 {len(prep.get('call_images') or [])} 张图：第 1 张是第 {pi} 页原始页面图"
+            f"（页面尺寸 {prep['width']}x{prep['height']}）；随后依次是各栏的墨迹带清单图，"
+            "清单图每一行左侧红字是墨迹带编号（如 c0b3），右侧是该带在原页上的实际像素内容条。"
+            "请结合原图和清单图逐行判断每个墨迹带属于哪道题/标题/续片，再用 col + band_start/band_end 引用。"
+        )
+    else:
+        intro = (
+            f"附件是第 {pi} 页原图（页面尺寸 {prep['width']}x{prep['height']}）。"
+            f"图片左侧 {MARGIN_PX}px 是白色标注边距，上面用红色刻度标出了墨迹带编号；原图内容未被遮挡。"
+        )
     if multi:
         layout_hint = (
             "本页检测到多栏：墨迹带按列编号为 c{列号}b{带号}（例如 c0b0、c1b2）。"
+            "请按真实阅读顺序输出内容块：先 Column 0 从上到下，再 Column 1 从上到下，再后续列；"
             "每个 fragment 必须填写 col（列号，从 0 开始）以及该列内的 band_start/band_end。"
         )
-        frag_example = f'{{"page":{pi},"col":0,"band_start":0,"band_end":0,"x0":0,"x1":0}}'
+        frag_example = f'{{"page":{pi},"col":0,"band_start":0,"band_end":0}}'
     else:
         layout_hint = "本页为单栏：墨迹带编号 b0,b1,...；fragment 的 col 固定为 0。"
         frag_example = f'{{"page":{pi},"col":0,"band_start":0,"band_end":0,"x0":0,"x1":0}}'
-    return f"""你是试卷题目切分 Agent。附件是第 {pi} 页原图（页面尺寸 {prep['width']}x{prep['height']}）。图片左侧 {MARGIN_PX}px 是白色标注边距，上面用红色刻度标出了墨迹带编号；原图内容未被遮挡。{layout_hint}
-请按从上到下的阅读顺序，把本页划分为若干连续内容块并分类：
+    return f"""你是试卷题目切分 Agent。{intro}{layout_hint}
+请按阅读顺序把本页划分为若干连续内容块并分类：
 - kind="question"：一道以印刷题号开头的题目（包含它的题干/选项/小问/配图，直到下一题或下一个大题标题前）；printed_number 填图上印刷的题号（如 "1"）；summary 用一句中文简述该题。
-- kind="continuation"：本页顶部承接上一页未结束题目的续片（没有印刷题号，例如上一题的剩余选项/配图/小问）；没有则不要输出。
+- kind="continuation"：承接上一页或上一栏未结束题目的续片（没有印刷题号，例如剩余选项/配图/小问）；没有则不要输出。跨栏排版中，如果某栏顶部没有题号而是上一栏题目的继续，请用 continuation 并填当前栏的 col/band。
 - kind="section_header"：大题标题及其说明（例如“一、单选题…”“二、多选题…”“三、填空题…”“四、解答题…”）。
 - kind="other"：页眉、页脚、页码、考生须知、空白等。
 用墨迹带编号表示 y 范围：band_start 到 band_end（含端点）。要求：
 1. 大题标题不是题目，不能归入任何 question；每道题必须包含它第一行到最后一行所在的全部墨迹带，不能漏带或错带；
 2. 题号按图上实际印刷数字填写，不要自行重编号；
-3. 跨栏题目在同一题的 fragments 里放多个片段；本页顶部承接上一页的续片用 kind="continuation"；
-4. x0/x1 用原图像素 x 坐标，尽量包住该块内容；y 由你选择的墨迹带边界精确决定。
+3. 跨栏题目在同一题的 fragments 里放多个片段（各自填对应 col/band）；顶部承接上一栏/上一页的续片用 kind="continuation"；
+4. 多栏片段由本地按墨迹带表取该栏实际 x 范围；单栏片段请填 x0/x1（原图像素坐标），不确定时可省略。
 {_bands_text(prep)}
 
 只输出严格 JSON：{{"blocks":[{{"kind":"question|section_header|continuation|other","printed_number":"","fragments":[{frag_example}],"summary":""}}]}}，不要 Markdown。"""
@@ -182,7 +247,7 @@ def _repair_prompt(preps: list[dict[str, Any]], current: list[dict[str, Any]], i
     tables = []
     for prep in preps:
         tables.append(f"=== Page {prep['page']} (size {prep['width']}x{prep['height']}) ===\n{_bands_text(prep)}")
-    return f"""你是试卷切分 Agent，进入自检修正轮。下面附上每页的带墨迹带编号原图、每页墨迹带表，以及一轮提取结果。
+    return f"""你是试卷切分 Agent，进入自检修正轮。下面附上每页原图/墨迹带清单图、每页墨迹带表，以及一轮提取结果。
 一轮结果存在问题：{issue}
 请检查并修正：大题标题是否被误当成题目、是否漏题/重复题号/跳号、跨页续片是否归入上一题、每道题的 band_start/band_end 是否覆盖该题全部墨迹带。
 只输出严格 JSON：{{"pages":[{{"page":1,"blocks":[{{"kind":"question|section_header|continuation|other","printed_number":"","fragments":[{{"page":1,"col":0,"band_start":0,"band_end":0,"x0":0,"x1":0}}],"summary":""}}]}}]}}，不要 Markdown。
@@ -288,14 +353,10 @@ def _fragment_bbox(frag: dict[str, Any], prep: dict[str, Any]) -> dict[str, Any]
     e = max(s, min(len(bands) - 1, e))
     y0 = bands[s][0]
     y1 = bands[e][1]
-    x0 = frag.get("x0")
-    x1 = frag.get("x1")
-    try:
-        x0 = int(x0) if x0 is not None else min(bands[j][2] for j in range(s, e + 1))
-        x1 = int(x1) if x1 is not None else max(bands[j][3] for j in range(s, e + 1))
-    except Exception:
-        x0 = min(bands[j][2] for j in range(s, e + 1))
-        x1 = max(bands[j][3] for j in range(s, e + 1))
+    # x range: deterministic union of the selected bands' ink extents (bands already
+    # live inside one detected column). The model only decides y/band membership.
+    x0 = min(bands[j][2] for j in range(s, e + 1))
+    x1 = max(bands[j][3] for j in range(s, e + 1))
     x0 = max(0, min(W - 1, x0))
     x1 = max(x0 + 1, min(W, x1))
     return {"page": pi, "col": col, "bbox_px": [int(x0), int(y0), int(x1), int(y1)], "bbox": [int(x0), int(y0), int(x1), int(y1)]}
@@ -414,11 +475,10 @@ def run_agent(page_rows: list[dict], run_dir: Path, config: dict[str, Any] | Non
     results: dict[int, dict[str, Any]] = {}
 
     def run_page(prep: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        img_b64 = base64.b64encode(prep["annotated"].read_bytes()).decode("ascii")
-        content = [
-            {"type": "text", "text": _page_prompt(prep)},
-            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + img_b64}},
-        ]
+        content: list[dict[str, Any]] = [{"type": "text", "text": _page_prompt(prep)}]
+        for img in prep.get("call_images") or [prep["annotated"]]:
+            image_b64 = base64.b64encode(Path(img).read_bytes()).decode("ascii")
+            content.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + image_b64}})
         return prep["page"], _call_agent(content, max_tokens=4096)
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -458,10 +518,11 @@ def run_agent(page_rows: list[dict], run_dir: Path, config: dict[str, Any] | Non
         # One self-check/repair agent call with all annotated pages + band tables.
         content: list[dict[str, Any]] = [{"type": "text", "text": _repair_prompt(preps, questions_raw, issue)}]
         for prep in preps:
-            content.append({
-                "type": "image_url",
-                "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(prep["annotated"].read_bytes()).decode("ascii")},
-            })
+            for img in prep.get("call_images") or [prep["annotated"]]:
+                content.append({
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(Path(img).read_bytes()).decode("ascii")},
+                })
         try:
             rr = _call_agent(content, max_tokens=4096)
             repair_calls = int(rr.get("calls") or 0)
