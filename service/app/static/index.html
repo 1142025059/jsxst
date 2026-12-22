@@ -19,10 +19,10 @@
 
     <nav class="side-nav">
       <div class="nav-section-label">内容</div>
-      <button class="nav-item active" data-nav="tasks" onclick="navigate('tasks')">
-        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>
-        <span>我的任务</span>
-        <span id="navTaskCount" class="nav-count"></span>
+      <button class="nav-item active" data-nav="collections" onclick="navigate('collections')">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 012-2h5l2 2h7a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/></svg>
+        <span>任务集合</span>
+        <span id="navCollectionCount" class="nav-count"></span>
       </button>
 
       <div class="nav-section-label">工具</div>
@@ -41,11 +41,28 @@
   <main class="main" id="main">
     <div id="toast" class="toast hidden"></div>
 
-    <!-- 我的任务列表 -->
-    <section id="tasksView" class="view">
+    <!-- 任务集合列表 -->
+    <section id="collectionsView" class="view">
       <div class="page-head">
         <div>
-          <h1>我的任务</h1>
+          <h1>我的任务集合</h1>
+          <p id="collectionsSubtitle" class="page-sub">按创建时间倒序，点进集合查看和管理任务</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-primary" onclick="openCollectionModal()">＋ 新建任务集合</button>
+        </div>
+      </div>
+      <div id="collectionList" class="task-rows">
+        <div class="list-loading muted">加载中…</div>
+      </div>
+    </section>
+
+    <!-- 集合内的任务列表 -->
+    <section id="tasksView" class="view hidden">
+      <div class="page-head">
+        <div>
+          <button class="back-link" onclick="backToCollections()">← 返回任务集合</button>
+          <h1 id="tasksTitle">任务</h1>
           <p id="tasksSubtitle" class="page-sub">按上传时间倒序，最新上传的任务排在最上面</p>
         </div>
         <div class="page-actions">
@@ -73,6 +90,33 @@
     </section>
   </main>
 
+  <!-- 新建任务集合 -->
+  <div id="collectionModal" class="modal hidden">
+    <div class="modal-card modal-confirm">
+      <div class="modal-head">
+        <h2>新建任务集合</h2>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('#collectionModal')">✕</button>
+      </div>
+      <form id="collectionForm">
+        <label class="field">
+          <span>集合名称 *</span>
+          <input id="collectionName" type="text" required placeholder="例如：2026 年 12 月试卷" />
+        </label>
+        <label class="field">
+          <span>备注（可选）</span>
+          <textarea id="collectionDesc" rows="2" placeholder="集合说明"></textarea>
+        </label>
+        <div class="modal-foot">
+          <span id="collectionStatus" class="muted small"></span>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-ghost" onclick="closeModal('#collectionModal')">取消</button>
+            <button id="collectionSubmitBtn" type="submit" class="btn btn-primary">创建集合</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- 普通上传：多个文件（PDF/图片可混合）都归属同一个任务 -->
   <div id="uploadModal" class="modal hidden">
     <div class="modal-card">
@@ -81,6 +125,7 @@
         <button class="btn btn-ghost btn-sm" onclick="closeUpload()">✕</button>
       </div>
       <form id="uploadForm">
+        <div id="uploadCollectionHint" class="collection-target-hint"></div>
         <label class="field">
           <span>任务名称 *</span>
           <input id="uploadName" type="text" required placeholder="例如：20261222_184512" />
@@ -117,6 +162,7 @@
         <button class="btn btn-ghost btn-sm" onclick="closeBatchUpload()">✕</button>
       </div>
       <form id="batchUploadForm">
+        <div id="batchCollectionHint" class="collection-target-hint"></div>
         <p class="muted small">只能上传 PDF；每个独立的 PDF 文件会创建一个单独的任务，任务名使用 PDF 文件名。</p>
         <div class="field">
           <span>PDF 文件（可多选）*</span>
@@ -158,7 +204,7 @@
   <div id="parseModal" class="modal hidden">
     <div class="modal-card modal-parse">
       <div class="modal-head">
-        <h2>解析任务 · <span id="parseTaskName"></span></h2>
+        <h2><span id="parseModalTitlePrefix">解析任务</span> · <span id="parseTaskName"></span></h2>
         <div class="modal-head-actions">
           <button class="btn btn-ghost-blue btn-sm" onclick="openPricingModal()">计价说明</button>
           <button class="btn btn-ghost btn-sm" onclick="closeModal('#parseModal')">✕</button>

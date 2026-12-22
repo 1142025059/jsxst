@@ -11,8 +11,16 @@ from .config import DB_PATH, ensure_dirs
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS task_collections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    collection_id INTEGER REFERENCES task_collections(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
@@ -101,6 +109,24 @@ def init_db() -> None:
     ensure_dirs()
     with connect() as conn:
         conn.executescript(SCHEMA)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        if "collection_id" not in cols:
+            conn.execute("ALTER TABLE tasks ADD COLUMN collection_id INTEGER REFERENCES task_collections(id) ON DELETE CASCADE")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_collection ON tasks(collection_id, created_at DESC)")
+        # Keep existing tasks reachable: put any ungrouped task into a default collection.
+        n_ungrouped = conn.execute("SELECT COUNT(*) AS n FROM tasks WHERE collection_id IS NULL").fetchone()["n"]
+        if n_ungrouped:
+            ts = now_iso()
+            row = conn.execute("SELECT id FROM task_collections ORDER BY id LIMIT 1").fetchone()
+            if row:
+                cid = int(row["id"])
+            else:
+                cur = conn.execute(
+                    "INSERT INTO task_collections (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                    ("默认任务集合", "系统自动创建的默认集合", ts, ts),
+                )
+                cid = int(cur.lastrowid)
+            conn.execute("UPDATE tasks SET collection_id=? WHERE collection_id IS NULL", (cid,))
         conn.commit()
 
 

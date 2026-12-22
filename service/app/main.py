@@ -58,6 +58,116 @@ class RunBody(BaseModel):
     config: dict[str, Any] | None = None
 
 
+class CollectionBody(BaseModel):
+    name: str
+    description: str = ""
+
+
+def _collection_summary(conn, row) -> dict[str, Any]:
+    cid = row["id"]
+    task_count = conn.execute(
+        "SELECT COUNT(*) AS n FROM tasks WHERE collection_id=?", (cid,)
+    ).fetchone()["n"]
+    parsed_count = conn.execute(
+        "SELECT COUNT(*) AS n FROM tasks t WHERE t.collection_id=? AND EXISTS ("
+        "SELECT 1 FROM parsing_runs r WHERE r.task_id=t.id AND r.status='success')",
+        (cid,),
+    ).fetchone()["n"]
+    page_count = conn.execute(
+        "SELECT COUNT(*) AS n FROM task_pages tp JOIN tasks t ON t.id=tp.task_id WHERE t.collection_id=?",
+        (cid,),
+    ).fetchone()["n"]
+    return {
+        "id": cid,
+        "name": row["name"],
+        "description": row["description"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "task_count": task_count,
+        "parsed_count": parsed_count,
+        "page_count": page_count,
+    }
+
+
+def _default_collection_id(conn) -> int:
+    row = conn.execute("SELECT id FROM task_collections ORDER BY id LIMIT 1").fetchone()
+    if row:
+        return int(row["id"])
+    ts = now_iso()
+    cur = conn.execute(
+        "INSERT INTO task_collections (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
+        ("默认任务集合", "", ts, ts),
+    )
+    return int(cur.lastrowid)
+
+
+def _resolve_collection_id(conn, collection_id: int | None) -> int:
+    if collection_id is None:
+        return _default_collection_id(conn)
+    row = conn.execute("SELECT id FROM task_collections WHERE id=?", (int(collection_id),)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="任务集合不存在")
+    return int(row["id"])
+
+
+@app.get("/api/collections")
+def list_collections():
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM task_collections ORDER BY created_at DESC, id DESC").fetchall()
+        return [_collection_summary(conn, r) for r in rows]
+
+
+@app.post("/api/collections")
+def create_collection(body: CollectionBody):
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="任务集合名称不能为空")
+    with db() as conn:
+        ts = now_iso()
+        cur = conn.execute(
+            "INSERT INTO task_collections (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            (name, body.description.strip(), ts, ts),
+        )
+        cid = int(cur.lastrowid)
+        row = conn.execute("SELECT * FROM task_collections WHERE id=?", (cid,)).fetchone()
+        return _collection_summary(conn, row)
+
+
+@app.get("/api/collections/{collection_id}")
+def get_collection(collection_id: int):
+    with db() as conn:
+        row = conn.execute("SELECT * FROM task_collections WHERE id=?", (collection_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="任务集合不存在")
+        out = _collection_summary(conn, row)
+        out["tasks"] = _task_list_rows(conn, collection_id)
+        return out
+
+
+@app.delete("/api/collections/{collection_id}")
+def delete_collection(collection_id: int):
+    with db() as conn:
+        row = conn.execute("SELECT id FROM task_collections WHERE id=?", (collection_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="任务集合不存在")
+        task_ids = [int(r["id"]) for r in conn.execute(
+            "SELECT id FROM tasks WHERE collection_id=?", (collection_id,)
+        ).fetchall()]
+        run_ids: list[int] = []
+        if task_ids:
+            marks = ",".join("?" for _ in task_ids)
+            run_ids = [int(r["id"]) for r in conn.execute(
+                f"SELECT id FROM parsing_runs WHERE task_id IN ({marks})", task_ids
+            ).fetchall()]
+            conn.execute(f"DELETE FROM tasks WHERE id IN ({marks})", task_ids)
+        conn.execute("DELETE FROM task_collections WHERE id=?", (collection_id,))
+    for tid in task_ids:
+        shutil.rmtree(UPLOAD_DIR / f"task_{tid}", ignore_errors=True)
+    for rid in run_ids:
+        shutil.rmtree(RUN_DIR / f"run_{rid}", ignore_errors=True)
+    return {"ok": True, "deleted_tasks": len(task_ids)}
+
+
 def _task_detail(conn, task_id: int) -> dict[str, Any]:
     task = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
     if not task:
@@ -117,6 +227,7 @@ def _task_detail(conn, task_id: int) -> dict[str, Any]:
     return {
         "task": {
             "id": task["id"],
+            "collection_id": task["collection_id"],
             "name": task["name"],
             "description": task["description"],
             "created_at": task["created_at"],
@@ -150,36 +261,52 @@ def pricing():
     return {"rows": PRICING_ROWS}
 
 
-@app.get("/api/tasks")
-def list_tasks():
-    with db() as conn:
+def _task_list_rows(conn, collection_id: int | None = None) -> list[dict[str, Any]]:
+    if collection_id is None:
         rows = conn.execute("SELECT * FROM tasks ORDER BY created_at DESC, id DESC").fetchall()
-        out = []
-        for r in rows:
-            d = dict(r)
-            d["file_count"] = conn.execute(
-                "SELECT COUNT(*) AS n FROM task_files WHERE task_id=?", (r["id"],)
-            ).fetchone()["n"]
-            d["page_count"] = conn.execute(
-                "SELECT COUNT(*) AS n FROM task_pages WHERE task_id=?", (r["id"],)
-            ).fetchone()["n"]
-            last = conn.execute(
-                "SELECT id, strategy, strategy_label, status, duration_ms, api_calls, cost_cny, question_count "
-                "FROM parsing_runs WHERE task_id=? ORDER BY id DESC LIMIT 1", (r["id"],)
-            ).fetchone()
-            d["last_run"] = dict(last) if last else None
-            out.append(d)
-        return out
+    else:
+        rows = conn.execute(
+            "SELECT * FROM tasks WHERE collection_id=? ORDER BY created_at DESC, id DESC",
+            (collection_id,),
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["file_count"] = conn.execute(
+            "SELECT COUNT(*) AS n FROM task_files WHERE task_id=?", (r["id"],)
+        ).fetchone()["n"]
+        d["page_count"] = conn.execute(
+            "SELECT COUNT(*) AS n FROM task_pages WHERE task_id=?", (r["id"],)
+        ).fetchone()["n"]
+        last = conn.execute(
+            "SELECT id, strategy, strategy_label, status, duration_ms, api_calls, cost_cny, question_count "
+            "FROM parsing_runs WHERE task_id=? ORDER BY id DESC LIMIT 1", (r["id"],)
+        ).fetchone()
+        d["last_run"] = dict(last) if last else None
+        out.append(d)
+    return out
 
 
-def _create_task_from_payload(name: str, description: str, payload: list[tuple[str, bytes, str | None]]) -> dict:
+@app.get("/api/tasks")
+def list_tasks(collection_id: int | None = None):
+    with db() as conn:
+        if collection_id is not None:
+            exists = conn.execute("SELECT id FROM task_collections WHERE id=?", (collection_id,)).fetchone()
+            if not exists:
+                raise HTTPException(status_code=404, detail="任务集合不存在")
+        return _task_list_rows(conn, collection_id)
+
+
+def _create_task_from_payload(name: str, description: str, payload: list[tuple[str, bytes, str | None]],
+                              collection_id: int | None = None) -> dict:
     task_id = None
     try:
         with db() as conn:
+            cid = _resolve_collection_id(conn, collection_id)
             ts = now_iso()
             cur = conn.execute(
-                "INSERT INTO tasks (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
-                (name, description, ts, ts),
+                "INSERT INTO tasks (collection_id, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (cid, name, description, ts, ts),
             )
             task_id = int(cur.lastrowid)
             for idx, (filename, content, mime) in enumerate(payload, 1):
@@ -199,7 +326,9 @@ def _create_task_from_payload(name: str, description: str, payload: list[tuple[s
                          p["width"], p["height"], ts),
                     )
             refresh_page_order(conn, task_id)
-            conn.execute("UPDATE tasks SET updated_at=? WHERE id=?", (now_iso(), task_id))
+            now = now_iso()
+            conn.execute("UPDATE tasks SET updated_at=? WHERE id=?", (now, task_id))
+            conn.execute("UPDATE task_collections SET updated_at=? WHERE id=?", (now, cid))
             detail = _task_detail(conn, task_id)
         return detail
     except HTTPException:
@@ -234,6 +363,7 @@ async def _read_upload_payload(files: list[UploadFile], *, pdf_only: bool = Fals
 async def create_task(
     name: str = Form(...),
     description: str = Form(""),
+    collection_id: int | None = Form(None),
     files: list[UploadFile] = File(...),
 ):
     name = name.strip()
@@ -242,18 +372,21 @@ async def create_task(
     if not files:
         raise HTTPException(status_code=400, detail="请至少上传一个图片或 PDF 文件")
     payload = await _read_upload_payload(files)
-    return _create_task_from_payload(name, description.strip(), payload)
+    return _create_task_from_payload(name, description.strip(), payload, collection_id)
 
 
 @app.post("/api/tasks/batch")
-async def create_tasks_batch(files: list[UploadFile] = File(...)):
+async def create_tasks_batch(
+    collection_id: int | None = Form(None),
+    files: list[UploadFile] = File(...),
+):
     if not files:
         raise HTTPException(status_code=400, detail="请至少选择一个 PDF 文件")
     payload = await _read_upload_payload(files, pdf_only=True)
     created = []
     for idx, (filename, content, mime) in enumerate(payload, 1):
         task_name = Path(filename).stem.strip() or f"批量任务_{idx}"
-        created.append(_create_task_from_payload(task_name, "批量上传 PDF", [(filename, content, mime)]))
+        created.append(_create_task_from_payload(task_name, "批量上传 PDF", [(filename, content, mime)], collection_id))
     return {"count": len(created), "tasks": created}
 
 

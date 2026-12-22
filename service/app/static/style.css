@@ -242,6 +242,13 @@ button, input, textarea { font: inherit; }
 .task-last-meta { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; font-size: 11.5px; color: var(--muted); }
 .task-row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
 .task-row-actions .btn { padding: 5px 10px; }
+.collection-row { cursor: pointer; }
+.collection-row:hover .task-row-name { color: var(--primary); }
+.collection-target-hint {
+  background: var(--primary-soft); color: #2c49e0; border-radius: 8px;
+  padding: 8px 10px; font-size: 12.5px; margin-bottom: 12px; font-weight: 600;
+}
+#tasksView .back-link { margin-bottom: 6px; display: inline-block; }
 
 .empty-list-card {
   background: #fff;

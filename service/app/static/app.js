@@ -1,15 +1,22 @@
 /* jsxst frontend (vanilla JS, no build step) */
 
 const state = {
-  view: 'tasks',
+  view: 'collections',
+  collections: [],
+  currentCollection: null,
   tasks: [],
   paperDetail: null,
   parseDetail: null,
   parseTaskId: null,
+  parseMode: 'task',
+  parseCollectionId: null,
+  parseCollectionName: '',
+  parseCollectionTasks: [],
   parseStrategies: [],
   selectedStrategy: null,
   parsing: false,
   parsingTaskId: null,
+  parsingCollectionId: null,
   parseStartedAt: null,
   parseTimer: null,
   activeRunId: null,
@@ -20,6 +27,7 @@ const state = {
   uploadFiles: [],
   batchFiles: [],
   pendingDeleteTaskId: null,
+  pendingDeleteCollectionId: null,
   pricingRows: null,
 };
 
@@ -105,9 +113,22 @@ function setActiveNav(nav) {
 
 async function navigate(view) {
   state.view = view;
-  if (view === 'tasks') {
-    setActiveNav('tasks');
+  if (view === 'collections') {
+    state.currentCollection = null;
+    setActiveNav('collections');
+    showView('collectionsView');
+    await loadCollections();
+  } else if (view === 'tasks') {
+    if (!state.currentCollection) {
+      state.view = 'collections';
+      setActiveNav('collections');
+      showView('collectionsView');
+      await loadCollections();
+      return;
+    }
+    setActiveNav('collections');
     showView('tasksView');
+    renderTasksHeader();
     await loadTasks();
   } else if (view === 'strategies') {
     setActiveNav('strategies');
@@ -176,9 +197,131 @@ async function loadHealth() {
   }
 }
 
-async function loadTasks() {
+/* ---------- collections & tasks list ---------- */
+async function loadCollections() {
   try {
-    state.tasks = await api('/api/tasks');
+    state.collections = await api('/api/collections');
+    renderCollectionList();
+  } catch (e) {
+    toast(`加载任务集合失败: ${e.message}`, true);
+  }
+}
+
+function collectionRowHtml(c) {
+  const busy = state.parsing && state.parsingCollectionId === c.id;
+  const allParsed = c.task_count > 0 && c.parsed_count >= c.task_count;
+  let status = '<span class="task-status-unparsed">未解析</span>';
+  if (busy) {
+    status = `<div class="task-status"><span class="status-pill status-running">一键切题中…</span><div class="task-last-meta">正在处理集合内任务</div></div>`;
+  } else if (allParsed) {
+    status = `<div class="task-status"><span class="status-pill status-success">全部已解析</span><div class="task-last-meta">${c.parsed_count} / ${c.task_count} 个任务成功</div></div>`;
+  } else if (c.parsed_count > 0) {
+    status = `<div class="task-status"><span class="status-pill status-running">部分已解析</span><div class="task-last-meta">${c.parsed_count} / ${c.task_count} 个任务成功</div></div>`;
+  }
+  return `
+    <div class="task-row collection-row" onclick="enterCollection(${c.id})" title="点击进入任务集合">
+      <div class="task-row-icon collection-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 012-2h5l2 2h7a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/></svg>
+      </div>
+      <div class="task-row-main">
+        <div class="task-row-name">${escapeHtml(c.name)}</div>
+        <div class="task-row-desc">${escapeHtml(c.description || '暂无备注')} · 创建于 ${escapeHtml(fmtTime(c.created_at))}</div>
+      </div>
+      <div class="task-row-stats">
+        <span>${c.task_count} 个任务</span>
+        <span>${c.page_count} 页</span>
+      </div>
+      <div class="task-row-status">${status}</div>
+      <div class="task-row-actions" onclick="event.stopPropagation()">
+        <button class="btn btn-ghost-blue btn-sm" onclick="enterCollection(${c.id})">进入集合</button>
+        <button class="btn btn-primary btn-sm" onclick="openCollectionParseModal(${c.id})" ${state.parsing || !c.task_count ? 'disabled' : ''}>一键切题</button>
+        <button class="btn btn-danger-ghost btn-sm" onclick="askDeleteCollection(${c.id})" ${state.parsing ? 'disabled' : ''}>一键删除</button>
+      </div>
+    </div>`;
+}
+
+function renderCollectionList() {
+  const el = $('#collectionList');
+  const count = state.collections.length;
+  const navCount = $('#navCollectionCount');
+  if (navCount) navCount.textContent = count ? String(count) : '';
+  const sub = $('#collectionsSubtitle');
+  if (sub) sub.textContent = count
+    ? `共 ${count} 个任务集合 · 按创建时间倒序`
+    : '按创建时间倒序，点进集合查看和管理任务';
+
+  if (!count) {
+    el.innerHTML = `
+      <div class="empty-list-card">
+        <h3>还没有任务集合</h3>
+        <p>先创建一个任务集合，再在集合里上传试卷或批量上传 PDF。</p>
+        <div class="empty-actions">
+          <button class="btn btn-primary" onclick="openCollectionModal()">＋ 新建任务集合</button>
+        </div>
+      </div>`;
+    return;
+  }
+  el.innerHTML = state.collections.map(collectionRowHtml).join('');
+}
+
+function openCollectionModal() {
+  $('#collectionForm').reset();
+  $('#collectionStatus').textContent = '';
+  openModal('#collectionModal');
+  setTimeout(() => $('#collectionName').focus(), 30);
+}
+
+async function handleCollectionSubmit(ev) {
+  ev.preventDefault();
+  const name = $('#collectionName').value.trim();
+  const description = $('#collectionDesc').value.trim();
+  if (!name) { toast('请填写集合名称', true); return; }
+  const btn = $('#collectionSubmitBtn');
+  btn.disabled = true;
+  try {
+    const created = await api('/api/collections', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, description }),
+    });
+    closeModal('#collectionModal');
+    await loadCollections();
+    toast(`任务集合「${created.name}」已创建`);
+  } catch (e) {
+    toast(`创建失败: ${e.message}`, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function enterCollection(collectionId) {
+  const c = state.collections.find(x => x.id === collectionId);
+  if (!c) {
+    await loadCollections();
+    return;
+  }
+  state.currentCollection = c;
+  state.view = 'tasks';
+  setActiveNav('collections');
+  showView('tasksView');
+  renderTasksHeader();
+  await loadTasks();
+}
+
+function backToCollections() {
+  navigate('collections');
+}
+
+function renderTasksHeader() {
+  const c = state.currentCollection;
+  const title = $('#tasksTitle');
+  if (title) title.textContent = c ? c.name : '任务';
+}
+
+async function loadTasks() {
+  if (!state.currentCollection) return;
+  try {
+    state.tasks = await api(`/api/tasks?collection_id=${state.currentCollection.id}`);
     renderTaskList();
   } catch (e) {
     toast(`加载任务列表失败: ${e.message}`, true);
@@ -229,17 +372,16 @@ function taskRowHtml(t) {
 function renderTaskList() {
   const el = $('#taskList');
   const count = state.tasks.length;
-  const navCount = $('#navTaskCount');
-  if (navCount) navCount.textContent = count ? String(count) : '';
+  renderTasksHeader();
   const sub = $('#tasksSubtitle');
   if (sub) sub.textContent = count
-    ? `共 ${count} 个任务 · 按上传时间倒序，最新上传的任务排在最上面`
+    ? `集合内共 ${count} 个任务 · 按上传时间倒序，最新上传的任务排在最上面`
     : '按上传时间倒序，最新上传的任务排在最上面';
 
   if (!count) {
     el.innerHTML = `
       <div class="empty-list-card">
-        <h3>还没有任务</h3>
+        <h3>当前集合还没有任务</h3>
         <p>普通上传：多个 PDF / 图片混合都会归属同一个任务，文件顺序即页面顺序；批量上传：每个 PDF 会创建独立任务。</p>
         <div class="empty-actions">
           <button class="btn btn-ghost-blue" onclick="openBatchUpload()">＋ 批量上传 PDF</button>
@@ -367,11 +509,17 @@ async function openParseModal(taskId) {
     toast('当前有任务正在解析，请等待完成后再操作', true);
     return;
   }
+  state.parseMode = 'task';
   state.parseDetail = null;
   state.parseTaskId = taskId;
+  state.parseCollectionId = null;
+  state.parseCollectionName = '';
+  state.parseCollectionTasks = [];
   state.parseStrategies = [];
   state.selectedStrategy = null;
+  state.collectionProgressText = '';
   openModal('#parseModal');
+  $('#parseModalTitlePrefix').textContent = '解析任务';
   $('#parseTaskName').textContent = '加载中…';
   $('#strategyCards').innerHTML = '<div class="list-loading muted">加载中…</div>';
   $('#parseHint').textContent = '';
@@ -386,6 +534,43 @@ async function openParseModal(taskId) {
   } catch (e) {
     closeModal('#parseModal');
     toast(`加载解析策略失败: ${e.message}`, true);
+  }
+}
+
+async function openCollectionParseModal(collectionId) {
+  if (state.parsing) {
+    toast('当前有任务正在解析，请等待完成后再操作', true);
+    return;
+  }
+  const coll = state.collections.find(c => c.id === collectionId);
+  if (!coll) return;
+  state.parseMode = 'collection';
+  state.parseTaskId = null;
+  state.parseCollectionId = collectionId;
+  state.parseCollectionName = coll.name;
+  state.parseCollectionTasks = [];
+  state.parseStrategies = [];
+  state.selectedStrategy = null;
+  state.collectionProgressText = '';
+  openModal('#parseModal');
+  $('#parseModalTitlePrefix').textContent = '一键切题';
+  $('#parseTaskName').textContent = coll.name;
+  $('#strategyCards').innerHTML = '<div class="list-loading muted">加载中…</div>';
+  $('#parseHint').textContent = '';
+  try {
+    const [tasks, list] = await Promise.all([
+      api(`/api/tasks?collection_id=${collectionId}`),
+      api('/api/strategies'),
+    ]);
+    state.parseStrategies = list || [];
+    const pending = (tasks || []).filter(t => !(t.last_run && t.last_run.status === 'success'));
+    state.parseCollectionTasks = pending;
+    const firstAvailable = state.parseStrategies.find(s => s.available);
+    state.selectedStrategy = firstAvailable ? firstAvailable.id : null;
+    renderStrategies();
+  } catch (e) {
+    closeModal('#parseModal');
+    toast(`加载集合任务失败: ${e.message}`, true);
   }
 }
 
@@ -418,7 +603,11 @@ function updateParseTimer() {
   if (!state.parsing || !state.parseStartedAt) return;
   const elapsed = fmtLiveMs(Date.now() - state.parseStartedAt);
   const hint = $('#parseHint');
-  if (hint) hint.textContent = '正在调用策略解析任务，请保持页面打开…';
+  if (hint) {
+    hint.textContent = state.parseMode === 'collection'
+      ? (state.collectionProgressText || '正在依次解析集合内任务，请保持页面打开…')
+      : '正在调用策略解析任务，请保持页面打开…';
+  }
   const timerEl = $('#parseElapsed');
   if (timerEl) {
     timerEl.textContent = `已用时 ${elapsed}`;
@@ -451,19 +640,34 @@ function updateParseControls() {
   const hint = $('#parseHint');
   if (!btn) return;
   const s = state.selectedStrategy;
-  btn.disabled = state.parsing || !s;
-  btn.textContent = state.parsing ? '解析中…' : '开始解析';
+  const isCollection = state.parseMode === 'collection';
+  const pendingCount = (state.parseCollectionTasks || []).length;
+  const noPending = isCollection && pendingCount === 0;
+  btn.disabled = state.parsing || !s || noPending;
+  btn.textContent = state.parsing
+    ? (isCollection ? '一键切题中…' : '解析中…')
+    : (isCollection ? `开始一键切题（${pendingCount}）` : '开始解析');
   if (state.parsing) {
     updateParseTimer();
+  } else if (noPending) {
+    hint.textContent = '集合内任务均已成功解析，无需重复切题；如需重跑请在集合内对单个任务操作';
   } else if (s) {
-    hint.textContent = `当前选择：${(state.parseStrategies || []).find(x => x.id === s)?.name || s}`;
+    const name = (state.parseStrategies || []).find(x => x.id === s)?.name || s;
+    hint.textContent = isCollection
+      ? `当前选择：${name}；将依次解析 ${pendingCount} 个未成功解析的任务（已成功解析的自动跳过）`
+      : `当前选择：${name}`;
   } else {
     hint.textContent = '没有可用的解析策略，请先配置 API 环境变量';
   }
 }
 
 async function startParse() {
-  if (state.parsing || !state.selectedStrategy || !state.parseTaskId) return;
+  if (state.parsing || !state.selectedStrategy) return;
+  if (state.parseMode === 'collection') {
+    await startCollectionParse();
+    return;
+  }
+  if (!state.parseTaskId) return;
   const taskId = state.parseTaskId;
   const strategy = state.selectedStrategy;
   state.parsing = true;
@@ -492,6 +696,58 @@ async function startParse() {
     updateParseControls();
     await loadTasks();
   }
+}
+
+async function startCollectionParse() {
+  const tasks = (state.parseCollectionTasks || []).slice();
+  const strategy = state.selectedStrategy;
+  const cid = state.parseCollectionId;
+  const cname = state.parseCollectionName;
+  if (!tasks.length || !cid || !strategy) return;
+  state.parsing = true;
+  state.parsingCollectionId = cid;
+  state.collectionProgressText = '';
+  startParseTimer();
+  renderCollectionList();
+  updateParseControls();
+  let ok = 0, fail = 0, totalCost = 0, totalDuration = 0;
+  let lastErr = '';
+  try {
+    for (let i = 0; i < tasks.length; i++) {
+      const t = tasks[i];
+      state.parsingTaskId = t.id;
+      state.collectionProgressText = `正在一键切题 ${i + 1}/${tasks.length}：${t.name}`;
+      const nameEl = $('#parseTaskName');
+      if (nameEl) nameEl.textContent = `${cname}（${i + 1}/${tasks.length}）`;
+      updateParseTimer();
+      try {
+        const run = await api(`/api/tasks/${t.id}/runs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ strategy, config: {} }),
+        });
+        totalCost += Number(run.cost_cny || 0);
+        totalDuration += Number(run.duration_ms || 0);
+        if (run.status === 'success') ok++;
+        else { fail++; lastErr = run.error || '未知错误'; }
+      } catch (e) {
+        fail++;
+        lastErr = e.message;
+      }
+    }
+  } finally {
+    stopParseTimer();
+    state.parsing = false;
+    state.parsingTaskId = null;
+    state.parsingCollectionId = null;
+    state.collectionProgressText = '';
+    updateParseControls();
+    closeModal('#parseModal');
+    await loadCollections();
+    if (state.currentCollection && state.currentCollection.id === cid) await loadTasks();
+  }
+  const summary = `一键切题完成：成功 ${ok} / ${tasks.length}${fail ? `，失败 ${fail}（${lastErr}）` : ''}；累计耗时 ${fmtMs(totalDuration)}，累计成本 ${fmtCost(totalCost)}`;
+  toast(summary, fail > 0 && ok === 0);
 }
 
 /* ---------- result modal: latest run by default, history switchable ---------- */
@@ -796,6 +1052,9 @@ function openUpload() {
   $('#uploadName').value = uploadTimestampName();
   $('#uploadFilePreview').innerHTML = '';
   $('#uploadStatus').textContent = '';
+  const hint = $('#uploadCollectionHint');
+  if (hint) hint.textContent = state.currentCollection
+    ? `上传目标集合：${state.currentCollection.name}` : '未选择任务集合';
   renderUploadPreview();
   $('#uploadName').focus();
 }
@@ -819,9 +1078,11 @@ async function handleUploadSubmit(ev) {
   const files = state.uploadFiles.length ? state.uploadFiles : Array.from($('#uploadFiles').files || []);
   if (!name) { toast('请填写任务名称', true); return; }
   if (!files.length) { toast('请选择试卷文件', true); return; }
+  if (!state.currentCollection) { toast('请先进入一个任务集合', true); return; }
   const fd = new FormData();
   fd.append('name', name);
   fd.append('description', desc);
+  fd.append('collection_id', String(state.currentCollection.id));
   for (const f of files) fd.append('files', f, f.name);
   const btn = $('#uploadSubmitBtn');
   const statusEl = $('#uploadStatus');
@@ -852,6 +1113,9 @@ function openBatchUpload() {
   $('#batchUploadForm').reset();
   $('#batchFilePreview').innerHTML = '';
   $('#batchStatus').textContent = '';
+  const hint = $('#batchCollectionHint');
+  if (hint) hint.textContent = state.currentCollection
+    ? `上传目标集合：${state.currentCollection.name}` : '未选择任务集合';
   renderBatchPreview();
 }
 function closeBatchUpload() {
@@ -904,7 +1168,9 @@ async function handleBatchSubmit(ev) {
   if (!files.length) { toast('请选择至少一个 PDF 文件', true); return; }
   const err = batchSelectionError(files);
   if (err) { toast(err, true); return; }
+  if (!state.currentCollection) { toast('请先进入一个任务集合', true); return; }
   const fd = new FormData();
+  fd.append('collection_id', String(state.currentCollection.id));
   for (const f of files) fd.append('files', f, f.name);
   const btn = $('#batchSubmitBtn');
   const statusEl = $('#batchStatus');
@@ -928,16 +1194,37 @@ function askDeleteTask(taskId) {
   const t = state.tasks.find(x => x.id === taskId);
   if (!t) return;
   state.pendingDeleteTaskId = taskId;
+  state.pendingDeleteCollectionId = null;
   $('#confirmTitle').textContent = '确认删除任务';
   $('#confirmMessage').textContent = `确定删除任务「${t.name}」吗？其文件、解析记录和运行产物将一并删除。`;
   openModal('#confirmModal');
 }
+
+function askDeleteCollection(collectionId) {
+  const c = state.collections.find(x => x.id === collectionId);
+  if (!c) return;
+  state.pendingDeleteCollectionId = collectionId;
+  state.pendingDeleteTaskId = null;
+  $('#confirmTitle').textContent = '确认删除任务集合';
+  $('#confirmMessage').textContent = `确定删除任务集合「${c.name}」吗？集合内 ${c.task_count} 个任务及其上传文件、解析记录和运行产物将一并删除，不可恢复。`;
+  openModal('#confirmModal');
+}
+
 async function confirmDeleteTask() {
   const taskId = state.pendingDeleteTaskId;
-  if (taskId == null) return;
+  const collectionId = state.pendingDeleteCollectionId;
+  if (taskId == null && collectionId == null) return;
   const btn = $('#confirmOkBtn');
   btn.disabled = true;
   try {
+    if (collectionId != null) {
+      const res = await api(`/api/collections/${collectionId}`, { method: 'DELETE' });
+      state.pendingDeleteCollectionId = null;
+      closeModal('#confirmModal');
+      await loadCollections();
+      toast(`任务集合已删除（含 ${res.deleted_tasks || 0} 个任务）`);
+      return;
+    }
     await api(`/api/tasks/${taskId}`, { method: 'DELETE' });
     state.pendingDeleteTaskId = null;
     closeModal('#confirmModal');
@@ -972,6 +1259,9 @@ document.addEventListener('DOMContentLoaded', () => {
   modalCloseOnBackdrop('#resultModal');
   modalCloseOnBackdrop('#confirmModal');
   modalCloseOnBackdrop('#pricingModal');
+  modalCloseOnBackdrop('#collectionModal');
+
+  $('#collectionForm').addEventListener('submit', handleCollectionSubmit);
 
   $('#uploadForm').addEventListener('submit', handleUploadSubmit);
   $('#uploadPickBtn').addEventListener('click', pickUploadFiles);
@@ -1002,11 +1292,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      ['#uploadModal', '#batchUploadModal', '#paperModal', '#parseModal', '#resultModal', '#confirmModal', '#pricingModal']
+      ['#uploadModal', '#batchUploadModal', '#paperModal', '#parseModal', '#resultModal', '#confirmModal', '#pricingModal', '#collectionModal']
         .forEach(closeModal);
       $$('.image-lightbox').forEach(el => el.remove());
     }
   });
   loadHealth();
-  navigate('tasks');
+  navigate('collections');
 });

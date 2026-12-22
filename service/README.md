@@ -71,7 +71,10 @@
 ## 主要接口
 
 - `GET /api/health`、`GET /api/strategies`
-- `GET /api/tasks`、`POST /api/tasks`（multipart：`name`、`description`、`files` 多个）
+- `GET /api/collections`、`POST /api/collections`（`{"name","description"}` 新建任务集合）
+- `GET /api/collections/{id}`、`DELETE /api/collections/{id}`（删除集合及其全部任务、上传文件、解析产物）
+- `GET /api/tasks?collection_id={id}`（按集合过滤任务）、`POST /api/tasks`（multipart：`name`、`description`、`collection_id`、`files` 多个）
+- `POST /api/tasks/batch`（multipart：`collection_id`、`files` 多个 PDF）
 - `GET /api/tasks/{id}`、`DELETE /api/tasks/{id}`
 - `PUT /api/tasks/{id}/files/order`（`{"file_ids": [...]}` 调整文件顺序）
 - `POST /api/tasks/{id}/runs`（`{"strategy": "tencent_async" | "workflow_7bad" | "agent_vision", "config": {...}}`，同步返回解析结果）
