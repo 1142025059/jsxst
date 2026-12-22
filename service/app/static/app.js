@@ -28,6 +28,7 @@ const state = {
   batchFiles: [],
   pendingDeleteTaskId: null,
   pendingDeleteCollectionId: null,
+  pendingConfirmAction: null,
   pricingRows: null,
 };
 
@@ -664,7 +665,7 @@ function updateParseControls() {
 async function startParse() {
   if (state.parsing || !state.selectedStrategy) return;
   if (state.parseMode === 'collection') {
-    await startCollectionParse();
+    askConfirmCollectionParse();
     return;
   }
   if (!state.parseTaskId) return;
@@ -696,6 +697,23 @@ async function startParse() {
     updateParseControls();
     await loadTasks();
   }
+}
+
+function askConfirmCollectionParse() {
+  const tasks = state.parseCollectionTasks || [];
+  const strategyId = state.selectedStrategy;
+  if (!tasks.length || !strategyId || !state.parseCollectionId) return;
+  const s = (state.parseStrategies || []).find(x => x.id === strategyId);
+  const strategyName = s ? s.name : strategyId;
+  state.pendingConfirmAction = 'parse-collection';
+  state.pendingDeleteTaskId = null;
+  state.pendingDeleteCollectionId = null;
+  $('#confirmTitle').textContent = '确认一键切题';
+  $('#confirmMessage').textContent = `确定使用「${strategyName}」依次解析集合「${state.parseCollectionName}」内 ${tasks.length} 个未成功解析的任务吗？解析会调用外部 API/模型并产生费用。`;
+  const btn = $('#confirmOkBtn');
+  btn.textContent = '确认切题';
+  btn.className = 'btn btn-primary';
+  openModal('#confirmModal');
 }
 
 async function startCollectionParse() {
@@ -1190,24 +1208,52 @@ async function handleBatchSubmit(ev) {
 }
 
 /* ---------- delete confirm ---------- */
+function resetConfirmButton(text, cls) {
+  const btn = $('#confirmOkBtn');
+  if (!btn) return;
+  btn.textContent = text;
+  btn.className = cls;
+  btn.disabled = false;
+}
+
 function askDeleteTask(taskId) {
   const t = state.tasks.find(x => x.id === taskId);
   if (!t) return;
+  state.pendingConfirmAction = 'delete-task';
   state.pendingDeleteTaskId = taskId;
   state.pendingDeleteCollectionId = null;
   $('#confirmTitle').textContent = '确认删除任务';
   $('#confirmMessage').textContent = `确定删除任务「${t.name}」吗？其文件、解析记录和运行产物将一并删除。`;
+  resetConfirmButton('确认删除', 'btn btn-danger');
   openModal('#confirmModal');
 }
 
 function askDeleteCollection(collectionId) {
   const c = state.collections.find(x => x.id === collectionId);
   if (!c) return;
+  state.pendingConfirmAction = 'delete-collection';
   state.pendingDeleteCollectionId = collectionId;
   state.pendingDeleteTaskId = null;
   $('#confirmTitle').textContent = '确认删除任务集合';
   $('#confirmMessage').textContent = `确定删除任务集合「${c.name}」吗？集合内 ${c.task_count} 个任务及其上传文件、解析记录和运行产物将一并删除，不可恢复。`;
+  resetConfirmButton('确认删除', 'btn btn-danger');
   openModal('#confirmModal');
+}
+
+async function handleConfirmAction() {
+  if (state.pendingConfirmAction === 'parse-collection') {
+    const btn = $('#confirmOkBtn');
+    btn.disabled = true;
+    state.pendingConfirmAction = null;
+    closeModal('#confirmModal');
+    try {
+      await startCollectionParse();
+    } finally {
+      btn.disabled = false;
+    }
+    return;
+  }
+  await confirmDeleteTask();
 }
 
 async function confirmDeleteTask() {
@@ -1220,6 +1266,7 @@ async function confirmDeleteTask() {
     if (collectionId != null) {
       const res = await api(`/api/collections/${collectionId}`, { method: 'DELETE' });
       state.pendingDeleteCollectionId = null;
+      state.pendingConfirmAction = null;
       closeModal('#confirmModal');
       await loadCollections();
       toast(`任务集合已删除（含 ${res.deleted_tasks || 0} 个任务）`);
@@ -1227,6 +1274,7 @@ async function confirmDeleteTask() {
     }
     await api(`/api/tasks/${taskId}`, { method: 'DELETE' });
     state.pendingDeleteTaskId = null;
+    state.pendingConfirmAction = null;
     closeModal('#confirmModal');
     await loadTasks();
     toast('任务已删除');
@@ -1287,7 +1335,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   $('#runParseBtn').addEventListener('click', startParse);
-  $('#confirmOkBtn').addEventListener('click', confirmDeleteTask);
+  $('#confirmOkBtn').addEventListener('click', handleConfirmAction);
   $('#showAllBoxes').onchange = (e) => { state.showAllBoxes = e.target.checked; renderViewer(); };
 
   document.addEventListener('keydown', (e) => {
