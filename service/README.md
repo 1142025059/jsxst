@@ -2,6 +2,15 @@
 
 > 总入口见 [`../README.md`](../README.md)。本目录提供一个可直接运行的轻量前端/后端服务：上传试卷任务、按顺序管理多文件、选择策略解析题目、查看定位框与裁剪图，并统计每次解析的耗时、外部调用次数与预估成本。
 
+## 快捷启动（桌面一键打开）
+
+项目根目录提供与 notebook 类似的启动方式：
+
+- `launch.vbs`：后台静默执行 `dev.bat start`，等待 `http://127.0.0.1:8001/api/health` 就绪后，用默认浏览器打开页面。
+- `dev.ps1 start|stop|status|restart`：管理本项目的 uvicorn 进程（仅匹配 `--port 8001`，不会影响 notebook 的 8000 服务），日志在 `service/data/uvicorn.log` / `uvicorn.err.log`。
+- `dev.bat`：双击/命令行入口，转发到 `dev.ps1`。
+- 桌面快捷方式：目标为 `wscript.exe "<项目根>\launch.vbs"`，图标使用 `service/app/static/favicon.ico`。
+
 ## 快速启动
 
 ```powershell
