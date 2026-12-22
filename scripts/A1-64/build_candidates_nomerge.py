@@ -107,6 +107,14 @@ def build_page_no_attach(bc, im, l, r, mask, rows, font, page, colno):
     return lines + figs
 
 
+def layout_no_ocr(v6, im):
+    """Same column layout/mask as v6.layout, without the unused RapidOCR calls."""
+    mask0 = np.array(im.convert('L')) < 170
+    mask, _cleared = v6.clean_margin(mask0)
+    for l, r in v6.columns(mask):
+        yield l, r, mask[:, l:r]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", default="qwen3.5-ocr")
@@ -140,10 +148,10 @@ def main():
                 if x1 - x0 < 2 or y1 - y0 < 2:
                     continue
                 qlines.append(dict(x0=x0, y0=y0, x1=x1, y1=y1, text=ln["text"]))
-            layout_cols = [(l, r, mask, rows) for l, r, mask, rows in v6.layout(im, page=pi)]
+            layout_cols = list(layout_no_ocr(v6, im))
             page_blocks = []
             page_fonts = []
-            for ci, (l, r, mask, _rows) in enumerate(layout_cols, 1):
+            for ci, (l, r, mask) in enumerate(layout_cols, 1):
                 rows = []
                 for q in qlines:
                     # assign by maximum horizontal overlap with the column
@@ -163,7 +171,7 @@ def main():
                     bb["_font"] = font
                 page_blocks += nb
             page_blocks, n_tail = bcs.merge_cross_column_text_tails(
-                page_blocks, qlines, [(l, r) for l, r, _, _ in layout_cols], min(page_fonts) if page_fonts else 28)
+                page_blocks, qlines, [(l, r) for l, r, _ in layout_cols], min(page_fonts) if page_fonts else 28)
             page_blocks, sf_stats, dropped = bcs.split_absorb_furniture(im, page_blocks)
             for r in dropped:
                 furniture.append(dict(page=pi, bbox=[int(r[0]), int(r[1]), int(r[2]), int(r[3])]))

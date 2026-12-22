@@ -45,8 +45,8 @@
      - 将任务的有序页面合成为一个多页 PDF 提交；
      - **只做一条轻量规则**：同一个 `ResultList` 中的多个 `Coord` 按其 `CoordPageIndex` 合并为同一道题的多个片段（覆盖跨栏/跨页）；不做扩框、空白涂白、孤儿合并等额外后处理；空文本整题条目原样保留。
      - 提交接口不自动重试，避免重复计费；同一 `JobId` 轮询查询不计费。
-   - `workflow_7bad`：原 `scripts/A1-36` 工作流（历史仅在 7 个 bad case 上验证）。
-     - `qwen3.5-ocr` 行级 OCR → 本地候选块 → `deepseek-flash` 语义分组 → 原 `postprocess_expand` 扩框/后处理；
+   - `workflow_7bad`：`scripts/A1-64` 切题工作流（judge v2 五套评估集综合通过率 99.66%，当前工作流最好版本）。
+     - `qwen3.5-ocr` 行级 OCR → 本地候选块 → `deepseek-flash` 语义分组 → 伪图示过滤 + 原 `postprocess_expand` 扩框/后处理；
      - 每次运行使用独立工作目录 `service/data/runs/run_<id>/workflow`，不会覆盖历史结果。
 3. **统计与成本**
    - 记录每次解析的开始/结束时间、总耗时（`duration_ms`）；
@@ -88,7 +88,7 @@ service/
 │   ├── strategies/
 │   │   ├── common.py    # StrategyResult / 成本计算
 │   │   ├── tencent.py   # 腾讯云异步试卷切题
-│   │   └── workflow.py  # A1-36 工作流封装
+│   │   └── workflow.py  # A1-64 工作流封装
 │   └── static/          # 前端 index.html / app.js / style.css
 ├── requirements.txt
 └── README.md

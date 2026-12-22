@@ -145,7 +145,8 @@ def clean_call_with_retries(rg, base_prompt, image, key, max_attempts=3):
             res = None; cont = None
             err = repr(e)
         attempts.append(dict(attempt=ai + 1, error=err, finish=(res or {}).get("finish"),
-                             content_len=len(cont or "")))
+                             content_len=len(cont or ""),
+                             usage=(res or {}).get("usage"), seconds=(res or {}).get("seconds")))
         prev_content = cont if cont else None
         time.sleep(1.0)
     return obj, cont, res, err, attempts

@@ -1,10 +1,10 @@
-"""Legacy A1-36 workflow strategy (validated on the historical 7 bad cases).
+"""A1-64 workflow strategy (best judge-v2 version across the five eval sets).
 
-Stages (same implementation as scripts/A1-36/run_stages.py):
-  1. extract_qwen35_ocr.py       qwen3.5-ocr line-level OCR (parallel DashScope calls, default 4 workers)
-  2. build_candidates_nomerge.py local candidate blocks (RapidOCR probe cache may be used)
-  3. run_grouping_v32.py         deepseek-flash semantic grouping (external DeepSeek calls)
-  4. postprocess_expand.py       bounded blanking + expanded boxes (local, existing workflow logic)
+Stages (implementation from scripts/A1-64/):
+  1. extract_qwen35_ocr.py       qwen3.5-ocr line-level OCR (parallel DashScope calls)
+  2. build_candidates_nomerge.py local candidate blocks + candidate_filter pseudo-figure filter
+  3. run_grouping_v32.py         deepseek-flash thinking semantic grouping (external calls)
+  4. run_clean.py                rule postprocess + deepseek-flash all-block VLM cleanup
 
 Each run gets its own workspace under service/data/runs/run_<id>/workflow so runs cannot
 overwrite each other's predictions/freeze files.
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shutil
 import sys
 import threading
@@ -31,7 +32,7 @@ from .common import (
 )
 
 WORKFLOW_LOCK = threading.Lock()
-SCRIPTS_A36 = PROJECT_ROOT / "scripts" / "A1-36"
+SCRIPTS = PROJECT_ROOT / "scripts" / "A1-64"
 
 
 def _load_module(path: Path, name: str):
@@ -44,9 +45,9 @@ def _load_module(path: Path, name: str):
 
 
 def _ensure_placeholder_tasks_file() -> None:
-    """Legacy modules read data/A1-36/tasks.json at import time; data/ is git-ignored.
+    """A1-64's grouping module reads data/A1-36/tasks.json at import time; data/ is git-ignored.
 
-    Create an empty placeholder in a fresh clone before importing the modules. The module
+    Create an empty placeholder in a fresh clone before importing the module. The module
     globals TASKS are patched immediately afterward for each isolated run.
     """
     p = PROJECT_ROOT / "data" / "A1-36" / "tasks.json"
@@ -62,6 +63,13 @@ def _run_main(module, argv: list[str]) -> None:
         module.main()
     finally:
         sys.argv = old
+
+
+def _merge_usage(dst: dict[str, Any], src: dict[str, Any] | None) -> None:
+    """Accumulate OpenAI-compatible usage dicts (tokens + cache fields)."""
+    for k, v in (src or {}).items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            dst[k] = dst.get(k, 0) + v
 
 
 def run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] | None = None) -> StrategyResult:
@@ -87,10 +95,12 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
         shutil.copyfile(src, input_dir / name)
         names.append(name)
     tasks = {1: names}
+    (work / "tasks.json").write_text(json.dumps({"1": names}, ensure_ascii=False, indent=2), encoding="utf-8")
     total_pages = len(names)
     usage_records: list[dict[str, Any]] = []
     stage_timings_ms: dict[str, int] = {}
     run_tag = f"jsxst_{run_dir.name}"
+    workers = max(1, int(os.environ.get("JSXST_OCR_WORKERS", "4") or 4))
 
     _ensure_placeholder_tasks_file()
     t_all = time.perf_counter()
@@ -98,15 +108,16 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
     # ---------- Stage 1: qwen3.5-ocr line-level OCR ----------
     t0 = time.perf_counter()
     try:
-        m_ocr = _load_module(SCRIPTS_A36 / "extract_qwen35_ocr.py", f"{run_tag}_ocr")
+        m_ocr = _load_module(SCRIPTS / "extract_qwen35_ocr.py", f"{run_tag}_ocr")
         m_ocr.INPUT = input_dir
         m_ocr.OUT = work / "ocr_qwen35"
         m_ocr.TASKS = tasks
-        _run_main(m_ocr, ["extract_ocr", "all"])
+        if hasattr(m_ocr, "WORKERS"):
+            m_ocr.WORKERS = workers
+        _run_main(m_ocr, ["extract_ocr"])
     except Exception as exc:
         raise StrategyError(f"工作流 OCR 阶段异常: {type(exc).__name__}: {exc}") from exc
-    ocr_elapsed_ms = round((time.perf_counter() - t0) * 1000)
-    stage_timings_ms["ocr"] = ocr_elapsed_ms
+    stage_timings_ms["ocr"] = round((time.perf_counter() - t0) * 1000)
 
     q_prompt = q_completion = q_total = 0
     q_seconds = 0.0
@@ -144,40 +155,55 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
     if ocr_errors:
         raise StrategyError("工作流 OCR 阶段存在失败页面: " + "; ".join(ocr_errors[:4]), usage_records)
 
-    # ---------- Stage 2: candidate blocks (local) ----------
+    # ---------- Stage 2: candidate blocks + pseudo-figure filter (local) ----------
     t0 = time.perf_counter()
     try:
-        m_cand = _load_module(SCRIPTS_A36 / "build_candidates_nomerge.py", f"{run_tag}_cand")
+        m_cand = _load_module(SCRIPTS / "build_candidates_nomerge.py", f"{run_tag}_cand")
         m_cand.INPUT = input_dir
         m_cand.OUTBASE = work
         m_cand.TASKS = tasks
         _run_main(m_cand, ["build_candidates", "--engine", "qwen3.5-ocr", "--tag", "candidates"])
+
+        blocks_path = work / "candidates" / "t1" / "blocks.json"
+        raw_doc = json.loads(blocks_path.read_text(encoding="utf-8"))
+        raw_blocks = raw_doc.get("blocks") or []
+        (work / "candidates" / "t1" / "blocks_raw.json").write_text(
+            json.dumps(raw_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        m_filter = _load_module(SCRIPTS / "candidate_filter.py", f"{run_tag}_filter")
+        filtered_doc, dropped_pseudo = m_filter.filter_blocks_doc(raw_doc, input_dir, names)
+        blocks_path.write_text(json.dumps(filtered_doc, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception as exc:
         raise StrategyError(f"工作流候选块阶段异常: {type(exc).__name__}: {exc}", usage_records) from exc
     stage_timings_ms["candidates"] = round((time.perf_counter() - t0) * 1000)
 
-    blocks_doc = json.loads((work / "candidates" / "t1" / "blocks.json").read_text(encoding="utf-8"))
-    blocks = blocks_doc.get("blocks") or []
+    blocks = filtered_doc.get("blocks") or []
     blocks_by_id = {b["id"]: b for b in blocks}
 
-    # ---------- Stage 3: deepseek-flash semantic grouping ----------
+    # A1-64 expects a stage directory <proj>/data/A1-64/<tag> holding group_think / rule_post / clean.
+    a1root = work / "a1_64"
+    stage_dir = a1root / "data" / "A1-64" / "service"
+    group_out = stage_dir / "group_think"
+
+    # ---------- Stage 3: deepseek-flash thinking semantic grouping ----------
     t0 = time.perf_counter()
     group_error: str | None = None
     try:
-        m_group = _load_module(SCRIPTS_A36 / "run_grouping_v32.py", f"{run_tag}_group")
+        m_group = _load_module(SCRIPTS / "run_grouping_v32.py", f"{run_tag}_group")
         m_group.DATA = work
         m_group.INPUT = input_dir
         m_group.CANDS = work / "candidates"
-        m_group.OUT_DIR = work / "group_prompt_v3_2"
-        m_group.PROMPT_FILE = SCRIPTS_A36 / "frozen" / "prompt_v3_2.txt"
-        m_group.SCHEMA_FILE = SCRIPTS_A36 / "frozen" / "schema.json"
+        m_group.OUT_DIR = group_out
+        m_group.PROMPT_FILE = SCRIPTS / "prompt_v3_2.txt"
+        m_group.SCHEMA_FILE = SCRIPTS / "schema.json"
         m_group.TASKS = tasks
+        m_group.PARAMS = {"thinking": {"type": "enabled"}}
+        m_group.MAX_TOKENS = 8192
         _run_main(m_group, ["group", "--live"])
     except Exception as exc:
         group_error = f"{type(exc).__name__}: {exc}"
     stage_timings_ms["grouping"] = round((time.perf_counter() - t0) * 1000)
 
-    group_pred_path = work / "group_prompt_v3_2" / "predictions.json"
+    group_pred_path = group_out / "predictions.json"
     d_prompt = d_completion = d_total = 0
     d_hit = d_miss = 0
     d_calls = 0
@@ -198,11 +224,12 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
         d_duration_ms = round(float(gt.get("api_seconds") or 0.0) * 1000)
         d_detail = {"attempts": len(attempts), "reported_models": d_reported_models,
                     "cache_hit_tokens": d_hit, "cache_miss_tokens": d_miss,
+                    "thinking": True,
                     "pricing_note": "按 deepseek-flash 人民币高峰价估算：缓存命中 ¥0.04/M、未命中 ¥2/M、输出 ¥8/M；空闲时段 5 折。"}
     else:
         d_cny = 0.0
         d_duration_ms = stage_timings_ms.get("grouping", 0)
-        d_detail = {"attempts": 0}
+        d_detail = {"attempts": 0, "thinking": True}
     d_usage = make_usage(
         "deepseek",
         "deepseek-flash",
@@ -221,24 +248,86 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
         msg = d_error_from_pred or group_error or "未生成分组结果"
         raise StrategyError(f"工作流分组阶段失败: {msg}", usage_records)
 
-    # ---------- Stage 4: existing postprocess (bounded blanking + expanded boxes) ----------
+    # ---------- Stage 4: rule postprocess + VLM all-block clean (A1-64) ----------
     t0 = time.perf_counter()
     try:
-        m_post = _load_module(SCRIPTS_A36 / "postprocess_expand.py", f"{run_tag}_post")
-        m_post.SRC = work
-        m_post.INPUT = input_dir
-        m_post.CANDS = work / "candidates"
-        m_post.GROUP = work / "group_prompt_v3_2" / "predictions.json"
-        m_post.OUT = work / "post"
-        m_post.main()
+        m_clean = _load_module(SCRIPTS / "run_clean.py", f"{run_tag}_clean")
+        m_clean.PROJ = a1root
+        # run_clean uses PROJ/data/A1-64/<tag> for its stage outputs; --base test maps to D36.
+        m_clean.D36 = work
+        m_clean.D57 = work
+        m_clean.D61 = work
+        m_clean.D61B = work
+        _run_main(m_clean, ["clean", "--base", "test", "--tag", "service", "--workers", str(workers)])
     except Exception as exc:
-        raise StrategyError(f"工作流后处理阶段异常: {type(exc).__name__}: {exc}", usage_records) from exc
-    stage_timings_ms["postprocess"] = round((time.perf_counter() - t0) * 1000)
+        raise StrategyError(f"工作流清洗阶段异常: {type(exc).__name__}: {exc}", usage_records) from exc
+    stage_timings_ms["clean"] = round((time.perf_counter() - t0) * 1000)
 
-    post_pred_path = work / "post" / "predictions.json"
-    if not post_pred_path.exists():
-        raise StrategyError("工作流后处理未生成 predictions.json", usage_records)
-    post_pred = json.loads(post_pred_path.read_text(encoding="utf-8"))
+    clean_dir = stage_dir / "clean"
+    clean_pred_path = clean_dir / "predictions.json"
+    if not clean_pred_path.exists():
+        raise StrategyError("工作流清洗阶段未生成 predictions.json", usage_records)
+
+    # Aggregate VLM cleanup usage (one JSON per called question, retry_log keeps every attempt).
+    c_calls = c_prompt = c_completion = c_total = 0
+    c_hit = c_miss = 0
+    c_seconds = 0.0
+    c_called_questions = 0
+    c_removed_total = 0
+    c_errors: list[str] = []
+    c_reported_models: list[str] = []
+    clean_usage_all: dict[str, Any] = {}
+    vlm_dir = clean_dir / "vlm"
+    if vlm_dir.exists():
+        for vf in sorted(vlm_dir.glob("*.json")):
+            try:
+                rec = json.loads(vf.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not rec.get("called"):
+                continue
+            c_called_questions += 1
+            log = rec.get("retry_log") or []
+            if log:
+                for a in log:
+                    c_calls += 1
+                    _merge_usage(clean_usage_all, a.get("usage"))
+                    c_seconds += float(a.get("seconds") or 0.0)
+            else:
+                resp = rec.get("response") or {}
+                c_calls += 1
+                _merge_usage(clean_usage_all, resp.get("usage"))
+                c_seconds += float(resp.get("seconds") or 0.0)
+                if resp.get("reported_model"):
+                    c_reported_models.append(str(resp["reported_model"]))
+            if rec.get("error"):
+                c_errors.append(f"{rec.get('case_id')}: {rec.get('error')}")
+            c_removed_total += len(rec.get("removed") or [])
+    c_prompt, c_completion, c_total = token_counts(clean_usage_all)
+    c_hit = int(clean_usage_all.get("prompt_cache_hit_tokens") or 0)
+    c_miss = int(clean_usage_all.get("prompt_cache_miss_tokens") or max(0, c_prompt - c_hit))
+    c_cny = deepseek_cost_cny(clean_usage_all)
+    c_usage = make_usage(
+        "deepseek",
+        "deepseek-flash",
+        "vlm_cleanup",
+        calls=c_calls,
+        duration_ms=round(c_seconds * 1000),
+        prompt_tokens=c_prompt,
+        completion_tokens=c_completion,
+        total_tokens=c_total,
+        cost_cny=c_cny,
+        cost_usd=0.0,
+        detail={"called_questions": c_called_questions,
+                "removed_blocks": c_removed_total,
+                "errors": c_errors,
+                "reported_models": sorted(set(c_reported_models)),
+                "cache_hit_tokens": c_hit, "cache_miss_tokens": c_miss,
+                "pricing_note": "按 deepseek-flash 人民币高峰价估算：缓存命中 ¥0.04/M、未命中 ¥2/M、输出 ¥8/M；空闲时段 5 折。"},
+    )
+    usage_records.append(c_usage)
+
+    post_pred = json.loads(clean_pred_path.read_text(encoding="utf-8"))
     ptask = (post_pred.get("tasks") or [{}])[0]
     raw_questions = ptask.get("questions") or []
     if not raw_questions:
@@ -290,7 +379,7 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
         crop_rel = None
         full_image = q.get("full_image")
         if full_image:
-            src_crop = work / "post" / full_image
+            src_crop = clean_dir / full_image
             if src_crop.exists():
                 dst_crop = run_dir / "crops" / f"q_{i:03d}{src_crop.suffix}"
                 dst_crop.parent.mkdir(parents=True, exist_ok=True)
@@ -303,11 +392,13 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
             "fragments": frags_out,
             "text": text_by_number.get(num, ""),
             "crop_path": crop_rel,
-            "source": {"post_id": q.get("id"), "full_image_legacy": full_image},
+            "source": {"post_id": q.get("id"), "full_image_legacy": full_image,
+                       "vlm_clean_called": q.get("vlm_clean_called"),
+                       "removed": q.get("removed")},
         })
 
     if not questions:
-        raise StrategyError("工作流后处理结果中没有有效坐标", usage_records)
+        raise StrategyError("工作流清洗结果中没有有效坐标", usage_records)
 
     stage_timings_ms["total"] = round((time.perf_counter() - t_all) * 1000)
     return StrategyResult(
@@ -319,8 +410,13 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
             "ocr_pages": total_pages,
             "ocr_lines": ocr_lines,
             "candidate_blocks": len(blocks),
+            "candidate_blocks_raw": len(raw_blocks),
+            "filtered_pseudo_figures": len(dropped_pseudo),
             "group_attempts": d_calls,
             "reported_models": d_reported_models,
-            "strategy_note": "切题工作流：qwen3.5-ocr 行定位 → 候选块 → deepseek-flash 分组 → 扩框/空白后处理。",
+            "clean_calls": c_calls,
+            "clean_questions": c_called_questions,
+            "clean_errors": c_errors,
+            "strategy_note": "切题工作流（A1-64）：qwen3.5-ocr 行定位 → 候选块+伪图示过滤 → deepseek-flash thinking 分组 → 规则扩框 + deepseek-flash 全块清洗。",
         },
     )
