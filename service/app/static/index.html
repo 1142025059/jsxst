@@ -49,8 +49,8 @@
           <p id="tasksSubtitle" class="page-sub">按上传时间倒序，最新上传的任务排在最上面</p>
         </div>
         <div class="page-actions">
-          <button class="btn btn-ghost" onclick="loadTasks()">刷新</button>
-          <button class="btn btn-primary" onclick="openUpload('tasks')">＋ 上传任务</button>
+          <button class="btn btn-ghost-blue" onclick="openBatchUpload()">＋ 批量上传 PDF</button>
+          <button class="btn btn-primary" onclick="openUpload()">＋ 上传任务</button>
         </div>
       </div>
       <div id="taskList" class="task-rows">
@@ -68,57 +68,124 @@
       </div>
       <div id="strategyInfoCards" class="strategy-info-grid"></div>
     </section>
+  </main>
 
-    <!-- 任务详情 -->
-    <section id="taskView" class="view hidden">
-      <div class="detail-top">
-        <button class="back-link" onclick="backToTasks()">← 返回我的任务</button>
+  <!-- 普通上传：多个文件（PDF/图片可混合）都归属同一个任务 -->
+  <div id="uploadModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>上传任务</h2>
+        <button class="btn btn-ghost btn-sm" onclick="closeUpload()">✕</button>
       </div>
-      <div class="page-head detail-head">
-        <div>
-          <h1 id="taskName"></h1>
-          <p id="taskDesc" class="page-sub"></p>
-          <div id="taskMeta" class="meta-line"></div>
+      <form id="uploadForm">
+        <label class="field">
+          <span>任务名称 *</span>
+          <input id="uploadName" type="text" required placeholder="例如：20261222_184512" />
+        </label>
+        <label class="field">
+          <span>备注（可选）</span>
+          <textarea id="uploadDesc" rows="2" placeholder="试卷来源、说明等"></textarea>
+        </label>
+        <div class="field">
+          <span>试卷文件（PDF / 图片，可多选、可混合）*</span>
+          <div class="upload-pick-row">
+            <button type="button" id="uploadPickBtn" class="btn btn-ghost-blue btn-sm">选择文件</button>
+            <span id="uploadPickHint" class="muted small">可上传多个 PDF / 图片；文件按选择顺序排列，第 i 个文件的内容排在第 i+1 个之前</span>
+          </div>
+          <input id="uploadFiles" type="file" multiple accept=".pdf,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff" class="upload-file-native" tabindex="-1" />
         </div>
-        <div class="page-actions">
-          <button id="parseToggleBtn" class="btn btn-ghost-blue">▶ 解析任务</button>
-          <button id="deleteTaskBtn" class="btn btn-danger-ghost">删除任务</button>
+        <div id="uploadFilePreview" class="upload-file-preview"></div>
+        <div class="modal-foot">
+          <span id="uploadStatus" class="muted"></span>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-ghost" onclick="closeUpload()">取消</button>
+            <button id="uploadSubmitBtn" type="submit" class="btn btn-primary">上传并创建任务</button>
+          </div>
         </div>
-      </div>
+      </form>
+    </div>
+  </div>
 
-      <section id="parsePanel" class="panel parse-panel hidden">
-        <div class="parse-panel-head">
-          <strong>选择解析策略</strong>
-          <span class="muted">每次解析都会记录耗时、外部调用次数与预估成本</span>
+  <!-- 批量上传：每个 PDF 建一个独立任务 -->
+  <div id="batchUploadModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>批量上传 PDF</h2>
+        <button class="btn btn-ghost btn-sm" onclick="closeBatchUpload()">✕</button>
+      </div>
+      <form id="batchUploadForm">
+        <p class="muted small">只能上传 PDF；每个独立的 PDF 文件会创建一个单独的任务，任务名使用 PDF 文件名。</p>
+        <div class="field">
+          <span>PDF 文件（可多选）*</span>
+          <div class="upload-pick-row">
+            <button type="button" id="batchPickBtn" class="btn btn-ghost-blue btn-sm">选择 PDF</button>
+            <span id="batchPickHint" class="muted small">支持多选；下次会记住上次选择的文件夹</span>
+          </div>
+          <input id="batchFiles" type="file" multiple accept=".pdf,application/pdf" class="upload-file-native" tabindex="-1" />
         </div>
-        <div id="strategyCards" class="strategy-cards"></div>
-        <div class="parse-panel-foot">
-          <span id="parseHint" class="muted"></span>
+        <div id="batchFilePreview" class="upload-file-preview"></div>
+        <div class="modal-foot">
+          <span id="batchStatus" class="muted"></span>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-ghost" onclick="closeBatchUpload()">取消</button>
+            <button id="batchSubmitBtn" type="submit" class="btn btn-primary">批量创建任务</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 试卷：文件顺序 + 页面顺序 -->
+  <div id="paperModal" class="modal hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h2>试卷 · <span id="paperModalTitle"></span></h2>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('#paperModal')">✕</button>
+      </div>
+      <div id="paperModalMeta" class="meta-line"></div>
+      <h3 class="paper-section-title">文件顺序</h3>
+      <p class="muted small paper-order-note">文件按顺序拼接成同一份试卷：第 i 个文件的页面全部排在第 i+1 个文件的页面之前。</p>
+      <div id="paperFilesList" class="paper-files-list"></div>
+      <h3 class="paper-section-title">页面顺序 <span id="paperPageCountBadge" class="badge"></span></h3>
+      <div id="fileList" class="paper-pages-grid"></div>
+    </div>
+  </div>
+
+  <!-- 解析：选择策略 -->
+  <div id="parseModal" class="modal hidden">
+    <div class="modal-card modal-parse">
+      <div class="modal-head">
+        <h2>解析任务 · <span id="parseTaskName"></span></h2>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('#parseModal')">✕</button>
+      </div>
+      <p class="muted small">选择解析策略；每次解析都会记录耗时、外部调用次数与预估成本。</p>
+      <div id="strategyCards" class="strategy-cards"></div>
+      <div class="parse-panel-foot">
+        <span id="parseHint" class="muted"></span>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" onclick="closeModal('#parseModal')">取消</button>
           <button id="runParseBtn" class="btn btn-primary" disabled>开始解析</button>
         </div>
-      </section>
+      </div>
+    </div>
+  </div>
 
-      <section class="panel">
+  <!-- 解析结果：默认最新，可切换历史 -->
+  <div id="resultModal" class="modal hidden">
+    <div class="modal-card modal-result">
+      <div class="modal-head">
+        <h2>解析结果 · <span id="resultTaskName"></span></h2>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('#resultModal')">✕</button>
+      </div>
+      <div class="result-toolbar">
+        <label>历史解析记录：
+          <select id="resultRunSelect" onchange="loadResultRun(Number(this.value))"></select>
+        </label>
+        <span id="resultRunHint" class="muted small"></span>
+      </div>
+      <div id="runDetailPanel" class="panel run-detail-panel hidden">
         <div class="section-head">
-          <h2>试卷 <span id="paperPageCountBadge" class="badge"></span></h2>
-          <span class="muted small">一个任务对应一份试卷，页面按 P1、P2… 顺序展示</span>
-        </div>
-        <div id="paperSourceLine" class="paper-source-line"></div>
-        <div id="fileList" class="paper-pages-grid"></div>
-      </section>
-
-      <section class="panel">
-        <div class="section-head">
-          <h2>解析历史 <span id="runCountBadge" class="badge"></span></h2>
-          <span class="muted small">点击某次解析查看结果与统计</span>
-        </div>
-        <div id="runList" class="run-list"></div>
-      </section>
-
-      <section id="runDetailPanel" class="panel hidden">
-        <div class="section-head">
-          <h2>解析结果 <span id="detailRunBadge" class="badge"></span></h2>
-          <button id="closeRunDetailBtn" class="btn btn-ghost btn-sm">收起</button>
+          <h2>解析详情 <span id="detailRunBadge" class="badge"></span></h2>
         </div>
         <div id="runSummaryCards" class="stat-grid"></div>
         <div id="runErrorBox" class="error-box hidden"></div>
@@ -138,42 +205,25 @@
             </div>
           </div>
         </div>
-      </section>
-    </section>
-  </main>
-
-  <div id="uploadModal" class="modal hidden">
-    <div class="modal-card">
-      <div class="modal-head">
-        <h2>上传任务</h2>
-        <button class="btn btn-ghost btn-sm" onclick="closeUpload()">✕</button>
       </div>
-      <form id="uploadForm">
-        <label class="field">
-          <span>任务名称 *</span>
-          <input id="uploadName" type="text" required placeholder="例如：20261222_184512" />
-        </label>
-        <label class="field">
-          <span>备注（可选）</span>
-          <textarea id="uploadDesc" rows="2" placeholder="试卷来源、说明等"></textarea>
-        </label>
-        <div class="field">
-          <span>试卷文件（1 个 PDF，或同一份试卷的多张图片）*</span>
-          <div class="upload-pick-row">
-            <button type="button" id="uploadPickBtn" class="btn btn-ghost-blue btn-sm">选择文件</button>
-            <span id="uploadPickHint" class="muted small">选择一个 PDF，或多选同一份试卷的页面图片；下次会记住上次选择的文件夹</span>
-          </div>
-          <input id="uploadFiles" type="file" multiple accept=".pdf,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff" class="upload-file-native" tabindex="-1" />
+    </div>
+  </div>
+
+  <!-- 删除确认 -->
+  <div id="confirmModal" class="modal hidden">
+    <div class="modal-card modal-confirm">
+      <div class="modal-head">
+        <h2 id="confirmTitle">确认删除</h2>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('#confirmModal')">✕</button>
+      </div>
+      <p id="confirmMessage" class="confirm-message"></p>
+      <div class="modal-foot">
+        <span></span>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" onclick="closeModal('#confirmModal')">取消</button>
+          <button id="confirmOkBtn" type="button" class="btn btn-danger">确认删除</button>
         </div>
-        <div id="uploadFilePreview" class="upload-file-preview"></div>
-        <div class="modal-foot">
-          <span id="uploadStatus" class="muted"></span>
-          <div class="modal-actions">
-            <button type="button" class="btn btn-ghost" onclick="closeUpload()">取消</button>
-            <button id="uploadSubmitBtn" type="submit" class="btn btn-primary">上传并创建任务</button>
-          </div>
-        </div>
-      </form>
+      </div>
     </div>
   </div>
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import shutil
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -165,44 +166,14 @@ def list_tasks():
         return out
 
 
-@app.post("/api/tasks")
-async def create_task(
-    name: str = Form(...),
-    description: str = Form(""),
-    files: list[UploadFile] = File(...),
-):
-    name = name.strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="任务名称不能为空")
-    if not files:
-        raise HTTPException(status_code=400, detail="请至少上传一个图片或 PDF 文件")
-
-    payload: list[tuple[str, bytes, str | None]] = []
-    for uf in files:
-        filename = uf.filename or "file"
-        suffix = ("." + filename.rsplit(".", 1)[-1].lower()) if "." in filename else ""
-        if suffix not in ALLOWED_EXTENSIONS:
-            raise HTTPException(status_code=400, detail=f"不支持的文件类型: {filename}（仅支持图片和 PDF）")
-        content = await uf.read()
-        if len(content) == 0:
-            raise HTTPException(status_code=400, detail=f"空文件: {filename}")
-        if len(content) > MAX_UPLOAD_FILE_BYTES:
-            raise HTTPException(status_code=400, detail=f"文件过大（>80MB）: {filename}")
-        payload.append((filename, content, uf.content_type))
-
-    if len(payload) > 1 and any(filename.lower().endswith(".pdf") for filename, _, _ in payload):
-        raise HTTPException(
-            status_code=400,
-            detail="一个任务只能对应一份试卷：请只上传 1 个 PDF，或多张同一份试卷的图片",
-        )
-
+def _create_task_from_payload(name: str, description: str, payload: list[tuple[str, bytes, str | None]]) -> dict:
     task_id = None
     try:
         with db() as conn:
             ts = now_iso()
             cur = conn.execute(
                 "INSERT INTO tasks (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
-                (name, description.strip(), ts, ts),
+                (name, description, ts, ts),
             )
             task_id = int(cur.lastrowid)
             for idx, (filename, content, mime) in enumerate(payload, 1):
@@ -233,6 +204,51 @@ async def create_task(
         if task_id:
             shutil.rmtree(UPLOAD_DIR / f"task_{task_id}", ignore_errors=True)
         raise HTTPException(status_code=400, detail=f"上传处理失败: {exc}")
+
+
+async def _read_upload_payload(files: list[UploadFile], *, pdf_only: bool = False) -> list[tuple[str, bytes, str | None]]:
+    payload: list[tuple[str, bytes, str | None]] = []
+    for idx, uf in enumerate(files, 1):
+        filename = uf.filename or f"file{idx}"
+        suffix = ("." + filename.rsplit(".", 1)[-1].lower()) if "." in filename else ""
+        if pdf_only and suffix != ".pdf":
+            raise HTTPException(status_code=400, detail=f"批量上传只支持 PDF 文件: {filename}")
+        if suffix not in ALLOWED_EXTENSIONS:
+            raise HTTPException(status_code=400, detail=f"不支持的文件类型: {filename}（仅支持图片和 PDF）")
+        content = await uf.read()
+        if len(content) == 0:
+            raise HTTPException(status_code=400, detail=f"空文件: {filename}")
+        if len(content) > MAX_UPLOAD_FILE_BYTES:
+            raise HTTPException(status_code=400, detail=f"文件过大（>80MB）: {filename}")
+        payload.append((filename, content, uf.content_type))
+    return payload
+
+
+@app.post("/api/tasks")
+async def create_task(
+    name: str = Form(...),
+    description: str = Form(""),
+    files: list[UploadFile] = File(...),
+):
+    name = name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="任务名称不能为空")
+    if not files:
+        raise HTTPException(status_code=400, detail="请至少上传一个图片或 PDF 文件")
+    payload = await _read_upload_payload(files)
+    return _create_task_from_payload(name, description.strip(), payload)
+
+
+@app.post("/api/tasks/batch")
+async def create_tasks_batch(files: list[UploadFile] = File(...)):
+    if not files:
+        raise HTTPException(status_code=400, detail="请至少选择一个 PDF 文件")
+    payload = await _read_upload_payload(files, pdf_only=True)
+    created = []
+    for idx, (filename, content, mime) in enumerate(payload, 1):
+        task_name = Path(filename).stem.strip() or f"批量任务_{idx}"
+        created.append(_create_task_from_payload(task_name, "批量上传 PDF", [(filename, content, mime)]))
+    return {"count": len(created), "tasks": created}
 
 
 @app.get("/api/tasks/{task_id}")

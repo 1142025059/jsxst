@@ -1,17 +1,23 @@
 /* jsxst frontend (vanilla JS, no build step) */
+
 const state = {
   view: 'tasks',
   tasks: [],
-  currentTaskId: null,
-  detail: null,
+  paperDetail: null,
+  parseDetail: null,
+  parseTaskId: null,
+  parseStrategies: [],
   selectedStrategy: null,
+  parsing: false,
+  parsingTaskId: null,
   activeRunId: null,
   activeRun: null,
+  resultDetail: null,
   selectedQuestionId: null,
   showAllBoxes: false,
-  parsing: false,
-  uploadOrigin: 'tasks',
   uploadFiles: [],
+  batchFiles: [],
+  pendingDeleteTaskId: null,
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -52,9 +58,11 @@ function fmtTime(iso) {
     return d.toLocaleString('zh-CN', { hour12: false });
   } catch { return iso; }
 }
+function statusLabel(status) {
+  return status === 'success' ? '成功' : status === 'failed' ? '失败' : status === 'running' ? '运行中' : (status || '—');
+}
 function statusPill(status) {
-  const label = status === 'success' ? '成功' : status === 'failed' ? '失败' : status === 'running' ? '运行中' : status;
-  return `<span class="status-pill status-${escapeHtml(status || '')}">${escapeHtml(label)}</span>`;
+  return `<span class="status-pill status-${escapeHtml(status || '')}">${escapeHtml(statusLabel(status))}</span>`;
 }
 
 let toastTimer = null;
@@ -103,13 +111,13 @@ async function navigate(view) {
   }
 }
 
-async function backToTasks() {
-  state.currentTaskId = null;
-  state.detail = null;
-  state.activeRunId = null;
-  state.activeRun = null;
-  state.selectedQuestionId = null;
-  await navigate('tasks');
+function openModal(selector) {
+  const el = $(selector);
+  if (el) el.classList.remove('hidden');
+}
+function closeModal(selector) {
+  const el = $(selector);
+  if (el) el.classList.add('hidden');
 }
 
 /* ---------- health & tasks list ---------- */
@@ -133,13 +141,27 @@ async function loadTasks() {
   }
 }
 
-function taskRowHtml(t) {
+function taskStatusHtml(t) {
+  if (state.parsingTaskId === t.id) {
+    return `<div class="task-status"><span class="status-pill status-running">解析中…</span><div class="task-last-meta">正在调用所选策略，请稍候</div></div>`;
+  }
   const last = t.last_run;
-  const lastHtml = last
-    ? `<div class="task-last">${statusPill(last.status)}<span class="task-last-meta">${escapeHtml(last.strategy_label || last.strategy)} · ${last.question_count} 题 · ${fmtMs(last.duration_ms)} · ${fmtCost(last.cost_cny, last.cost_usd)}</span></div>`
-    : `<span class="task-last-empty">尚未解析</span>`;
+  if (!last) {
+    return `<div class="task-status"><span class="task-status-unparsed">未解析</span></div>`;
+  }
+  return `<div class="task-status">
+    <button class="task-result-btn" onclick="openResultModal(${t.id})" title="查看最新解析结果">
+      ${statusPill(last.status)}
+      <span class="task-result-label">查看解析结果</span>
+    </button>
+    <div class="task-last-meta">${escapeHtml(last.strategy_label || last.strategy)} · ${last.question_count} 题 · ${fmtMs(last.duration_ms)} · ${fmtCost(last.cost_cny, last.cost_usd)}</div>
+  </div>`;
+}
+
+function taskRowHtml(t) {
+  const parseDisabled = state.parsing ? 'disabled' : '';
   return `
-    <div class="task-row" onclick="selectTask(${t.id})">
+    <div class="task-row">
       <div class="task-row-icon">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3h7l4 4v14H7z"/><path d="M14 3v4h4M10 12h6M10 16h6"/></svg>
       </div>
@@ -149,11 +171,16 @@ function taskRowHtml(t) {
       </div>
       <div class="task-row-stats">
         <span>1 份试卷</span>
+        <span>${t.file_count} 个文件</span>
         <span>${t.page_count} 页</span>
         <span>${escapeHtml(fmtTime(t.created_at))}</span>
       </div>
-      <div class="task-row-last">${lastHtml}</div>
-      <div class="task-row-arrow">›</div>
+      <div class="task-row-status">${taskStatusHtml(t)}</div>
+      <div class="task-row-actions">
+        <button class="btn btn-ghost btn-sm" onclick="openPaperModal(${t.id})">试卷</button>
+        <button class="btn btn-ghost-blue btn-sm" onclick="openParseModal(${t.id})" ${parseDisabled}>解析</button>
+        <button class="btn btn-danger-ghost btn-sm" onclick="askDeleteTask(${t.id})">删除</button>
+      </div>
     </div>`;
 }
 
@@ -171,8 +198,11 @@ function renderTaskList() {
     el.innerHTML = `
       <div class="empty-list-card">
         <h3>还没有任务</h3>
-        <p>上传一份试卷开始：支持 1 个 PDF 或多张同一份试卷的页面图片。</p>
-        <button class="btn btn-primary" onclick="openUpload('tasks')">＋ 上传任务</button>
+        <p>普通上传：多个 PDF / 图片混合都会归属同一个任务，文件顺序即页面顺序；批量上传：每个 PDF 会创建独立任务。</p>
+        <div class="empty-actions">
+          <button class="btn btn-ghost-blue" onclick="openBatchUpload()">＋ 批量上传 PDF</button>
+          <button class="btn btn-primary" onclick="openUpload()">＋ 上传任务</button>
+        </div>
       </div>`;
     return;
   }
@@ -197,62 +227,134 @@ async function loadStrategiesPage() {
   }
 }
 
-/* ---------- task detail ---------- */
-async function selectTask(taskId) {
-  state.currentTaskId = taskId;
-  state.activeRunId = null;
-  state.activeRun = null;
-  state.selectedQuestionId = null;
-  state.view = 'detail';
-  $('#runDetailPanel').classList.add('hidden');
-  $('#parsePanel').classList.add('hidden');
-  $('#parseToggleBtn').textContent = '▶ 解析任务';
-  setActiveNav('tasks');
-  showView('taskView');
-  await loadTaskDetail({ autoLoadRun: true });
-}
-
-async function loadTaskDetail({ autoLoadRun = false } = {}) {
-  if (state.currentTaskId == null) return;
+/* ---------- paper modal: files order + page order ---------- */
+async function openPaperModal(taskId) {
+  state.paperDetail = null;
+  openModal('#paperModal');
+  $('#paperModalTitle').textContent = '加载中…';
+  $('#paperModalMeta').innerHTML = '';
+  $('#paperFilesList').innerHTML = '<div class="list-loading muted">加载中…</div>';
+  $('#fileList').innerHTML = '';
   try {
-    const detail = await api(`/api/tasks/${state.currentTaskId}`);
-    state.detail = detail;
-    renderTaskHeader();
-    renderStrategies();
-    renderFiles();
-    renderRunList();
-    if (autoLoadRun && detail.runs && detail.runs.length) {
-      const latest = detail.runs[0];
-      state.activeRunId = latest.id;
-      await loadRun(latest.id, { skipDetailReload: true });
-    }
+    const detail = await api(`/api/tasks/${taskId}`);
+    state.paperDetail = detail;
+    renderPaperModal();
   } catch (e) {
-    toast(`加载任务详情失败: ${e.message}`, true);
+    closeModal('#paperModal');
+    toast(`加载试卷失败: ${e.message}`, true);
   }
 }
 
-function renderTaskHeader() {
-  const d = state.detail;
+function renderPaperModal() {
+  const d = state.paperDetail;
   if (!d) return;
-  $('#taskName').textContent = d.task.name;
-  $('#taskDesc').textContent = d.task.description || '';
-  $('#taskDesc').style.display = d.task.description ? '' : 'none';
-  $('#taskMeta').innerHTML = `
+  $('#paperModalTitle').textContent = d.task.name;
+  $('#paperModalMeta').innerHTML = `
     <span>1 份试卷</span>
-    <span>${d.task.page_count} 页</span>
+    <span>${d.files.length} 个文件</span>
+    <span>${d.pages.length} 页</span>
     <span>创建于 ${escapeHtml(fmtTime(d.task.created_at))}</span>`;
+  renderPaperFiles();
+  renderPaperPages();
+}
+
+function renderPaperFiles() {
+  const d = state.paperDetail;
+  const el = $('#paperFilesList');
+  if (!d.files.length) {
+    el.innerHTML = '<div class="empty-tip">还没有文件</div>';
+    return;
+  }
+  el.innerHTML = d.files.map((f, idx) => {
+    const kind = f.kind === 'pdf' ? 'PDF' : '图片';
+    const range = f.page_start != null
+      ? `全局页 ${f.page_start}${f.page_end && f.page_end !== f.page_start ? '–' + f.page_end : ''}`
+      : '无页面';
+    return `
+      <div class="paper-file-row">
+        <div class="paper-file-seq">${idx + 1}</div>
+        <div class="paper-file-main">
+          <a href="${escapeHtml(f.download_url)}" target="_blank" rel="noopener">${escapeHtml(f.filename)}</a>
+          <span class="muted small">${kind} · ${f.page_count} 页 · ${range} · ${fmtBytes(f.size_bytes)}</span>
+        </div>
+        <div class="paper-file-actions">
+          <button class="btn btn-ghost btn-sm" ${idx === 0 ? 'disabled' : ''} onclick="moveFile(${idx}, -1)" title="上移文件">↑</button>
+          <button class="btn btn-ghost btn-sm" ${idx === d.files.length - 1 ? 'disabled' : ''} onclick="moveFile(${idx}, 1)" title="下移文件">↓</button>
+        </div>
+      </div>`;
+  }).join('');
+}
+
+function renderPaperPages() {
+  const d = state.paperDetail;
+  const el = $('#fileList');
+  $('#paperPageCountBadge').textContent = d.pages.length;
+  if (!d.pages.length) {
+    el.innerHTML = '<div class="empty-tip">还没有试卷页面</div>';
+    return;
+  }
+  el.innerHTML = d.pages.map(p => `
+    <div class="paper-page-card">
+      <div class="paper-page-thumb" onclick="openLightbox('${escapeHtml(p.preview_url)}')" title="查看第 ${p.page_order} 页">
+        <img src="${escapeHtml(p.preview_url)}" loading="lazy" />
+        <span class="pg-label">P${p.page_order}</span>
+      </div>
+    </div>`).join('');
+}
+
+async function moveFile(index, delta) {
+  const d = state.paperDetail;
+  if (!d) return;
+  const newIndex = index + delta;
+  if (newIndex < 0 || newIndex >= d.files.length) return;
+  const ids = d.files.map(f => f.id);
+  [ids[index], ids[newIndex]] = [ids[newIndex], ids[index]];
+  try {
+    const detail = await api(`/api/tasks/${d.task.id}/files/order`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ file_ids: ids }),
+    });
+    state.paperDetail = detail;
+    renderPaperModal();
+    toast('文件顺序已更新，页面顺序已重新计算');
+  } catch (e) {
+    toast(`调整顺序失败: ${e.message}`, true);
+  }
+}
+
+/* ---------- parse modal ---------- */
+async function openParseModal(taskId) {
+  if (state.parsing) {
+    toast('当前有任务正在解析，请等待完成后再操作', true);
+    return;
+  }
+  state.parseDetail = null;
+  state.parseTaskId = taskId;
+  state.parseStrategies = [];
+  state.selectedStrategy = null;
+  openModal('#parseModal');
+  $('#parseTaskName').textContent = '加载中…';
+  $('#strategyCards').innerHTML = '<div class="list-loading muted">加载中…</div>';
+  $('#parseHint').textContent = '';
+  try {
+    const detail = await api(`/api/tasks/${taskId}`);
+    state.parseDetail = detail;
+    $('#parseTaskName').textContent = detail.task.name;
+    state.parseStrategies = detail.strategies || [];
+    const firstAvailable = state.parseStrategies.find(s => s.available);
+    state.selectedStrategy = firstAvailable ? firstAvailable.id : null;
+    renderStrategies();
+  } catch (e) {
+    closeModal('#parseModal');
+    toast(`加载解析策略失败: ${e.message}`, true);
+  }
 }
 
 function renderStrategies() {
-  const d = state.detail;
-  if (!d || !d.strategies) return;
   const cards = $('#strategyCards');
-  const current = d.strategies.find(s => s.id === state.selectedStrategy);
-  if (!current || !current.available) {
-    const firstAvailable = d.strategies.find(s => s.available);
-    state.selectedStrategy = firstAvailable ? firstAvailable.id : null;
-  }
-  cards.innerHTML = d.strategies.map(s => {
+  if (!cards) return;
+  cards.innerHTML = state.parseStrategies.map(s => {
     const selected = s.id === state.selectedStrategy;
     const disabled = !s.available;
     const missing = disabled ? `<div class="strategy-card-cost" style="color:#b91c1c">缺少环境变量：${escapeHtml((s.missing_env || []).join(', '))}</div>` : '';
@@ -286,164 +388,93 @@ function updateParseControls() {
   if (state.parsing) {
     hint.textContent = '正在调用策略解析任务，可能需要数十秒到数分钟，请保持页面打开…';
   } else if (s) {
-    hint.textContent = `当前选择：${(state.detail?.strategies || []).find(x => x.id === s)?.name || s}`;
+    hint.textContent = `当前选择：${(state.parseStrategies || []).find(x => x.id === s)?.name || s}`;
   } else {
     hint.textContent = '没有可用的解析策略，请先配置 API 环境变量';
   }
 }
 
-function renderFiles() {
-  const d = state.detail;
-  const el = $('#fileList');
-  const source = $('#paperSourceLine');
-  $('#paperPageCountBadge').textContent = d.pages.length;
-  if (!d.pages.length) {
-    source.innerHTML = '';
-    el.innerHTML = '<div class="empty-tip">还没有试卷页面</div>';
-    return;
-  }
-  const filesById = new Map(d.files.map(f => [f.id, f]));
-  const fileLinks = d.files.map(f => `<a href="${escapeHtml(f.download_url)}" target="_blank" rel="noopener">${escapeHtml(f.filename)}</a>`).join('、');
-  const totalBytes = d.files.reduce((sum, f) => sum + f.size_bytes, 0);
-  const kinds = [...new Set(d.files.map(f => f.kind === 'pdf' ? 'PDF' : '图片'))].join(' + ');
-  source.innerHTML = `
-    <span class="paper-source-name">来源：${fileLinks}</span>
-    <span>${kinds} · ${d.pages.length} 页 · ${fmtBytes(totalBytes)}</span>`;
-  const canReorderImages = d.files.length > 1 && d.files.every(f => f.kind === 'image');
-  el.innerHTML = d.pages.map(p => {
-    const f = filesById.get(p.file_id);
-    const fidx = f ? d.files.findIndex(x => x.id === f.id) : -1;
-    const reorder = canReorderImages && fidx >= 0 ? `
-      <div class="paper-page-order">
-        <button class="btn btn-ghost btn-sm" ${fidx === 0 ? 'disabled' : ''} onclick="event.stopPropagation(); moveFile(${fidx}, -1)" title="上一页">↑</button>
-        <button class="btn btn-ghost btn-sm" ${fidx === d.files.length - 1 ? 'disabled' : ''} onclick="event.stopPropagation(); moveFile(${fidx}, 1)" title="下一页">↓</button>
-      </div>` : '';
-    return `
-      <div class="paper-page-card">
-        <div class="paper-page-thumb" onclick="openLightbox('${escapeHtml(p.preview_url)}')" title="查看第 ${p.page_order} 页">
-          <img src="${escapeHtml(p.preview_url)}" loading="lazy" />
-          <span class="pg-label">P${p.page_order}</span>
-        </div>
-        ${reorder}
-      </div>`;
-  }).join('');
-}
-
-async function moveFile(index, delta) {
-  const d = state.detail;
-  if (!d) return;
-  const newIndex = index + delta;
-  if (newIndex < 0 || newIndex >= d.files.length) return;
-  const ids = d.files.map(f => f.id);
-  [ids[index], ids[newIndex]] = [ids[newIndex], ids[index]];
-  try {
-    const detail = await api(`/api/tasks/${d.task.id}/files/order`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ file_ids: ids }),
-    });
-    state.detail = detail;
-    renderTaskHeader();
-    renderStrategies();
-    renderFiles();
-    renderRunList();
-    if (state.activeRunId) {
-      await loadRun(state.activeRunId, { skipDetailReload: true });
-    }
-    toast('页面顺序已更新');
-  } catch (e) {
-    toast(`调整顺序失败: ${e.message}`, true);
-  }
-}
-
-/* ---------- parsing runs ---------- */
-function toggleParsePanel() {
-  const p = $('#parsePanel');
-  p.classList.toggle('hidden');
-  if (!p.classList.contains('hidden')) {
-    $('#parseToggleBtn').textContent = '▲ 收起解析选项';
-    renderStrategies();
-  } else {
-    $('#parseToggleBtn').textContent = '▶ 解析任务';
-  }
-}
-
 async function startParse() {
-  if (state.parsing || !state.selectedStrategy || !state.detail) return;
+  if (state.parsing || !state.selectedStrategy || !state.parseTaskId) return;
+  const taskId = state.parseTaskId;
   const strategy = state.selectedStrategy;
   state.parsing = true;
+  state.parsingTaskId = taskId;
   updateParseControls();
-  $('#parseToggleBtn').disabled = true;
+  renderTaskList();
   try {
-    const run = await api(`/api/tasks/${state.detail.task.id}/runs`, {
+    const run = await api(`/api/tasks/${taskId}/runs`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ strategy, config: {} }),
     });
-    state.activeRunId = run.id;
-    await loadTaskDetail({ autoLoadRun: false });
-    await loadRun(run.id, { skipDetailReload: true });
     if (run.status === 'success') {
       toast(`解析完成：${run.question_count} 题，耗时 ${fmtMs(run.duration_ms)}，成本 ${fmtCost(run.cost_cny, run.cost_usd)}`);
     } else {
       toast(`解析失败：${run.error || '未知错误'}`, true);
     }
+    closeModal('#parseModal');
   } catch (e) {
     toast(`解析请求失败: ${e.message}`, true);
   } finally {
     state.parsing = false;
-    $('#parseToggleBtn').disabled = false;
+    state.parsingTaskId = null;
     updateParseControls();
+    await loadTasks();
   }
 }
 
-function renderRunList() {
-  const d = state.detail;
-  const el = $('#runList');
-  $('#runCountBadge').textContent = d.runs.length;
-  if (!d.runs.length) {
-    el.innerHTML = '<div class="empty-tip">尚无解析记录，点击“解析任务”开始</div>';
-    return;
+/* ---------- result modal: latest run by default, history switchable ---------- */
+async function openResultModal(taskId) {
+  state.activeRunId = null;
+  state.activeRun = null;
+  state.resultDetail = null;
+  state.selectedQuestionId = null;
+  openModal('#resultModal');
+  $('#resultTaskName').textContent = '加载中…';
+  $('#resultRunSelect').innerHTML = '';
+  $('#resultRunHint').textContent = '';
+  $('#runDetailPanel').classList.add('hidden');
+  $('#runErrorBox').classList.add('hidden');
+  try {
+    const detail = await api(`/api/tasks/${taskId}`);
+    state.resultDetail = detail;
+    $('#resultTaskName').textContent = detail.task.name;
+    const runs = detail.runs || [];
+    if (!runs.length) {
+      closeModal('#resultModal');
+      toast('该任务还没有解析结果', true);
+      return;
+    }
+    state.activeRunId = runs[0].id;
+    renderResultHistory();
+    await loadResultRun(runs[0].id);
+  } catch (e) {
+    closeModal('#resultModal');
+    toast(`加载解析结果失败: ${e.message}`, true);
   }
-  el.innerHTML = `
-    <table class="run-table">
-      <thead><tr>
-        <th>#</th><th>开始时间</th><th>策略</th><th>状态</th><th>题目数</th>
-        <th>耗时</th><th>API调用</th><th>LLM/其他</th><th>Tokens</th><th>成本</th>
-      </tr></thead>
-      <tbody>
-        ${d.runs.map(r => `
-          <tr class="run-row ${r.id === state.activeRunId ? 'active' : ''}" onclick="loadRun(${r.id})">
-            <td>${r.id}</td>
-            <td>${escapeHtml(fmtTime(r.started_at))}</td>
-            <td>${escapeHtml(r.strategy_label || r.strategy)}</td>
-            <td>${statusPill(r.status)}</td>
-            <td>${r.question_count}</td>
-            <td>${fmtMs(r.duration_ms)}</td>
-            <td>${r.api_calls}</td>
-            <td>${r.llm_calls} / ${r.other_calls}</td>
-            <td>${fmtNum(r.total_tokens)}</td>
-            <td>${fmtCost(r.cost_cny, r.cost_usd)}</td>
-          </tr>`).join('')}
-      </tbody>
-    </table>`;
 }
 
-async function loadRun(runId, { skipDetailReload = false } = {}) {
+function renderResultHistory() {
+  const d = state.resultDetail;
+  const sel = $('#resultRunSelect');
+  if (!d || !d.runs) { sel.innerHTML = ''; return; }
+  sel.innerHTML = d.runs.map((r, idx) => `
+    <option value="${r.id}">${idx === 0 ? '最新 · ' : ''}#${r.id} · ${escapeHtml(fmtTime(r.started_at))} · ${escapeHtml(r.strategy_label || r.strategy)} · ${escapeHtml(statusLabel(r.status))} · ${r.question_count} 题</option>`).join('');
+  if (state.activeRunId) sel.value = String(state.activeRunId);
+}
+
+async function loadResultRun(runId) {
   try {
     const run = await api(`/api/runs/${runId}`);
     state.activeRunId = run.id;
     state.activeRun = run;
     state.selectedQuestionId = (run.questions && run.questions.length) ? run.questions[0].id : null;
-    if (state.detail) renderRunList();
+    const sel = $('#resultRunSelect');
+    if (sel) sel.value = String(run.id);
+    const hint = $('#resultRunHint');
+    if (hint) hint.textContent = `当前显示 ${run.strategy_label || run.strategy} · ${fmtTime(run.started_at)}`;
     renderRunDetail();
-    if (!skipDetailReload && state.currentTaskId != null) {
-      try {
-        const d = await api(`/api/tasks/${state.currentTaskId}`);
-        state.detail = d;
-        renderTaskHeader(); renderStrategies(); renderFiles(); renderRunList();
-      } catch { /* ignore refresh issue */ }
-    }
   } catch (e) {
     toast(`加载解析结果失败: ${e.message}`, true);
   }
@@ -602,7 +633,7 @@ function boxHtml(frag, selected, label) {
 
 function renderViewer() {
   const run = state.activeRun;
-  const detail = state.detail;
+  const detail = state.resultDetail;
   const viewer = $('#viewer');
   const q = (run.questions || []).find(x => x.id === state.selectedQuestionId);
   if (!q || !detail) {
@@ -649,7 +680,7 @@ function renderViewer() {
   viewer.innerHTML = `${cropBox}<div class="viewer-pages-box"><h4>原页定位框</h4>${pageBlocks || '<div class="muted">无坐标片段</div>'}</div>`;
 }
 
-/* ---------- upload ---------- */
+/* ---------- upload (one task: multiple ordered files) ---------- */
 const UPLOAD_PICKER_ID = 'jsxst-upload-files';
 const UPLOAD_PICKER_TYPES = [
   {
@@ -682,13 +713,6 @@ async function pickUploadFiles() {
       types: UPLOAD_PICKER_TYPES,
     });
     state.uploadFiles = await Promise.all(handles.map((h) => h.getFile()));
-    const err = paperSelectionError(state.uploadFiles);
-    if (err) {
-      state.uploadFiles = [];
-      renderUploadPreview();
-      toast(err, true);
-      return;
-    }
     renderUploadPreview();
   } catch (e) {
     if (e && e.name === 'AbortError') return;
@@ -696,19 +720,9 @@ async function pickUploadFiles() {
   }
 }
 
-function paperSelectionError(files) {
-  if (!files || !files.length) return null;
-  const pdfCount = files.filter(f => /\.pdf$/i.test(f.name)).length;
-  if (files.length > 1 && pdfCount > 0) {
-    return '一个任务只能对应一份试卷：请只上传 1 个 PDF，或多张同一份试卷的图片';
-  }
-  return null;
-}
-
-function openUpload(origin = 'tasks') {
-  state.uploadOrigin = origin;
+function openUpload() {
   state.uploadFiles = [];
-  $('#uploadModal').classList.remove('hidden');
+  openModal('#uploadModal');
   $('#uploadForm').reset();
   $('#uploadName').value = uploadTimestampName();
   $('#uploadFilePreview').innerHTML = '';
@@ -717,7 +731,7 @@ function openUpload(origin = 'tasks') {
   $('#uploadName').focus();
 }
 function closeUpload() {
-  $('#uploadModal').classList.add('hidden');
+  closeModal('#uploadModal');
 }
 function renderUploadPreview() {
   const files = state.uploadFiles || [];
@@ -725,8 +739,8 @@ function renderUploadPreview() {
     <div class="uf-item">${i + 1}. ${escapeHtml(f.name)}（${fmtBytes(f.size)}）</div>`).join('');
   const hint = $('#uploadPickHint');
   if (hint) hint.textContent = files.length
-    ? `已选择 ${files.length} 个文件${files.length > 1 ? '（作为同一份试卷的页面）' : ''}`
-    : '选择一个 PDF，或多选同一份试卷的页面图片；下次会记住上次选择的文件夹';
+    ? `已选择 ${files.length} 个文件；第 1 个文件的页面排在最前，依次拼接为同一份试卷`
+    : '可上传多个 PDF / 图片；文件按选择顺序排列，第 i 个文件的内容排在第 i+1 个之前';
 }
 
 async function handleUploadSubmit(ev) {
@@ -736,12 +750,6 @@ async function handleUploadSubmit(ev) {
   const files = state.uploadFiles.length ? state.uploadFiles : Array.from($('#uploadFiles').files || []);
   if (!name) { toast('请填写任务名称', true); return; }
   if (!files.length) { toast('请选择试卷文件', true); return; }
-  const pdfCount = files.filter(f => /\.pdf$/i.test(f.name)).length;
-  if (files.length > 1 && pdfCount > 0) {
-    toast('一个任务只能对应一份试卷：请只上传 1 个 PDF，或多张同一份试卷的图片', true);
-    return;
-  }
-  const origin = state.uploadOrigin || 'tasks';
   const fd = new FormData();
   fd.append('name', name);
   fd.append('description', desc);
@@ -754,14 +762,7 @@ async function handleUploadSubmit(ev) {
     const detail = await api('/api/tasks', { method: 'POST', body: fd });
     closeUpload();
     await loadTasks();
-    if (origin === 'detail') {
-      await selectTask(detail.task.id);
-      toast(`新任务已创建：${detail.task.name}（1 份试卷 · ${detail.task.page_count} 页）`);
-    } else {
-      showView('tasksView');
-      setActiveNav('tasks');
-      toast(`新任务已创建并排在最上面：${detail.task.name}（1 份试卷 · ${detail.task.page_count} 页）`);
-    }
+    toast(`新任务已创建并排在最上面：${detail.task.name}（${detail.files.length} 个文件 · ${detail.task.page_count} 页）`);
   } catch (e) {
     statusEl.textContent = '';
     toast(`上传失败: ${e.message}`, true);
@@ -770,7 +771,117 @@ async function handleUploadSubmit(ev) {
   }
 }
 
-/* ---------- lightbox & delete ---------- */
+/* ---------- batch upload: one PDF -> one task ---------- */
+const BATCH_PICKER_ID = 'jsxst-batch-upload-files';
+const BATCH_PICKER_TYPES = [
+  { description: 'PDF 文件', accept: { 'application/pdf': ['.pdf'] } },
+];
+
+function openBatchUpload() {
+  state.batchFiles = [];
+  openModal('#batchUploadModal');
+  $('#batchUploadForm').reset();
+  $('#batchFilePreview').innerHTML = '';
+  $('#batchStatus').textContent = '';
+  renderBatchPreview();
+}
+function closeBatchUpload() {
+  closeModal('#batchUploadModal');
+}
+function batchSelectionError(files) {
+  if (!files || !files.length) return null;
+  const bad = files.find(f => !/\.pdf$/i.test(f.name));
+  if (bad) return `批量上传只支持 PDF 文件：${bad.name}`;
+  return null;
+}
+function renderBatchPreview() {
+  const files = state.batchFiles || [];
+  $('#batchFilePreview').innerHTML = files.map((f, i) => `
+    <div class="uf-item">${i + 1}. ${escapeHtml(f.name)} → 任务「${escapeHtml(f.name.replace(/\.pdf$/i, ''))}」</div>`).join('');
+  const hint = $('#batchPickHint');
+  if (hint) hint.textContent = files.length
+    ? `已选择 ${files.length} 个 PDF，将创建 ${files.length} 个独立任务`
+    : '支持多选；下次会记住上次选择的文件夹';
+}
+async function pickBatchFiles() {
+  if (typeof window.showOpenFilePicker !== 'function') {
+    $('#batchFiles').click();
+    return;
+  }
+  try {
+    const handles = await window.showOpenFilePicker({
+      id: BATCH_PICKER_ID,
+      multiple: true,
+      types: BATCH_PICKER_TYPES,
+    });
+    const picked = await Promise.all(handles.map((h) => h.getFile()));
+    const err = batchSelectionError(picked);
+    if (err) {
+      state.batchFiles = [];
+      renderBatchPreview();
+      toast(err, true);
+      return;
+    }
+    state.batchFiles = picked;
+    renderBatchPreview();
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    toast(`选择文件失败: ${e.message}`, true);
+  }
+}
+async function handleBatchSubmit(ev) {
+  ev.preventDefault();
+  const files = state.batchFiles.length ? state.batchFiles : Array.from($('#batchFiles').files || []);
+  if (!files.length) { toast('请选择至少一个 PDF 文件', true); return; }
+  const err = batchSelectionError(files);
+  if (err) { toast(err, true); return; }
+  const fd = new FormData();
+  for (const f of files) fd.append('files', f, f.name);
+  const btn = $('#batchSubmitBtn');
+  const statusEl = $('#batchStatus');
+  btn.disabled = true;
+  statusEl.textContent = `正在上传并创建 ${files.length} 个任务（PDF 逐页渲染）…`;
+  try {
+    const res = await api('/api/tasks/batch', { method: 'POST', body: fd });
+    closeBatchUpload();
+    await loadTasks();
+    toast(`已批量创建 ${res.count} 个独立任务`);
+  } catch (e) {
+    statusEl.textContent = '';
+    toast(`批量上传失败: ${e.message}`, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ---------- delete confirm ---------- */
+function askDeleteTask(taskId) {
+  const t = state.tasks.find(x => x.id === taskId);
+  if (!t) return;
+  state.pendingDeleteTaskId = taskId;
+  $('#confirmTitle').textContent = '确认删除任务';
+  $('#confirmMessage').textContent = `确定删除任务「${t.name}」吗？其文件、解析记录和运行产物将一并删除。`;
+  openModal('#confirmModal');
+}
+async function confirmDeleteTask() {
+  const taskId = state.pendingDeleteTaskId;
+  if (taskId == null) return;
+  const btn = $('#confirmOkBtn');
+  btn.disabled = true;
+  try {
+    await api(`/api/tasks/${taskId}`, { method: 'DELETE' });
+    state.pendingDeleteTaskId = null;
+    closeModal('#confirmModal');
+    await loadTasks();
+    toast('任务已删除');
+  } catch (e) {
+    toast(`删除失败: ${e.message}`, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ---------- lightbox ---------- */
 function openLightbox(url) {
   const div = document.createElement('div');
   div.className = 'image-lightbox';
@@ -779,57 +890,53 @@ function openLightbox(url) {
   document.body.appendChild(div);
 }
 
-async function deleteCurrentTask() {
-  if (!state.detail) return;
-  const name = state.detail.task.name;
-  if (!confirm(`确定删除任务「${name}」吗？其文件、解析记录和运行产物将一并删除。`)) return;
-  try {
-    await api(`/api/tasks/${state.detail.task.id}`, { method: 'DELETE' });
-    state.currentTaskId = null; state.detail = null; state.activeRun = null; state.activeRunId = null;
-    $('#runDetailPanel').classList.add('hidden');
-    await loadTasks();
-    showView('tasksView');
-    setActiveNav('tasks');
-    toast('任务已删除');
-  } catch (e) {
-    toast(`删除失败: ${e.message}`, true);
-  }
-}
-
 /* ---------- init ---------- */
 document.addEventListener('DOMContentLoaded', () => {
-  $('#parseToggleBtn').onclick = toggleParsePanel;
-  $('#runParseBtn').onclick = startParse;
-  $('#deleteTaskBtn').onclick = deleteCurrentTask;
-  $('#closeRunDetailBtn').onclick = () => { $('#runDetailPanel').classList.add('hidden'); };
-  $('#showAllBoxes').onchange = (e) => { state.showAllBoxes = e.target.checked; renderViewer(); };
+  const modalCloseOnBackdrop = (sel) => {
+    const m = $(sel);
+    if (m) m.addEventListener('click', (e) => { if (e.target === m) closeModal(sel); });
+  };
+  modalCloseOnBackdrop('#uploadModal');
+  modalCloseOnBackdrop('#batchUploadModal');
+  modalCloseOnBackdrop('#paperModal');
+  modalCloseOnBackdrop('#parseModal');
+  modalCloseOnBackdrop('#resultModal');
+  modalCloseOnBackdrop('#confirmModal');
+
   $('#uploadForm').addEventListener('submit', handleUploadSubmit);
   $('#uploadPickBtn').addEventListener('click', pickUploadFiles);
   $('#uploadFiles').addEventListener('change', () => {
-    const picked = Array.from($('#uploadFiles').files || []);
-    const err = paperSelectionError(picked);
+    state.uploadFiles = Array.from($('#uploadFiles').files || []);
+    renderUploadPreview();
+  });
+
+  $('#batchUploadForm').addEventListener('submit', handleBatchSubmit);
+  $('#batchPickBtn').addEventListener('click', pickBatchFiles);
+  $('#batchFiles').addEventListener('change', () => {
+    const picked = Array.from($('#batchFiles').files || []);
+    const err = batchSelectionError(picked);
     if (err) {
-      $('#uploadFiles').value = '';
-      state.uploadFiles = [];
-      renderUploadPreview();
+      $('#batchFiles').value = '';
+      state.batchFiles = [];
+      renderBatchPreview();
       toast(err, true);
       return;
     }
-    state.uploadFiles = picked;
-    renderUploadPreview();
+    state.batchFiles = picked;
+    renderBatchPreview();
   });
-  $('#uploadModal').addEventListener('click', (e) => { if (e.target.id === 'uploadModal') closeUpload(); });
+
+  $('#runParseBtn').addEventListener('click', startParse);
+  $('#confirmOkBtn').addEventListener('click', confirmDeleteTask);
+  $('#showAllBoxes').onchange = (e) => { state.showAllBoxes = e.target.checked; renderViewer(); };
+
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      closeUpload();
+      ['#uploadModal', '#batchUploadModal', '#paperModal', '#parseModal', '#resultModal', '#confirmModal']
+        .forEach(closeModal);
       $$('.image-lightbox').forEach(el => el.remove());
     }
   });
   loadHealth();
-  const taskParam = new URLSearchParams(window.location.search).get('task');
-  if (taskParam && /^\d+$/.test(taskParam)) {
-    navigate('tasks').then(() => selectTask(Number(taskParam)));
-  } else {
-    navigate('tasks');
-  }
+  navigate('tasks');
 });
