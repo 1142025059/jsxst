@@ -47,6 +47,41 @@ def _font(size: int = 18):
     return ImageFont.load_default()
 
 
+CN_NUM_MAP = {
+    "一": "加试1", "二": "加试2", "三": "加试3", "四": "加试4", "五": "加试5",
+    "六": "加试6", "七": "加试7", "八": "加试8", "九": "加试9", "十": "加试10",
+}
+
+
+def _clean_edge_artifacts(ink: np.ndarray, W: int, H: int) -> tuple[np.ndarray, list[list[int]]]:
+    """Remove thin scan-border lines near page edges from the layout-detection mask.
+
+    A 1-3px vertical scanner border spanning most of the page turns every row into
+    "ink" and collapses all text bands into one page-high band. Only very thin,
+    tall components hugging the left/right page edge are removed; body diagrams
+    and table lines are untouched.
+    """
+    try:
+        import cv2
+    except Exception:
+        return ink, []
+    clean = ink.copy()
+    artifacts: list[list[int]] = []
+    n, labels, stats, _cent = cv2.connectedComponentsWithStats(ink.astype(np.uint8), 8)
+    max_w = max(6, int(round(W * 0.012)))
+    min_h = H * 0.25
+    edge_pad = W * 0.03
+    for i in range(1, n):
+        x, y, w, h, _area = stats[i]
+        near_edge = (x <= edge_pad) or (x + w >= W - edge_pad)
+        if not near_edge or w > max_w or h < min_h:
+            continue
+        reg = clean[y:y + h, x:x + w]
+        reg[labels[y:y + h, x:x + w] == i] = False
+        artifacts.append([int(x), int(y), int(x + w), int(y + h)])
+    return clean, artifacts
+
+
 def _detect_columns(ink: np.ndarray, W: int) -> list[tuple[int, int]]:
     """Detect vertical-text columns separated by a full-height blank gutter."""
     col_has = ink.any(axis=0)
@@ -243,7 +278,8 @@ def _build_band_guides(im: Image.Image, page_no: int, col_data: list[dict[str, A
 def _prepare_page(page_path: Path, page_no: int, out_path: Path) -> dict[str, Any]:
     im = Image.open(page_path).convert("RGB")
     W, H = im.size
-    ink = np.array(im.convert("L")) < 200
+    raw_ink = np.array(im.convert("L")) < 200
+    ink, artifacts = _clean_edge_artifacts(raw_ink, W, H)
     cols = _detect_columns(ink, W)
     multi = len(cols) > 1
     col_data: list[dict[str, Any]] = []
@@ -285,7 +321,9 @@ def _prepare_page(page_path: Path, page_no: int, out_path: Path) -> dict[str, An
         guides = _build_band_guides(im, page_no, col_data, out_path.parent)
     prep = {"page": page_no, "width": W, "height": H, "multi": multi,
             "columns": col_data, "annotated": out_path, "original": page_path,
-            "guides": guides, "use_guides": use_guides, "figures": figures}
+            "guides": guides, "use_guides": use_guides, "figures": figures,
+            "artifacts": artifacts, "ink": raw_ink, "clean_ink": ink,
+            "rgb": im}
     prep["call_images"] = ([page_path] + guides) if use_guides else [out_path]
     return prep
 
@@ -333,8 +371,9 @@ def _page_prompt(prep: dict[str, Any]) -> str:
     return f"""你是试卷题目切分 Agent。{intro}{layout_hint}
 请按阅读顺序把本页划分为若干连续内容块并分类：
 - kind="question"：一道以印刷题号开头的题目（包含它的题干/选项/小问/配图，直到下一题或下一个大题标题前）；printed_number 填图上印刷的题号（如 "1"）；summary 用一句中文简述该题。
+  特别注意：如果整页/整道大题使用中文序号作为题目编号，例如“一、（本题满分40分）…”“二、（本题满分40分）…”，请视为 question 并规范题号为“加试1”“加试2”…，不要当作 section_header，也不要以“没有阿拉伯数字”为由跳过。
 - kind="continuation"：承接上一页或上一栏未结束题目的续片（没有印刷题号，例如剩余选项/配图/小问）；没有则不要输出。跨栏排版中，如果某栏顶部没有题号而是上一栏题目的继续，请用 continuation 并填当前栏的 col/band。
-- kind="section_header"：大题标题及其说明（例如“一、单选题…”“二、多选题…”“三、填空题…”“四、解答题…”）。
+- kind="section_header"：大题标题及其说明（例如“一、单选题…”“二、多选题…”“三、填空题…”“四、解答题…”；这类标题只有“一、选择题”等题型说明，后面不是“(本题满分…)”的独立题目）。
 - kind="other"：页眉、页脚、页码、考生须知、空白等。
 用墨迹带编号表示 y 范围：band_start 到 band_end（含端点）。要求：
 1. 大题标题不是题目，不能归入任何 question；每道题必须包含它第一行到最后一行所在的全部墨迹带，不能漏带或错带；
@@ -360,14 +399,14 @@ def _repair_prompt(preps: list[dict[str, Any]], current: list[dict[str, Any]], i
 {json.dumps({"questions": current}, ensure_ascii=False)}"""
 
 
-def _call_agent(content_blocks: list[dict[str, Any]], max_tokens: int = 4096) -> dict[str, Any]:
-    """Call deepseek-flash with up to 2 attempts; return parsed JSON + summed usage."""
+def _call_chat(messages: list[dict[str, Any]], max_tokens: int = 4096) -> dict[str, Any]:
+    """Call deepseek-flash chat completion with up to 2 attempts; return parsed JSON + usage."""
     key = get_env("DEEPSEEK_API_KEY")
     if not key:
         raise StrategyError("缺少 DEEPSEEK_API_KEY，无法运行 Agent 策略")
     body = {
         "model": DEEPSEEK_MODEL,
-        "messages": [{"role": "user", "content": content_blocks}],
+        "messages": messages,
         "temperature": 0,
         "max_tokens": max_tokens,
         "stream": False,
@@ -413,11 +452,11 @@ def _call_agent(content_blocks: list[dict[str, Any]], max_tokens: int = 4096) ->
             txt = (msg.get("content") or "").strip()
             if not txt:
                 raise RuntimeError(f"empty content (finish={choice.get('finish_reason')})")
-            txt = re.sub(r"^```(?:json)?\s*", "", txt)
-            txt = re.sub(r"\s*```$", "", txt)
-            parsed = json.loads(txt)
+            txt_clean = re.sub(r"^```(?:json)?\s*", "", txt)
+            txt_clean = re.sub(r"\s*```$", "", txt_clean)
+            parsed = json.loads(txt_clean)
             return {
-                "json": parsed, "usage": usage_all, "calls": calls,
+                "json": parsed, "raw": txt, "usage": usage_all, "calls": calls,
                 "seconds": seconds, "errors": errors,
                 "reported_models": sorted(reported_models),
             }
@@ -432,6 +471,10 @@ def _call_agent(content_blocks: list[dict[str, Any]], max_tokens: int = 4096) ->
             if attempt == 0:
                 time.sleep(1.0)
     raise StrategyError(f"Agent LLM 调用失败: {last_exc}", []) from last_exc
+
+
+def _call_agent(content_blocks: list[dict[str, Any]], max_tokens: int = 4096) -> dict[str, Any]:
+    return _call_chat([{"role": "user", "content": content_blocks}], max_tokens=max_tokens)
 
 
 def _fragment_bbox(frag: dict[str, Any], prep: dict[str, Any]) -> dict[str, Any] | None:
@@ -486,6 +529,41 @@ def _attach_figures(fb: dict[str, Any], prep: dict[str, Any]) -> list[dict[str, 
     return out
 
 
+def _merge_same_page_overlapping(frags: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge same-page fragments whose vertical ranges overlap (e.g. text + beside-figure)."""
+    by_page: dict[int, list[dict[str, Any]]] = {}
+    for f in frags:
+        by_page.setdefault(int(f["page"]), []).append(dict(f))
+    out: list[dict[str, Any]] = []
+    for pg in sorted(by_page):
+        arr = by_page[pg]
+        changed = True
+        while changed:
+            changed = False
+            for i in range(len(arr)):
+                for j in range(i + 1, len(arr)):
+                    a, b = arr[i], arr[j]
+                    ax0, ay0, ax1, ay1 = a["bbox_px"]
+                    bx0, by0, bx1, by1 = b["bbox_px"]
+                    oy = max(0, min(ay1, by1) - max(ay0, by0))
+                    ox = max(0, min(ax1, bx1) - max(ax0, bx0))
+                    mh = min(max(1, ay1 - ay0), max(1, by1 - by0))
+                    mw = min(max(1, ax1 - ax0), max(1, bx1 - bx0))
+                    if oy / mh >= 0.30 and ox / mw >= 0.30:
+                        box = [int(min(ax0, bx0)), int(min(ay0, by0)),
+                               int(max(ax1, bx1)), int(max(ay1, by1))]
+                        arr[i] = {"page": pg, "col": a.get("col") or b.get("col"),
+                                  "bbox_px": box, "bbox": box[:], "source": "merged"}
+                        arr.pop(j)
+                        changed = True
+                        break
+                if changed:
+                    break
+        out.extend(arr)
+    out.sort(key=lambda f: (int(f["page"]), f["bbox_px"][1], f["bbox_px"][0]))
+    return out
+
+
 def _dedupe_frags(frags: list[dict[str, Any]]) -> list[dict[str, Any]]:
     seen = set()
     out = []
@@ -510,20 +588,24 @@ def _apply_blocks(all_blocks: list[dict[str, Any]], preps_by_page: dict[int, dic
             continue
         for b in pb.get("blocks") or []:
             kind = str(b.get("kind") or "").strip().lower()
-            num = str(b.get("printed_number") or "").strip()
-            num = re.sub(r"[^0-9A-Za-z]", "", num)
+            raw_num = str(b.get("printed_number") or "").strip()
+            num = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "", raw_num)
+            if num in CN_NUM_MAP:
+                num = CN_NUM_MAP[num]
             frags = []
             for f in b.get("fragments") or []:
                 fb = _fragment_bbox(f, prep)
                 if fb:
                     frags.append(fb)
                     frags.extend(_attach_figures(fb, prep))
-            frags = _dedupe_frags(frags)
+            frags = _merge_same_page_overlapping(_dedupe_frags(frags))
             if not frags:
                 continue
             if kind == "continuation":
                 if last is not None:
-                    last["fragments"] = _dedupe_frags(last["fragments"] + frags)
+                    last["fragments"] = _merge_same_page_overlapping(
+                        _dedupe_frags(last["fragments"] + frags)
+                    )
                 else:
                     rejected.append(f"p{pi}: continuation without previous question")
             elif kind == "question":
@@ -541,17 +623,348 @@ def _apply_blocks(all_blocks: list[dict[str, Any]], preps_by_page: dict[int, dic
 
 
 def _numbers_ok(questions: list[dict[str, Any]]) -> tuple[bool, str]:
-    nums = [q["number"] for q in questions]
+    nums = [str(q["number"]) for q in questions]
     if not nums:
         return False, "未识别到任何题目"
-    if not all(re.fullmatch(r"\d+", n) for n in nums):
-        return False, f"存在非数字题号: {nums}"
-    ints = [int(n) for n in nums]
-    if len(set(ints)) != len(ints):
+    if len(set(nums)) != len(nums):
         return False, f"题号重复: {nums}"
-    if sorted(ints) != list(range(1, len(ints) + 1)):
-        return False, f"题号不连续: {nums}"
+    ints = sorted(int(n) for n in nums if re.fullmatch(r"\d+", n))
+    extras = [n for n in nums if not re.fullmatch(r"\d+", n)]
+    if ints and ints != list(range(1, len(ints) + 1)):
+        return False, f"数字题号不连续: {ints}"
+    if not ints and not extras:
+        return False, "未识别到有效题号"
+    # Mixed labels (e.g. 1..11 + 加试1..4) are valid as long as every label is unique.
     return True, ""
+
+
+def _render_review_overlay(prep: dict[str, Any], questions: list[dict[str, Any]], out_path: Path) -> Path:
+    im = prep["rgb"].copy()
+    dr = ImageDraw.Draw(im)
+    colors = [(220, 35, 35), (25, 110, 220), (20, 155, 70), (180, 60, 190), (220, 130, 20), (0, 155, 160)]
+    fnt = _font(18)
+    seen_boxes: dict[tuple[int, ...], int] = {}
+    for qi, q in enumerate(questions):
+        for fi, frag in enumerate(q.get("fragments") or []):
+            if int(frag.get("page") or 0) != int(prep["page"]):
+                continue
+            b = [int(round(v)) for v in frag["bbox_px"]]
+            color = colors[qi % len(colors)]
+            dr.rectangle(b, outline=color, width=4)
+            label = f"qid={qi} f{fi} no={q.get('number','')}"
+            key = tuple(b)
+            off = seen_boxes.get(key, 0)
+            seen_boxes[key] = off + 1
+            tx, ty = b[0] + 3, min(max(3, b[1] + 3 + off * 26), im.height - 28)
+            tw = int(dr.textlength(label, font=fnt))
+            dr.rectangle([tx, ty, tx + tw + 8, ty + 24], fill=(255, 255, 255), outline=color, width=2)
+            dr.text((tx + 4, ty + 1), label, fill=color, font=fnt)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    im.save(out_path, "JPEG", quality=88)
+    return out_path
+
+
+def _render_zoom_with_ruler(prep: dict[str, Any], bbox: list[int], out_path: Path) -> Path:
+    im = prep["rgb"]
+    W, H = im.size
+    x0, y0, x1, y1 = [int(round(v)) for v in bbox]
+    x0, x1 = max(0, min(W - 1, x0)), max(x0 + 1, min(W, x1))
+    y0, y1 = max(0, min(H - 1, y0)), max(y0 + 1, min(H, y1))
+    crop = im.crop((x0, y0, x1, y1))
+    cw, ch = crop.size
+    scale = 1.0
+    if cw < 650:
+        scale = min(2.0, 900.0 / max(1, cw))
+    if cw * scale > 1300:
+        scale = 1300.0 / cw
+    rw, rh = max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))
+    crop = crop.resize((rw, rh), Image.LANCZOS)
+    left, top = 82, 44
+    canvas = Image.new("RGB", (rw + left + 8, rh + top + 8), "white")
+    canvas.paste(crop, (left, top))
+    dr = ImageDraw.Draw(canvas)
+    fnt = _font(16)
+    step_y = 20 if rh <= 900 else 40
+    first = ((y0 + step_y - 1) // step_y) * step_y
+    for oy in range(first, y1, step_y):
+        py = top + int(round((oy - y0) * scale))
+        dr.line([(left - 4, py), (left + rw, py)], fill=(240, 170, 170), width=1)
+        dr.text((4, py - 9), f"y{oy}", fill=(180, 20, 20), font=fnt)
+    step_x = 100
+    firstx = ((x0 + step_x - 1) // step_x) * step_x
+    for ox in range(firstx, x1, step_x):
+        px = left + int(round((ox - x0) * scale))
+        dr.line([(px, top - 4), (px, top + rh)], fill=(180, 200, 245), width=1)
+        dr.text((px - 16, 8), f"x{ox}", fill=(25, 70, 170), font=fnt)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_path, "JPEG", quality=90)
+    return out_path
+
+
+def _split_lines_in_bbox(prep: dict[str, Any], bbox: list[int]) -> list[dict[str, int]]:
+    ink = prep.get("clean_ink")
+    if ink is None:
+        return []
+    H, W = ink.shape
+    x0, y0, x1, y1 = [int(round(v)) for v in bbox]
+    x0, x1 = max(0, min(W, x0)), max(x0 + 1, min(W, x1))
+    y0, y1 = max(0, min(H, y0)), max(y0 + 1, min(H, y1))
+    sub = ink[y0:y1, x0:x1]
+    rows = sub.any(axis=1)
+    ys = np.where(rows)[0]
+    if not len(ys):
+        return []
+    runs: list[dict[str, int]] = []
+    st = prev = int(ys[0])
+    for y in list(ys[1:]) + [None]:
+        if y is not None and int(y) - prev < 3:
+            prev = int(y)
+            continue
+        if prev - st + 1 >= 3:
+            reg = sub[st:prev + 1]
+            xs = np.where(reg.any(axis=0))[0]
+            if len(xs):
+                runs.append({"y0": y0 + st, "y1": y0 + prev + 1,
+                             "x0": x0 + int(xs.min()), "x1": x0 + int(xs.max()) + 1})
+        if y is not None:
+            st = prev = int(y)
+        if len(runs) > 80:
+            break
+    return runs
+
+
+def _questions_on_page_text(questions: list[dict[str, Any]], page_no: int) -> str:
+    lines = []
+    for qi, q in enumerate(questions):
+        for fi, frag in enumerate(q.get("fragments") or []):
+            if int(frag.get("page") or 0) == page_no:
+                lines.append(
+                    f"  qid={qi} frag={fi} number={q.get('number','')} "
+                    f"bbox={[int(round(v)) for v in frag['bbox_px']]} summary={q.get('summary','')[:60]}"
+                )
+    return "\n".join(lines) if lines else "  （当前没有框，需检查本页是否漏题）"
+
+
+def _review_prompt(preps: list[dict[str, Any]], questions: list[dict[str, Any]],
+                   rejected: list[str]) -> str:
+    page_rows = []
+    for prep in preps:
+        page_rows.append(
+            f"Page {prep['page']} ({prep['width']}x{prep['height']}), "
+            f"artifacts={prep.get('artifacts') or []}:\n{_questions_on_page_text(questions, prep['page'])}"
+        )
+    dup_notes = []
+    for qi, qa in enumerate(questions):
+        fa = (qa.get("fragments") or [{}])[0]
+        if not fa:
+            continue
+        ba = [int(round(v)) for v in fa.get("bbox_px", [0, 0, 0, 0])]
+        for qj in range(qi + 1, len(questions)):
+            fb0 = (questions[qj].get("fragments") or [{}])[0]
+            if not fb0 or int(fb0.get("page") or 0) != int(fa.get("page") or 0):
+                continue
+            bb = [int(round(v)) for v in fb0.get("bbox_px", [0, 0, 0, 0])]
+            ix = max(0, min(ba[2], bb[2]) - max(ba[0], bb[0]))
+            iy = max(0, min(ba[3], bb[3]) - max(ba[1], bb[1]))
+            inter = ix * iy
+            amin = max(1, min((ba[2] - ba[0]) * (ba[3] - ba[1]), (bb[2] - bb[0]) * (bb[3] - bb[1])))
+            if inter / amin >= 0.85:
+                dup_notes.append(
+                    f"  qid={qi} no={qa.get('number')} 与 qid={qj} no={questions[qj].get('number')} "
+                    f"框几乎完全重叠（page {fa.get('page')} bbox={ba}）"
+                )
+    dup_text = ""
+    if dup_notes:
+        dup_text = (
+            "\n【重点警告：检测到重复框】以下不同 qid 共享几乎相同 bbox，通常是合并 band 被重复分给两题。"
+            "请用 set_bbox 分别把各 qid 修正到各自题目的真实范围（必要时改 number），不要再用 add_question 追加重复题：\n"
+            + "\n".join(dup_notes[:12]) + "\n"
+        )
+    return f"""你是试卷切题布局审查 Agent。附件依次是每页原图上叠加的当前切题框：
+彩色矩形标签为 "qid=状态索引 f片段号 no=印刷题号"。
+注意：qid 是 0 起始的状态索引，不一定等于印刷题号，调用工具必须使用标签/下表里的 qid，不要凭印刷题号猜 qid。
+
+当前提取状态：
+{chr(10).join(page_rows)}
+rejected={rejected[:12]}
+{dup_text}
+请逐页检查是否存在以下明确问题：
+1. 某题框包含了相邻题目的第一行/题干/选项（例如印刷第13题框底部包含下一题 "14." 的首行）；
+2. 某题框顶部包含大题标题（如“一、选择题”），或 Q1 框混入 section header；
+3. 某题框覆盖整页/大段空白/重复配图；
+4. 某页有题目未被任何框覆盖（漏题，尤其是使用“一、（本题满分40分）…”这种中文序号题目）；
+5. 某题号标错（例如把第13题标成14，同时第14题被合并进同一框）。
+
+可用工具（每次只输出一个工具调用 JSON，不要一次多个）：
+- 放大查看：{{"tool":"zoom","args":{{"page":3,"bbox":[x0,y0,x1,y1]}}}} → 返回带 x/y 坐标刻度的放大图
+- 查看框内行切分：{{"tool":"split_lines","args":{{"page":3,"bbox":[x0,y0,x1,y1]}}}} → 返回墨迹行区间列表
+- 修改某个片段 bbox（可选同时纠正题号）：{{"tool":"set_bbox","args":{{"qid":12,"frag_idx":0,"bbox":[x0,y0,x1,y1],"number":"13"}}}}
+- 替换一道题的全部片段：{{"tool":"set_fragments","args":{{"qid":12,"fragments":[{{"page":3,"bbox":[x0,y0,x1,y1]}}]}}}}
+- 新增漏掉的题：{{"tool":"add_question","args":{{"number":"14","page":2,"bbox":[x0,y0,x1,y1],"summary":""}}}}
+- 删除重复的题（确认另一个 qid 保留后才用）：{{"tool":"delete_question","args":{{"qid":12}}}}
+- 完成审查：{{"tool":"finish","args":{{"notes":"..."}}}}
+
+修正要求：
+- 只在有明确视觉问题时调用修改工具；确认主要问题修完就尽快 finish，不要无意义反复 zoom。
+- 坐标必须是原图像素坐标；修改前建议先 zoom 或 split_lines 确认边界。
+- 同题多片段若 y 重叠，用 set_fragments 合并成 union bbox；跨页片段保留多片段。
+- 中文序号题（如“一、（本题满分40分）…”）可标记为 number="加试1" 等；section header（如“一、选择题”）不要当题目。
+- 新增题目前先检查该题号是否已存在；若框覆盖两题，应把一个框改为前一题号并缩到上半，再新增后一题，严禁新增重复题号。
+
+输出严格 JSON：{{"thought":"一句判断","tool":"zoom|split_lines|set_bbox|set_fragments|add_question|finish","args":{{...}}}}。"""
+
+
+def _agent_review(preps: list[dict[str, Any]], questions: list[dict[str, Any]],
+                  rejected: list[str], work: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """True multi-turn tool loop: inspect overlay pages, call tools, correct bboxes."""
+    review_dir = work / "review"
+    review_dir.mkdir(parents=True, exist_ok=True)
+    overlay_paths = []
+    for prep in preps:
+        overlay_paths.append(_render_review_overlay(
+            prep, questions, review_dir / f"page{prep['page']:04d}_overlay.jpg"
+        ))
+    content: list[dict[str, Any]] = [{"type": "text", "text": _review_prompt(preps, questions, rejected)}]
+    for p in overlay_paths:
+        b64 = base64.b64encode(Path(p).read_bytes()).decode("ascii")
+        content.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64}})
+    messages: list[dict[str, Any]] = [{"role": "user", "content": content}]
+
+    usage_all: dict[str, Any] = {}
+    calls = 0
+    seconds = 0.0
+    models: set[str] = set()
+    errors: list[str] = []
+    actions: list[dict[str, Any]] = []
+    max_steps = 6
+    state = questions
+    for step in range(max_steps):
+        try:
+            res = _call_chat(messages, max_tokens=2048)
+        except Exception as exc:
+            errors.append(f"{type(exc).__name__}: {exc}")
+            break
+        calls += int(res.get("calls") or 0)
+        seconds += float(res.get("seconds") or 0.0)
+        models.update(res.get("reported_models") or [])
+        for k, v in (res.get("usage") or {}).items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                usage_all[k] = int(usage_all.get(k, 0)) + int(v)
+        messages.append({"role": "assistant", "content": res.get("raw") or json.dumps(res["json"], ensure_ascii=False)})
+        obj = res["json"] if isinstance(res["json"], dict) else {}
+        tool = str(obj.get("tool") or "").strip().lower()
+        args = obj.get("args") if isinstance(obj.get("args"), dict) else {}
+        actions.append({"step": step, "tool": tool, "args": args, "thought": str(obj.get("thought") or "")[:200]})
+        reply_text = ""
+        reply_img: Path | None = None
+        try:
+            if tool == "finish":
+                break
+            elif tool == "zoom":
+                pi = int(args.get("page") or 0)
+                prep = next((p for p in preps if int(p["page"]) == pi), None)
+                bbox = args.get("bbox")
+                if prep is None or not isinstance(bbox, list) or len(bbox) != 4:
+                    reply_text = "zoom 参数错误：需要有效 page 和 bbox=[x0,y0,x1,y1]"
+                else:
+                    reply_img = _render_zoom_with_ruler(prep, bbox, review_dir / f"zoom_p{pi}_{step}.jpg")
+                    reply_text = f"zoom 返回：page={pi} bbox={[int(round(v)) for v in bbox]}，图中左侧/顶部红蓝刻度为原图像素坐标。"
+            elif tool == "split_lines":
+                pi = int(args.get("page") or 0)
+                prep = next((p for p in preps if int(p["page"]) == pi), None)
+                bbox = args.get("bbox")
+                if prep is None or not isinstance(bbox, list) or len(bbox) != 4:
+                    reply_text = "split_lines 参数错误：需要有效 page 和 bbox"
+                else:
+                    runs = _split_lines_in_bbox(prep, bbox)
+                    reply_text = "split_lines 返回框内墨迹行：\n" + json.dumps(runs, ensure_ascii=False)
+            elif tool == "set_bbox":
+                qi = int(args.get("qid"))
+                fi = int(args.get("frag_idx", 0) or 0)
+                bbox = args.get("bbox")
+                if qi < 0 or qi >= len(state) or not isinstance(bbox, list) or len(bbox) != 4:
+                    reply_text = "set_bbox 参数错误：qid 无效或 bbox 不是4个数"
+                else:
+                    frags = state[qi].setdefault("fragments", [])
+                    if 0 <= fi < len(frags):
+                        page_no = int(frags[fi].get("page") or 1)
+                        box = [int(round(float(v))) for v in bbox]
+                        frags[fi]["bbox_px"] = box
+                        frags[fi]["bbox"] = box[:]
+                        frags[fi]["source"] = "agent_review"
+                    else:
+                        reply_text = f"set_bbox 失败：qid={qi} 没有 frag_idx={fi}"
+                        messages.append({"role": "user", "content": [{"type": "text", "text": reply_text}]})
+                        continue
+                    if args.get("number"):
+                        new_num = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "", str(args.get("number")))
+                        if new_num in CN_NUM_MAP:
+                            new_num = CN_NUM_MAP[new_num]
+                        if new_num:
+                            state[qi]["number"] = new_num
+                    state[qi]["fragments"] = _merge_same_page_overlapping(_dedupe_frags(frags))
+                    reply_text = f"已更新 qid={qi} number={state[qi].get('number')} 片段为 {json.dumps([{k: f.get(k) for k in ('page','bbox_px')} for f in state[qi]['fragments']], ensure_ascii=False)}"
+            elif tool == "set_fragments":
+                qi = int(args.get("qid"))
+                raw_frags = args.get("fragments")
+                if qi < 0 or qi >= len(state) or not isinstance(raw_frags, list) or not raw_frags:
+                    reply_text = "set_fragments 参数错误：qid 无效或 fragments 为空"
+                else:
+                    frags = []
+                    for rf in raw_frags:
+                        if not isinstance(rf, dict):
+                            continue
+                        bbox = rf.get("bbox") or rf.get("bbox_px")
+                        if not isinstance(bbox, list) or len(bbox) != 4:
+                            continue
+                        pg = int(rf.get("page") or state[qi]["fragments"][0].get("page") or 1)
+                        box = [int(round(float(v))) for v in bbox]
+                        frags.append({"page": pg, "col": 0, "bbox_px": box, "bbox": box[:], "source": "agent_review"})
+                    if not frags:
+                        reply_text = "set_fragments 失败：没有合法片段"
+                    else:
+                        state[qi]["fragments"] = _merge_same_page_overlapping(_dedupe_frags(frags))
+                        reply_text = f"已替换 qid={qi} number={state[qi].get('number')} 片段为 {json.dumps([{k: f.get(k) for k in ('page','bbox_px')} for f in state[qi]['fragments']], ensure_ascii=False)}"
+            elif tool == "add_question":
+                num = str(args.get("number") or "").strip()
+                num = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]", "", num)
+                if num in CN_NUM_MAP:
+                    num = CN_NUM_MAP[num]
+                bbox = args.get("bbox")
+                if not num or not isinstance(bbox, list) or len(bbox) != 4:
+                    reply_text = "add_question 参数错误：需要 number 和 bbox"
+                elif any(str(q.get("number")) == num for q in state):
+                    reply_text = f"add_question 失败：题号 {num} 已存在，不能重复新增；若要拆分请先 set_bbox 把原题改成前一题号并缩到上半，再新增后一题。"
+                else:
+                    pg = int(args.get("page") or 1)
+                    box = [int(round(float(v))) for v in bbox]
+                    state.append({"number": num, "fragments": [{"page": pg, "col": 0, "bbox_px": box, "bbox": box[:], "source": "agent_review"}], "summary": str(args.get("summary") or "")})
+                    reply_text = f"已新增 qid={len(state)-1} number={num} page={pg} bbox={box}"
+            elif tool == "delete_question":
+                qi = int(args.get("qid"))
+                if qi < 0 or qi >= len(state):
+                    reply_text = f"delete_question 失败：qid={qi} 不存在"
+                else:
+                    removed = state.pop(qi)
+                    reply_text = (f"已删除原 qid={qi} number={removed.get('number')}；"
+                                  f"后续 qid 已前移 1 位，当前共 {len(state)} 题。")
+            else:
+                reply_text = f"未知工具 {tool}，请改用 zoom/split_lines/set_bbox/set_fragments/add_question/finish"
+        except Exception as exc:
+            reply_text = f"工具执行异常: {type(exc).__name__}: {exc}"
+        if not reply_img:
+            messages.append({"role": "user", "content": [{"type": "text", "text": reply_text}]})
+        else:
+            b64 = base64.b64encode(Path(reply_img).read_bytes()).decode("ascii")
+            messages.append({"role": "user", "content": [
+                {"type": "text", "text": reply_text},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64}},
+            ]})
+
+    for q in state:
+        q["fragments"] = _merge_same_page_overlapping(_dedupe_frags(q.get("fragments") or []))
+    return state, {"calls": calls, "seconds": seconds, "usage": usage_all,
+                   "models": sorted(models), "errors": errors, "actions": actions}
 
 
 def _normalize_questions(questions: list[dict[str, Any]], preps_by_page: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
@@ -648,11 +1061,36 @@ def run_agent(page_rows: list[dict], run_dir: Path, config: dict[str, Any] | Non
                 all_blocks.append({"page": pi, "blocks": [b]})
 
     questions_raw, rejected = _apply_blocks(all_blocks, preps_by_page)
+    review_calls = 0
+    review_seconds = 0.0
+    review_errors: list[str] = []
+    review_actions: list[dict[str, Any]] = []
+    t_review = time.perf_counter()
+    if not (config or {}).get("skip_review"):
+        try:
+            questions_raw, rev = _agent_review(preps, questions_raw, rejected, work)
+            review_calls = int(rev.get("calls") or 0)
+            review_seconds = float(rev.get("seconds") or 0.0)
+            review_errors.extend(rev.get("errors") or [])
+            review_actions = rev.get("actions") or []
+            total_calls += review_calls
+            total_seconds += review_seconds
+            for k, v in (rev.get("usage") or {}).items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    usage_all[k] = int(usage_all.get(k, 0)) + int(v)
+            page_models.update(rev.get("models") or [])
+        except Exception as exc:
+            review_errors.append(f"{type(exc).__name__}: {exc}")
+    review_ms = round((time.perf_counter() - t_review) * 1000)
+    review_changed = any(
+        str(a.get("tool") or "") in ("set_bbox", "set_fragments", "add_question", "delete_question")
+        for a in review_actions
+    )
     ok, issue = _numbers_ok(questions_raw)
     repair_calls = 0
     repair_errors: list[str] = []
 
-    if not ok:
+    if not ok and not review_changed:
         # One self-check/repair agent call with all annotated pages + band tables.
         content: list[dict[str, Any]] = [{"type": "text", "text": _repair_prompt(preps, questions_raw, issue)}]
         for prep in preps:
@@ -717,11 +1155,14 @@ def run_agent(page_rows: list[dict], run_dir: Path, config: dict[str, Any] | Non
         cost_cny=cost_cny,
         cost_usd=0.0,
         detail={
-            "page_calls": total_calls - repair_calls,
+            "page_calls": total_calls - review_calls - repair_calls,
+            "review_calls": review_calls,
             "repair_calls": repair_calls,
+            "review_actions": review_actions[:12],
             "pages": n_pages,
             "workers": workers,
             "reported_models": sorted(page_models),
+            "review_errors": review_errors[-4:],
             "repair_errors": repair_errors,
             "numbering_ok": ok,
             "numbering_issue": issue,
@@ -734,21 +1175,25 @@ def run_agent(page_rows: list[dict], run_dir: Path, config: dict[str, Any] | Non
 
     total_ms = round((time.perf_counter() - t_all) * 1000)
     stage_prepare = round((t_prepare_end - t_all) * 1000)
-    stage_agent = round((time.perf_counter() - t_calls) * 1000)
+    stage_agent = round((t_calls - t_prepare_end) * 1000)
     return StrategyResult(
         questions=questions,
         usage=[usage],
         total_pages=n_pages,
         meta={
-            "stages_ms": {"prepare_bands": stage_prepare, "agent_calls": stage_agent, "total": total_ms},
-            "strategy_note": "Agent 视觉提取：墨迹投影带辅助 + deepseek-flash 视觉 Agent 逐页版面分类（题目/大题标题/续片），跨页续片合并；不调用 OCR，不做规则涂白或删减。",
+            "stages_ms": {"prepare_bands": stage_prepare, "agent_calls": stage_agent,
+                          "agent_review": review_ms, "total": total_ms},
+            "strategy_note": "Agent 视觉提取：墨迹投影带辅助 + deepseek-flash 视觉初切 + 多轮工具审查（zoom/split_lines/set_bbox 等）；不调用 OCR，不做规则涂白或删减。",
             "pages": n_pages,
-            "page_calls": total_calls - repair_calls,
+            "page_calls": total_calls - review_calls - repair_calls,
+            "review_calls": review_calls,
             "repair_calls": repair_calls,
+            "review_actions": review_actions[:12],
             "numbering_ok": ok,
             "numbering_issue": issue,
             "workers": workers,
             "rejected": rejected[:8],
             "columns": {str(p["page"]): len(p["columns"]) for p in preps},
+            "artifacts": {str(p["page"]): p.get("artifacts") or [] for p in preps},
         },
     )
