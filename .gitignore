@@ -2,6 +2,7 @@
 /data/
 /datasets/
 /results/
+/raw_data/
 
 # Runtime data / uploaded papers / SQLite database
 /service/data/

@@ -151,16 +151,20 @@
       <form id="uploadForm">
         <label class="field">
           <span>任务名称 *</span>
-          <input id="uploadName" type="text" required placeholder="例如：val_reg Task1" />
+          <input id="uploadName" type="text" required placeholder="例如：20261222_184512" />
         </label>
         <label class="field">
           <span>备注（可选）</span>
           <textarea id="uploadDesc" rows="2" placeholder="试卷来源、说明等"></textarea>
         </label>
-        <label class="field">
+        <div class="field">
           <span>试卷文件（图片 / PDF，可多选，按选择顺序排列）*</span>
-          <input id="uploadFiles" type="file" multiple accept=".pdf,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff" required />
-        </label>
+          <div class="upload-pick-row">
+            <button type="button" id="uploadPickBtn" class="btn btn-ghost-blue btn-sm">选择文件</button>
+            <span id="uploadPickHint" class="muted small">支持多选；下次会记住上次选择的文件夹</span>
+          </div>
+          <input id="uploadFiles" type="file" multiple accept=".pdf,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff" class="upload-file-native" tabindex="-1" />
+        </div>
         <div id="uploadFilePreview" class="upload-file-preview"></div>
         <div class="modal-foot">
           <span id="uploadStatus" class="muted"></span>

@@ -11,6 +11,7 @@ const state = {
   showAllBoxes: false,
   parsing: false,
   uploadOrigin: 'tasks',
+  uploadFiles: [],
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -659,28 +660,72 @@ function renderViewer() {
 }
 
 /* ---------- upload ---------- */
+const UPLOAD_PICKER_ID = 'jsxst-upload-files';
+const UPLOAD_PICKER_TYPES = [
+  {
+    description: '试卷文件（图片 / PDF）',
+    accept: {
+      'application/pdf': ['.pdf'],
+      'image/jpeg': ['.jpg', '.jpeg'],
+      'image/png': ['.png'],
+      'image/webp': ['.webp'],
+      'image/bmp': ['.bmp'],
+      'image/tiff': ['.tif', '.tiff'],
+    },
+  },
+];
+
+function uploadTimestampName(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}_${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+}
+
+async function pickUploadFiles() {
+  if (typeof window.showOpenFilePicker !== 'function') {
+    $('#uploadFiles').click();
+    return;
+  }
+  try {
+    const handles = await window.showOpenFilePicker({
+      id: UPLOAD_PICKER_ID,
+      multiple: true,
+      types: UPLOAD_PICKER_TYPES,
+    });
+    state.uploadFiles = await Promise.all(handles.map((h) => h.getFile()));
+    renderUploadPreview();
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    toast(`选择文件失败: ${e.message}`, true);
+  }
+}
+
 function openUpload(origin = 'tasks') {
   state.uploadOrigin = origin;
+  state.uploadFiles = [];
   $('#uploadModal').classList.remove('hidden');
   $('#uploadForm').reset();
+  $('#uploadName').value = uploadTimestampName();
   $('#uploadFilePreview').innerHTML = '';
   $('#uploadStatus').textContent = '';
+  renderUploadPreview();
   $('#uploadName').focus();
 }
 function closeUpload() {
   $('#uploadModal').classList.add('hidden');
 }
 function renderUploadPreview() {
-  const files = Array.from($('#uploadFiles').files || []);
+  const files = state.uploadFiles || [];
   $('#uploadFilePreview').innerHTML = files.map((f, i) => `
     <div class="uf-item">${i + 1}. ${escapeHtml(f.name)}（${fmtBytes(f.size)}）</div>`).join('');
+  const hint = $('#uploadPickHint');
+  if (hint) hint.textContent = files.length ? `已选择 ${files.length} 个文件` : '支持多选；下次会记住上次选择的文件夹';
 }
 
 async function handleUploadSubmit(ev) {
   ev.preventDefault();
   const name = $('#uploadName').value.trim();
   const desc = $('#uploadDesc').value.trim();
-  const files = Array.from($('#uploadFiles').files || []);
+  const files = state.uploadFiles.length ? state.uploadFiles : Array.from($('#uploadFiles').files || []);
   if (!name) { toast('请填写任务名称', true); return; }
   if (!files.length) { toast('请选择试卷文件', true); return; }
   const origin = state.uploadOrigin || 'tasks';
@@ -746,7 +791,11 @@ document.addEventListener('DOMContentLoaded', () => {
   $('#closeRunDetailBtn').onclick = () => { $('#runDetailPanel').classList.add('hidden'); };
   $('#showAllBoxes').onchange = (e) => { state.showAllBoxes = e.target.checked; renderViewer(); };
   $('#uploadForm').addEventListener('submit', handleUploadSubmit);
-  $('#uploadFiles').addEventListener('change', renderUploadPreview);
+  $('#uploadPickBtn').addEventListener('click', pickUploadFiles);
+  $('#uploadFiles').addEventListener('change', () => {
+    state.uploadFiles = Array.from($('#uploadFiles').files || []);
+    renderUploadPreview();
+  });
   $('#uploadModal').addEventListener('click', (e) => { if (e.target.id === 'uploadModal') closeUpload(); });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
