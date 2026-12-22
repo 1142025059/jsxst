@@ -10,6 +10,8 @@ const state = {
   selectedStrategy: null,
   parsing: false,
   parsingTaskId: null,
+  parseStartedAt: null,
+  parseTimer: null,
   activeRunId: null,
   activeRun: null,
   resultDetail: null,
@@ -43,11 +45,13 @@ function fmtMs(ms) {
   const s = ((ms % 60000) / 1000).toFixed(1);
   return `${m}m ${s}s`;
 }
-function fmtCost(cny, usd) {
+function fmtCost(cny) {
   if (cny == null) return '—';
-  let s = `¥${Number(cny).toFixed(4)}`;
-  if (usd && usd > 0) s += ` ($${Number(usd).toFixed(6)})`;
-  return s;
+  return `¥${Number(cny).toFixed(4)}`;
+}
+function fmtLiveMs(ms) {
+  const sec = Math.max(0, Number(ms || 0) / 1000);
+  return sec < 60 ? `${sec.toFixed(1)} s` : `${Math.floor(sec / 60)}m ${(sec % 60).toFixed(1)}s`;
 }
 function fmtNum(n) {
   return Number(n || 0).toLocaleString('zh-CN');
@@ -183,7 +187,7 @@ async function loadTasks() {
 
 function taskStatusHtml(t) {
   if (state.parsingTaskId === t.id) {
-    return `<div class="task-status"><span class="status-pill status-running">解析中…</span><div class="task-last-meta">正在调用所选策略，请稍候</div></div>`;
+    return `<div class="task-status"><span class="status-pill status-running">解析中…</span><div class="task-last-meta" id="taskParseElapsed">请求已发送 · 已用时 0.0 s</div></div>`;
   }
   const last = t.last_run;
   if (!last) {
@@ -194,7 +198,7 @@ function taskStatusHtml(t) {
       ${statusPill(last.status)}
       <span class="task-result-label">查看解析结果</span>
     </button>
-    <div class="task-last-meta">${escapeHtml(last.strategy_label || last.strategy)} · ${last.question_count} 题 · ${fmtMs(last.duration_ms)} · ${fmtCost(last.cost_cny, last.cost_usd)}</div>
+    <div class="task-last-meta">${escapeHtml(last.strategy_label || last.strategy)} · ${last.question_count} 题 · ${fmtMs(last.duration_ms)} · ${fmtCost(last.cost_cny)}</div>
   </div>`;
 }
 
@@ -410,6 +414,38 @@ function chooseStrategy(id) {
   renderStrategies();
 }
 
+function updateParseTimer() {
+  if (!state.parsing || !state.parseStartedAt) return;
+  const elapsed = fmtLiveMs(Date.now() - state.parseStartedAt);
+  const hint = $('#parseHint');
+  if (hint) hint.textContent = '正在调用策略解析任务，请保持页面打开…';
+  const timerEl = $('#parseElapsed');
+  if (timerEl) {
+    timerEl.textContent = `已用时 ${elapsed}`;
+    timerEl.classList.remove('hidden');
+  }
+  const taskEl = $('#taskParseElapsed');
+  if (taskEl) taskEl.textContent = `请求已发送 · 已用时 ${elapsed}`;
+}
+
+function startParseTimer() {
+  state.parseStartedAt = Date.now();
+  if (state.parseTimer) clearInterval(state.parseTimer);
+  updateParseTimer();
+  state.parseTimer = setInterval(updateParseTimer, 100);
+}
+
+function stopParseTimer() {
+  if (state.parseTimer) clearInterval(state.parseTimer);
+  state.parseTimer = null;
+  state.parseStartedAt = null;
+  const timerEl = $('#parseElapsed');
+  if (timerEl) {
+    timerEl.classList.add('hidden');
+    timerEl.textContent = '';
+  }
+}
+
 function updateParseControls() {
   const btn = $('#runParseBtn');
   const hint = $('#parseHint');
@@ -418,7 +454,7 @@ function updateParseControls() {
   btn.disabled = state.parsing || !s;
   btn.textContent = state.parsing ? '解析中…' : '开始解析';
   if (state.parsing) {
-    hint.textContent = '正在调用策略解析任务，可能需要数十秒到数分钟，请保持页面打开…';
+    updateParseTimer();
   } else if (s) {
     hint.textContent = `当前选择：${(state.parseStrategies || []).find(x => x.id === s)?.name || s}`;
   } else {
@@ -432,8 +468,9 @@ async function startParse() {
   const strategy = state.selectedStrategy;
   state.parsing = true;
   state.parsingTaskId = taskId;
-  updateParseControls();
   renderTaskList();
+  startParseTimer();
+  updateParseControls();
   try {
     const run = await api(`/api/tasks/${taskId}/runs`, {
       method: 'POST',
@@ -441,7 +478,7 @@ async function startParse() {
       body: JSON.stringify({ strategy, config: {} }),
     });
     if (run.status === 'success') {
-      toast(`解析完成：${run.question_count} 题，耗时 ${fmtMs(run.duration_ms)}，成本 ${fmtCost(run.cost_cny, run.cost_usd)}`);
+      toast(`解析完成：${run.question_count} 题，耗时 ${fmtMs(run.duration_ms)}，成本 ${fmtCost(run.cost_cny)}`);
     } else {
       toast(`解析失败：${run.error || '未知错误'}`, true);
     }
@@ -449,6 +486,7 @@ async function startParse() {
   } catch (e) {
     toast(`解析请求失败: ${e.message}`, true);
   } finally {
+    stopParseTimer();
     state.parsing = false;
     state.parsingTaskId = null;
     updateParseControls();
@@ -518,7 +556,6 @@ function usageNotes(u) {
   if (u.billable_units && u.billable_units.pages != null) {
     parts.push(`计费页数：${u.billable_units.pages} 页`);
   }
-  if (detail.free_quota_note) parts.push(detail.free_quota_note);
   if (detail.job_id) parts.push(`JobId：${detail.job_id}`);
   if (detail.poll_count != null) parts.push(`轮询次数：${detail.poll_count}`);
   if (detail.submit_elapsed_ms != null) parts.push(`提交耗时：${detail.submit_elapsed_ms} ms`);
@@ -562,7 +599,7 @@ function renderRunDetail() {
     ['其他 API 调用', run.other_calls],
     ['总 Token', fmtNum(run.total_tokens)],
     ['输入 / 输出 Token', `${fmtNum(run.prompt_tokens)} / ${fmtNum(run.completion_tokens)}`],
-    ['预估成本', fmtCost(run.cost_cny, run.cost_usd), 'cost'],
+    ['预估成本', fmtCost(run.cost_cny), 'cost'],
   ];
   $('#runSummaryCards').innerHTML = cards.map(([label, value, cls]) => `
     <div class="stat-card">
@@ -596,7 +633,7 @@ function renderRunDetail() {
               <td>${u.calls ?? 0}</td>
               <td>${fmtMs(u.duration_ms)}</td>
               <td>${fmtNum(u.prompt_tokens)} / ${fmtNum(u.completion_tokens)}</td>
-              <td>${fmtCost(u.cost_cny, u.cost_usd)}</td>
+              <td>${fmtCost(u.cost_cny)}</td>
               <td>${escapeHtml(usageNotes(u))}</td>
             </tr>`).join('')}
         </tbody>

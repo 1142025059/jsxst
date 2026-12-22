@@ -5,12 +5,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..config import (
-    DEEPSEEK_CACHE_HIT_PER_M_USD,
-    DEEPSEEK_CACHE_MISS_PER_M_USD,
-    DEEPSEEK_OUTPUT_PER_M_USD,
+    DEEPSEEK_CACHE_HIT_PER_M_CNY,
+    DEEPSEEK_CACHE_MISS_PER_M_CNY,
+    DEEPSEEK_OUTPUT_PER_M_CNY,
     QWEN_INPUT_PER_M_CNY,
     QWEN_OUTPUT_PER_M_CNY,
-    USD_TO_CNY,
 )
 
 
@@ -51,7 +50,8 @@ def qwen_cost_cny(prompt_tokens: int, completion_tokens: int) -> float:
                  + completion_tokens / 1_000_000 * QWEN_OUTPUT_PER_M_CNY, 6)
 
 
-def deepseek_cost_usd(usage: dict[str, Any] | None) -> float:
+def deepseek_cost_cny(usage: dict[str, Any] | None) -> float:
+    """Estimate DeepSeek cost in CNY using the peak (undiscounted) list price."""
     usage = usage or {}
     prompt = _num(usage.get("prompt_tokens"))
     completion = _num(usage.get("completion_tokens"))
@@ -61,14 +61,10 @@ def deepseek_cost_usd(usage: dict[str, Any] | None) -> float:
     miss = _num(usage.get("prompt_cache_miss_tokens"))
     if not miss:
         miss = max(0, prompt - hit)
-    usd = (hit / 1_000_000 * DEEPSEEK_CACHE_HIT_PER_M_USD
-           + miss / 1_000_000 * DEEPSEEK_CACHE_MISS_PER_M_USD
-           + completion / 1_000_000 * DEEPSEEK_OUTPUT_PER_M_USD)
-    return round(usd, 8)
-
-
-def usd_to_cny(usd: float) -> float:
-    return round(usd * USD_TO_CNY, 6)
+    cny = (hit / 1_000_000 * DEEPSEEK_CACHE_HIT_PER_M_CNY
+           + miss / 1_000_000 * DEEPSEEK_CACHE_MISS_PER_M_CNY
+           + completion / 1_000_000 * DEEPSEEK_OUTPUT_PER_M_CNY)
+    return round(cny, 6)
 
 
 def make_usage(provider: str, model: str, operation: str, calls: int, duration_ms: int | None = None,

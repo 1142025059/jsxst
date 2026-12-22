@@ -312,6 +312,12 @@ button, input, textarea { font: inherit; }
 .strategy-card-title { font-weight: 700; display: flex; gap: 8px; align-items: center; justify-content: space-between; }
 .strategy-card-missing { font-size: 12px; color: #b91c1c; margin-top: 6px; }
 .parse-panel-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 12px; gap: 10px; flex-wrap: wrap; }
+.parse-foot-info { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.parse-timer {
+  display: inline-block; font-weight: 700; font-size: 12px; color: #1d4ed8;
+  background: #eef4ff; border: 1px solid #c7d7fe; border-radius: 999px; padding: 2px 9px;
+  font-variant-numeric: tabular-nums;
+}
 
 /* ---------- paper ---------- */
 .paper-source-line {

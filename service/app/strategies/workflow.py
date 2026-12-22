@@ -24,11 +24,10 @@ from ..config import DATA_DIR, PROJECT_ROOT, ensure_runtime_env, get_env
 from .common import (
     StrategyError,
     StrategyResult,
-    deepseek_cost_usd,
+    deepseek_cost_cny,
     make_usage,
     qwen_cost_cny,
     token_counts,
-    usd_to_cny,
 )
 
 WORKFLOW_LOCK = threading.Lock()
@@ -195,16 +194,15 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
         d_hit = int(usage_tot.get("prompt_cache_hit_tokens") or 0)
         d_miss = int(usage_tot.get("prompt_cache_miss_tokens") or max(0, d_prompt - d_hit))
         d_reported_models = sorted({str(a.get("reported_model")) for a in attempts if a.get("reported_model")})
-        d_usd = deepseek_cost_usd(usage_tot)
+        d_cny = deepseek_cost_cny(usage_tot)
         d_duration_ms = round(float(gt.get("api_seconds") or 0.0) * 1000)
         d_detail = {"attempts": len(attempts), "reported_models": d_reported_models,
                     "cache_hit_tokens": d_hit, "cache_miss_tokens": d_miss,
-                    "pricing_note": "按 DeepSeek 低峰刊例价 $0.003/$0.15/$0.6 每百万 token，USD→CNY 7.2 估算。"}
+                    "pricing_note": "按 deepseek-flash 人民币高峰价估算：缓存命中 ¥0.04/M、未命中 ¥2/M、输出 ¥8/M；空闲时段 5 折。"}
     else:
-        d_usd = 0.0
+        d_cny = 0.0
         d_duration_ms = stage_timings_ms.get("grouping", 0)
         d_detail = {"attempts": 0}
-    d_cny = usd_to_cny(d_usd)
     d_usage = make_usage(
         "deepseek",
         "deepseek-flash",
@@ -215,7 +213,7 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
         completion_tokens=d_completion,
         total_tokens=d_total,
         cost_cny=d_cny,
-        cost_usd=d_usd,
+        cost_usd=0.0,
         detail=d_detail,
     )
     usage_records.append(d_usage)

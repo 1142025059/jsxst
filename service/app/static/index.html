@@ -167,7 +167,10 @@
       <p class="muted small">选择解析策略；每次解析都会记录耗时、外部调用次数与预估成本。</p>
       <div id="strategyCards" class="strategy-cards"></div>
       <div class="parse-panel-foot">
-        <span id="parseHint" class="muted"></span>
+        <div class="parse-foot-info">
+          <span id="parseHint" class="muted"></span>
+          <span id="parseElapsed" class="parse-timer hidden"></span>
+        </div>
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" onclick="closeModal('#parseModal')">取消</button>
           <button id="runParseBtn" class="btn btn-primary" disabled>开始解析</button>

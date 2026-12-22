@@ -17,10 +17,9 @@ FRONTEND_DIR = SERVICE_DIR / "app" / "static"
 TENCENT_PRICE_PER_PAGE_CNY = 0.24  # Tencent Cloud OCR question split, postpaid list price
 QWEN_INPUT_PER_M_CNY = 0.5  # qwen3.5-ocr estimate used in A1-15
 QWEN_OUTPUT_PER_M_CNY = 2.0
-DEEPSEEK_CACHE_HIT_PER_M_USD = 0.003
-DEEPSEEK_CACHE_MISS_PER_M_USD = 0.15
-DEEPSEEK_OUTPUT_PER_M_USD = 0.6
-USD_TO_CNY = 7.2
+DEEPSEEK_CACHE_HIT_PER_M_CNY = 0.04  # 人民币高峰价（低峰 5 折）
+DEEPSEEK_CACHE_MISS_PER_M_CNY = 2.0
+DEEPSEEK_OUTPUT_PER_M_CNY = 8.0
 
 PRICING_ROWS = [
     {
@@ -39,11 +38,15 @@ PRICING_ROWS = [
         "model": "deepseek-flash",
         "billing": "按 token",
         "price": (
-            f"缓存命中 ${DEEPSEEK_CACHE_HIT_PER_M_USD:g}/M；"
-            f"未命中 ${DEEPSEEK_CACHE_MISS_PER_M_USD:g}/M；"
-            f"输出 ${DEEPSEEK_OUTPUT_PER_M_USD:g}/M"
+            f"高峰：缓存命中 ¥{DEEPSEEK_CACHE_HIT_PER_M_CNY:g}/M；"
+            f"未命中 ¥{DEEPSEEK_CACHE_MISS_PER_M_CNY:g}/M；"
+            f"输出 ¥{DEEPSEEK_OUTPUT_PER_M_CNY:g}/M"
         ),
-        "note": f"官方低峰价，USD→CNY {USD_TO_CNY:g} 折算估算",
+        "note": (
+            "高峰时段：北京时间周一至周五 9:00–12:00、14:00–18:00（不含法定节假日）；"
+            "其余时段含周末及法定节假日全天为空闲时段，空闲价 5 折："
+            "缓存命中 ¥0.02/M；未命中 ¥1/M；输出 ¥4/M"
+        ),
     },
 ]
 

@@ -30,7 +30,7 @@
 | 策略 | 环境变量 |
 |---|---|
 | 腾讯云异步试卷切题 | `TENCENTCLOUD_SECRET_ID`、`TENCENTCLOUD_SECRET_KEY`（可选 `TENCENTCLOUD_REGION`，默认 `ap-guangzhou`） |
-| 工作流（7 bad case 验证版） | `DASHSCOPE_API_KEY`（调用 `qwen3.5-ocr`）、`DEEPSEEK_API_KEY`（调用 `deepseek-flash`） |
+| 切题工作流 | `DASHSCOPE_API_KEY`（调用 `qwen3.5-ocr`）、`DEEPSEEK_API_KEY`（调用 `deepseek-flash`） |
 
 服务会先读进程环境变量；在 Windows 本地运行时也会尝试读取当前用户环境变量（不落盘、不返回前端）。前端只显示策略是否可用以及缺失的变量名。
 
@@ -51,7 +51,7 @@
 3. **统计与成本**
    - 记录每次解析的开始/结束时间、总耗时（`duration_ms`）；
    - 统计外部调用次数：`api_calls`（提交+轮询或 LLM 调用总次数）、`llm_calls`、`other_calls`；
-   - 统计 Token（`prompt_tokens`/`completion_tokens`/`total_tokens`）与预估成本 `cost_cny` / `cost_usd`，并保存每次外部调用的明细 `usage`。
+   - 统计 Token（`prompt_tokens`/`completion_tokens`/`total_tokens`）与人民币预估成本 `cost_cny`，并保存每次外部调用的明细 `usage`。
 4. **结果展示**
    - 解析历史表（耗时、API/LLM 调用、Token、成本）；
    - 按题目显示裁剪图、文本、片段数；
@@ -63,7 +63,7 @@
 |---|---|---|
 | 腾讯云异步试卷切题 | ¥0.24/页（后付费刊例价） | 按实际提交页数统计；首次开通可能有共享免费资源包，实际现金支出可能为 0，账单以腾讯云为准 |
 | `qwen3.5-ocr` | 输入 ¥0.5/百万 token，输出 ¥2/百万 token | 工作流估算口径，从响应 usage 统计 |
-| `deepseek-flash` | cache hit $0.003/M、cache miss $0.15/M、output $0.6/M | 低峰刊例价估算，USD→CNY 按 7.2 折算 |
+| `deepseek-flash` | 高峰：缓存命中 ¥0.04/M、未命中 ¥2/M、输出 ¥8/M；空闲时段 5 折：¥0.02/M、¥1/M、¥4/M | 人民币官方价；高峰为北京时间周一至周五 9:00–12:00、14:00–18:00（不含法定节假日），其余时段为空闲时段 |
 
 ## 主要接口
 
