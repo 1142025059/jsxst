@@ -206,7 +206,7 @@ async function selectTask(taskId) {
   state.view = 'detail';
   $('#runDetailPanel').classList.add('hidden');
   $('#parsePanel').classList.add('hidden');
-  $('#parseToggleBtn').textContent = '▶ 解析试卷';
+  $('#parseToggleBtn').textContent = '▶ 解析任务';
   setActiveNav('tasks');
   showView('taskView');
   await loadTaskDetail({ autoLoadRun: true });
@@ -285,7 +285,7 @@ function updateParseControls() {
   btn.disabled = state.parsing || !s;
   btn.textContent = state.parsing ? '解析中…' : '开始解析';
   if (state.parsing) {
-    hint.textContent = '正在调用策略解析试卷，可能需要数十秒到数分钟，请保持页面打开…';
+    hint.textContent = '正在调用策略解析任务，可能需要数十秒到数分钟，请保持页面打开…';
   } else if (s) {
     hint.textContent = `当前选择：${(state.detail?.strategies || []).find(x => x.id === s)?.name || s}`;
   } else {
@@ -302,10 +302,6 @@ function renderFiles() {
     return;
   }
   el.innerHTML = d.files.map((f, idx) => {
-    const firstPage = f.pages && f.pages.length ? f.pages[0] : null;
-    const thumb = firstPage
-      ? `<img class="file-thumb" src="${escapeHtml(firstPage.preview_url)}" onclick="openLightbox('${escapeHtml(firstPage.preview_url)}')" title="查看第 ${firstPage.page_order} 页" />`
-      : `<div class="file-thumb placeholder">无预览</div>`;
     const pageStrip = (f.pages || []).map(p => `
       <div class="file-page-thumb" onclick="openLightbox('${escapeHtml(p.preview_url)}')" title="全局第 ${p.page_order} 页">
         <img src="${escapeHtml(p.preview_url)}" loading="lazy" />
@@ -321,7 +317,6 @@ function renderFiles() {
             <button class="btn btn-ghost btn-sm" ${idx === d.files.length - 1 ? 'disabled' : ''} onclick="moveFile(${idx}, 1)" title="下移">↓</button>
           </div>
         </div>
-        ${thumb}
         <div class="file-info">
           <div class="file-name">${escapeHtml(f.filename)}</div>
           <div class="file-meta">
@@ -374,7 +369,7 @@ function toggleParsePanel() {
     $('#parseToggleBtn').textContent = '▲ 收起解析选项';
     renderStrategies();
   } else {
-    $('#parseToggleBtn').textContent = '▶ 解析试卷';
+    $('#parseToggleBtn').textContent = '▶ 解析任务';
   }
 }
 
@@ -412,7 +407,7 @@ function renderRunList() {
   const el = $('#runList');
   $('#runCountBadge').textContent = d.runs.length;
   if (!d.runs.length) {
-    el.innerHTML = '<div class="empty-tip">尚无解析记录，点击“解析试卷”开始</div>';
+    el.innerHTML = '<div class="empty-tip">尚无解析记录，点击“解析任务”开始</div>';
     return;
   }
   el.innerHTML = `

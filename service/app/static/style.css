@@ -317,11 +317,6 @@ button, input, textarea { font: inherit; }
   align-items: center;
   background: #fcfdff;
 }
-.file-thumb {
-  width: 68px; height: 88px; object-fit: cover; border-radius: 6px;
-  border: 1px solid var(--border); background: #f1f5f9; flex-shrink: 0; cursor: zoom-in;
-}
-.file-thumb.placeholder { display: flex; align-items: center; justify-content: center; color: #94a3b8; font-size: 11px; cursor: default; }
 .file-info { flex: 1; min-width: 0; }
 .file-name { font-weight: 600; word-break: break-all; }
 .file-meta { color: var(--muted); font-size: 12px; margin-top: 2px; display: flex; gap: 10px; flex-wrap: wrap; }
