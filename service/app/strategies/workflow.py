@@ -287,13 +287,23 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
         if not frags_out:
             continue
         num = str(q.get("number") or i)
+        crop_rel = None
+        full_image = q.get("full_image")
+        if full_image:
+            src_crop = work / "post" / full_image
+            if src_crop.exists():
+                dst_crop = run_dir / "crops" / f"q_{i:03d}{src_crop.suffix}"
+                dst_crop.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src_crop, dst_crop)
+                crop_rel = str(dst_crop.relative_to(DATA_DIR)).replace("\\", "/")
         questions.append({
             "order": i,
             "question_no": num,
             "page": frags_out[0]["page"],
             "fragments": frags_out,
             "text": text_by_number.get(num, ""),
-            "source": {"post_id": q.get("id"), "full_image_legacy": q.get("full_image")},
+            "crop_path": crop_rel,
+            "source": {"post_id": q.get("id"), "full_image_legacy": full_image},
         })
 
     if not questions:

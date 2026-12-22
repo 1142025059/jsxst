@@ -90,6 +90,8 @@ def execute_run(task_id: int, strategy: str, config: dict[str, Any] | None = Non
         crops_dir = run_dir / "crops"
         crops_dir.mkdir(parents=True, exist_ok=True)
         for q in result.questions:
+            if q.get("crop_path"):
+                continue
             crop_rel = None
             if q.get("fragments"):
                 crop_path = crops_dir / f"q_{int(q['order']):03d}.jpg"
