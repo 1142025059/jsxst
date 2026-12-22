@@ -7,10 +7,10 @@
 ```powershell
 # 在 project/jsxst 目录下
 C:/workspace/interview/____offerGiveMe/interview/a1_ocr/.venv/Scripts/python.exe -m uvicorn app.main:app `
-  --app-dir service --host 127.0.0.1 --port 8000
+  --app-dir service --host 127.0.0.1 --port 8001
 ```
 
-打开 <http://127.0.0.1:8000>。
+打开 <http://127.0.0.1:8001>。
 
 - 依赖见 [`requirements.txt`](requirements.txt)。
 - 首次启动自动创建 `service/data/jsxst.db`、`service/data/uploads/`、`service/data/runs/`；这些运行时数据已被 `.gitignore` 忽略，不会提交。
