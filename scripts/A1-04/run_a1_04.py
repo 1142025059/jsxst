@@ -24,8 +24,8 @@ from PIL import Image
 
 HERE = Path(__file__).resolve().parent
 PROJ = HERE.parents[1]
-ROOT = PROJ.parents[1]
-TEST = ROOT / "interview/a1_ocr/local/clean_math_v1/test"
+LEGACY_DATA = PROJ / "data/a1_ocr"
+TEST = LEGACY_DATA / "local/clean_math_v1/test"
 DATA = PROJ / "data/A1-04"
 FROZEN = HERE / "frozen/split_images_v4.py"
 CACHE = DATA / "ocr_cache"
@@ -188,7 +188,7 @@ def main():
         pillow=PIL.__version__,
         rapidocr="rapidocr_onnxruntime (local CPU, RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1))",
         dataset="clean_math_v1/test (12 pages, 4 papers)",
-        test_dir=str(TEST.relative_to(ROOT)).replace("\\", "/"),
+        test_dir=str(TEST.relative_to(PROJ)).replace("\\", "/"),
         manifest_read_during_inference=False,
         inference_inputs="raw page images only (copies from test/*.jpg; grouping from filenames)",
         evaluation_criteria=dict(

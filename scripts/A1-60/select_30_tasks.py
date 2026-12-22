@@ -1,9 +1,9 @@
 """A1-60: freeze existing 69 Tasks and select 30 non-overlapping new Tasks (metadata selection)."""
 import json, collections
 from pathlib import Path
-ROOT = Path(r"C:\workspace\interview\____offerGiveMe\project\jsxst")
-BASE = ROOT.parents[1]
-MANIFESTS = [BASE/"interview/a1_ocr/local/clean_math_v1/dev/manifest.json", BASE/"interview/a1_ocr/local/clean_math_v1/test/manifest.json"] + [ROOT/f"datasets/test/electronic_v{i}/manifest.json" for i in range(2, 7)]
+ROOT = Path(__file__).resolve().parents[2]
+LEGACY_DATA = ROOT / "data/a1_ocr"
+MANIFESTS = [LEGACY_DATA/"local/clean_math_v1/dev/manifest.json", LEGACY_DATA/"local/clean_math_v1/test/manifest.json"] + [ROOT/f"datasets/test/electronic_v{i}/manifest.json" for i in range(2, 7)]
 def jf(v):
     return json.loads(v) if isinstance(v, str) else v
 def jload(p):

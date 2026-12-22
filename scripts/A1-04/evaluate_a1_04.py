@@ -11,8 +11,8 @@ from PIL import Image
 
 HERE = Path(__file__).resolve().parent
 PROJ = HERE.parents[1]
-ROOT = PROJ.parents[1]
-TEST = ROOT / "interview/a1_ocr/local/clean_math_v1/test"
+LEGACY_DATA = PROJ / "data/a1_ocr"
+TEST = LEGACY_DATA / "local/clean_math_v1/test"
 DATA = PROJ / "data/A1-04"
 
 INK_PX_TOL = 30          # same as A1-03

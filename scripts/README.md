@@ -4,7 +4,7 @@
 
 ## 环境
 
-- Python：`C:/workspace/interview/____offerGiveMe/interview/a1_ocr/.venv/Scripts/python.exe`
+- Python：`C:/workspace/interview/____offerGiveMe/project/jsxst/.venv/Scripts/python.exe`
 - 依赖：`rapidocr_onnxruntime`（CPU，2/1 线程）、`onnxruntime 1.20.1`、`opencv-python`、`numpy`、`Pillow`、`pyarrow`
 - 运行方式：`cd` 到对应 `scripts/<ID>/` 后执行 `python <脚本>`；各脚本用 `Path(__file__).resolve().parent` 定位项目与数据目录。
 
@@ -35,7 +35,7 @@
 ## 当前推荐运行方式
 
 ```bash
-PY="C:/workspace/interview/____offerGiveMe/interview/a1_ocr/.venv/Scripts/python.exe"
+PY="C:/workspace/interview/____offerGiveMe/project/jsxst/.venv/Scripts/python.exe"
 BASE="C:/workspace/interview/____offerGiveMe/project/jsxst/scripts"
 
 # V1 回归（A1-06 v6）

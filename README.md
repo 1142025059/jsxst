@@ -4,7 +4,7 @@
 > 当前阶段：**电子试卷切题原型**（本地 RapidOCR + 规则，无 LLM 调用）；已新增 `service/` 轻量工作台（FastAPI + SQLite + 静态前端，支持腾讯云异步切题与工作流两种策略）；尚未做真实拍摄场景。
 
 - 最后更新：2026-12-22
-- 项目根：`project/jsxst/`
+- 项目根：`project/jsxst/`（自包含：`.venv/`、`data/a1_ocr/` 均在本目录内）
 - 当前冻结算法：**v6**（`scripts/A1-06/split_images_v6.py`，sha256 `f449fbeb…efb62`）
 - 当前独立测试集：**electronic_v2**（10 Task / 31 页 / 203 题 / 221 片）
 
@@ -76,13 +76,16 @@
 project/jsxst/
 ├── README.md            # 总文档（人看）
 ├── AGENTS.md            # Agent 入口与硬约束
+├── docs/                # 方案文档（含原 interview/A1-整页作业识别入库复测.md）
+├── .venv/               # 本地 Python 环境（已 gitignore）
 ├── datasets/            # 数据集（原图 + 原始标注 + dataset.json/manifest.json）
-│   ├── dev/electronic_v1/   # V1 映射说明（原数据在 interview/a1_ocr/local/clean_math_v1）
+│   ├── dev/electronic_v1/   # V1 映射说明（原数据在 data/a1_ocr/local/clean_math_v1）
 │   └── test/electronic_v2/  # A1-07 新测试集（31 页原图 + manifest + dataset）
 ├── scripts/             # 各轮脚本与冻结算法
 │   ├── A1-02 … A1-08/
 │   └── bad_case_library/
 ├── data/                # 实验落盘数据（predictions/reference/comparison/crops/ocr_cache）
+│   ├── a1_ocr/              # 早期 OCR 实验归档与原始数据集（原 interview/a1_ocr）
 │   ├── A1-02 … A1-08/
 │   └── bad_cases/library.json
 ├── results/             # 报告、可视化页面、哈希清单
@@ -99,7 +102,7 @@ project/jsxst/
 
 ## 关键约定（详见 AGENTS.md）
 
-1. **历史归档不改**：`interview/a1_ocr/` 与各轮已冻结的 `data/`、`results/` 不覆盖；新实验开新编号目录（A1-09…）。
+1. **历史归档不改**：`data/a1_ocr/` 与各轮已冻结的 `data/`、`results/` 不覆盖；新实验开新编号目录（A1-09…）。
 2. **冻结与留痕**：测试前先冻结算法副本并记录 sha256；首次测试结果永久保留；参与过优化的数据只能作为回归集，不能再当独立测试集。
 3. **推理不读标注**：切题阶段只读原始图片；参考标注只在评估阶段打开。
 4. **三套口径并存**：程序原始分（不可改） / LLM-as-judge 复核 / 人工终裁；报告同时写，不互相替换。

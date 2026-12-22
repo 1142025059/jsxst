@@ -13,8 +13,8 @@ from PIL import Image
 
 HERE = Path(__file__).resolve().parent
 PROJ = HERE.parents[1]
-ROOT = PROJ.parents[1]
-DEV = ROOT / "interview/a1_ocr/local/clean_math_v1/dev"
+LEGACY_DATA = PROJ / "data/a1_ocr"
+DEV = LEGACY_DATA / "local/clean_math_v1/dev"
 DATA = PROJ / "data/A1-03"
 FROZEN = HERE / "split_images_v4.py"
 CACHE = DATA / "ocr_cache"

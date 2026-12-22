@@ -6,7 +6,7 @@ from urllib.parse import quote
 
 HERE = Path(__file__).resolve().parent
 PROJ = HERE.parents[1]
-ROOT = PROJ.parents[1]
+LEGACY_DATA = PROJ / "data/a1_ocr"
 RESULTS = PROJ / "results"
 OUT = RESULTS / "summary_dev_test_sets.html"
 
@@ -43,9 +43,9 @@ def main():
     # ---------------- electronic_v1 (9 Task) ----------------
     v1_man = []
     for split in ("dev", "test"):
-        for r in load(ROOT / f"interview/a1_ocr/local/clean_math_v1/{split}/manifest.json"):
+        for r in load(LEGACY_DATA / f"local/clean_math_v1/{split}/manifest.json"):
             rr = dict(r); rr["_split"] = split
-            rr["_base"] = ROOT / f"interview/a1_ocr/local/clean_math_v1/{split}"
+            rr["_base"] = LEGACY_DATA / f"local/clean_math_v1/{split}"
             v1_man.append(rr)
     v1_by_src = defaultdict(list)
     for r in v1_man:
@@ -151,8 +151,8 @@ def main():
         L(PROJ / "data/A1-23/regression/v9/group_prompt_v3_post_multi/comparison.json", "comparison.json"),
         L(PROJ / "data/A1-23/regression/v9/flags.json", "flags.json"),
         L(PROJ / "data/A1-23/regression/v9/judge/predictions.json", "judge/predictions.json"),
-        L(ROOT / "interview/a1_ocr/local/clean_math_v1/dev/manifest.json", "dev manifest"),
-        L(ROOT / "interview/a1_ocr/local/clean_math_v1/test/manifest.json", "test manifest"),
+        L(LEGACY_DATA / "local/clean_math_v1/dev/manifest.json", "dev manifest"),
+        L(LEGACY_DATA / "local/clean_math_v1/test/manifest.json", "test manifest"),
         L(RESULTS / "A1-23/regression19_report.html", "19 Task 回归报告"),
     ])
     v2_links = " ".join([

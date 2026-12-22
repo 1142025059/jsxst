@@ -16,8 +16,8 @@ from PIL import Image
 
 HERE = Path(__file__).resolve().parent
 PROJ = HERE.parents[1]                 # .../project/jsxst
-ROOT = PROJ.parents[1]                 # repo root
-DEV = ROOT / "interview/a1_ocr/local/clean_math_v1/dev"
+LEGACY_DATA = PROJ / "data/a1_ocr"     # migrated archive (was interview/a1_ocr)
+DEV = LEGACY_DATA / "local/clean_math_v1/dev"
 DATA = PROJ / "data/A1-02"
 FROZEN = HERE / "frozen/split_images.py"
 CACHE = DATA / "ocr_cache"
@@ -117,7 +117,7 @@ def main():
         experiment="A1-02",
         algorithm="OCR + rule splitting v3 (frozen split_images.py)",
         frozen_at=datetime.now().astimezone().isoformat(timespec="seconds"),
-        source_copy="interview/a1_ocr/split_images.py -> scripts/A1-02/frozen/split_images.py",
+        source_copy="data/a1_ocr/split_images.py -> scripts/A1-02/frozen/split_images.py",
         algorithm_sha256=sha256_file(FROZEN),
         python=platform.python_version(),
         onnxruntime=onnxruntime.__version__,

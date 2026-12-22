@@ -15,7 +15,7 @@
 
 ```powershell
 # 在 project/jsxst 目录下
-C:/workspace/interview/____offerGiveMe/interview/a1_ocr/.venv/Scripts/python.exe -m uvicorn app.main:app `
+.\.venv\Scripts\python.exe -m uvicorn app.main:app `
   --app-dir service --host 127.0.0.1 --port 8001
 ```
 

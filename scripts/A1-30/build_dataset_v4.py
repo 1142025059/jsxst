@@ -16,7 +16,7 @@ from PIL import Image, ImageOps
 
 HERE = Path(__file__).resolve().parent
 PROJ = HERE.parents[1]
-ROOT = PROJ.parents[1]
+LEGACY_DATA = PROJ / "data/a1_ocr"
 SRC = PROJ / "data/A1-07/source"
 POOLS = [PROJ / "data/A1-07/pool", PROJ / "data/A1-24/pool"]
 OUT = PROJ / "datasets/test/electronic_v4"
@@ -62,10 +62,10 @@ def main():
     # existing 39 Tasks (now dev / regression): v1 9 + v2 10 + v3 20
     existing = []
     man_specs = [
-        (ROOT / "interview/a1_ocr/local/clean_math_v1/dev/manifest.json",
-         ROOT / "interview/a1_ocr/local/clean_math_v1/dev"),
-        (ROOT / "interview/a1_ocr/local/clean_math_v1/test/manifest.json",
-         ROOT / "interview/a1_ocr/local/clean_math_v1/test"),
+        (LEGACY_DATA / "local/clean_math_v1/dev/manifest.json",
+         LEGACY_DATA / "local/clean_math_v1/dev"),
+        (LEGACY_DATA / "local/clean_math_v1/test/manifest.json",
+         LEGACY_DATA / "local/clean_math_v1/test"),
         (PROJ / "datasets/test/electronic_v2/manifest.json", PROJ / "datasets/test/electronic_v2"),
         (PROJ / "datasets/test/electronic_v3/manifest.json", PROJ / "datasets/test/electronic_v3"),
     ]

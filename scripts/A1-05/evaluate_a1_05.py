@@ -9,8 +9,8 @@ from PIL import Image
 
 HERE = Path(__file__).resolve().parent
 PROJ = HERE.parents[1]
-ROOT = PROJ.parents[1]
-TEST_MANIFEST = ROOT / "interview/a1_ocr/local/clean_math_v1/test/manifest.json"
+LEGACY_DATA = PROJ / "data/a1_ocr"
+TEST_MANIFEST = LEGACY_DATA / "local/clean_math_v1/test/manifest.json"
 DATA = PROJ / "data/A1-05"
 INK_PX_TOL = 30
 IOU_INFO = 0.80

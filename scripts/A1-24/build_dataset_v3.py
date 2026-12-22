@@ -22,7 +22,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 HERE = Path(__file__).resolve().parent
 PROJ = HERE.parents[1]
-ROOT = PROJ.parents[1]
+LEGACY_DATA = PROJ / "data/a1_ocr"
 SRC = PROJ / "data/A1-07/source"
 POOL = PROJ / "data/A1-24/pool"
 OUT = PROJ / "datasets/test/electronic_v3"
@@ -77,8 +77,8 @@ def main():
 
     existing = []
     for man, base in [
-        (ROOT / "interview/a1_ocr/local/clean_math_v1/dev/manifest.json", ROOT / "interview/a1_ocr/local/clean_math_v1/dev"),
-        (ROOT / "interview/a1_ocr/local/clean_math_v1/test/manifest.json", ROOT / "interview/a1_ocr/local/clean_math_v1/test"),
+        (LEGACY_DATA / "local/clean_math_v1/dev/manifest.json", LEGACY_DATA / "local/clean_math_v1/dev"),
+        (LEGACY_DATA / "local/clean_math_v1/test/manifest.json", LEGACY_DATA / "local/clean_math_v1/test"),
         (PROJ / "datasets/test/electronic_v2/manifest.json", PROJ / "datasets/test/electronic_v2"),
     ]:
         for r in json.loads(Path(man).read_text(encoding="utf8")):

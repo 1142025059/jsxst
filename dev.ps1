@@ -15,8 +15,7 @@ function Get-PythonExe {
     }
     $candidates = @(
         (Join-Path $Root ".venv\Scripts\python.exe"),
-        (Join-Path $Root "service\.venv\Scripts\python.exe"),
-        (Join-Path $Root "..\..\interview\a1_ocr\.venv\Scripts\python.exe")
+        (Join-Path $Root "service\.venv\Scripts\python.exe")
     )
     foreach ($c in $candidates) {
         if (Test-Path -LiteralPath $c) {

@@ -17,10 +17,10 @@ from PIL import Image, ImageOps
 
 HERE = Path(__file__).resolve().parent
 PROJ = HERE.parents[1]
-ROOT = PROJ.parents[1]
+LEGACY_DATA = PROJ / "data/a1_ocr"
 SRC = PROJ / "data/A1-07/source"
 POOL = PROJ / "data/A1-07/pool"
-EXIST = ROOT / "interview/a1_ocr/local/clean_math_v1"
+EXIST = LEGACY_DATA / "local/clean_math_v1"
 OUT = PROJ / "datasets/test/electronic_v2"
 REV = "7accd6f1957c1e1128f2f4ff0c46ae323cbac28"
 REV = "7accd6f1957c1e1128f2f4dfd0c46ae323cbac28"  # confirmed from existing manifests / dataset info

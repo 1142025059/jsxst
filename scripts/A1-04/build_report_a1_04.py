@@ -138,7 +138,7 @@ cold = json.loads((DATA / "timing_cold.json").read_text(encoding="utf8"))
 warm = json.loads((DATA / "timing_warm.json").read_text(encoding="utf8"))
 freeze = json.loads((DATA / "freeze.json").read_text(encoding="utf8"))
 analysis = json.loads((DATA / "case_analysis.json").read_text(encoding="utf8"))
-manifest = json.loads((DATA.parents[2].joinpath("interview/a1_ocr/local/clean_math_v1/test/manifest.json") if False else Path(r"C:/workspace/interview/____offerGiveMe/interview/a1_ocr/local/clean_math_v1/test/manifest.json")).read_text(encoding="utf8"))
+manifest = json.loads((PROJ / "data/a1_ocr/local/clean_math_v1/test/manifest.json").read_text(encoding="utf8"))
 
 t = cmp["total"]
 warm_by_task = {x["task"]: x for x in warm["tasks"]}

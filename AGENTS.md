@@ -19,7 +19,7 @@
 
 ## 3. 硬约束（不得违反）
 
-1. **归档只读**：`interview/a1_ocr/`、各轮已落盘的 `data/A1-0x/`、`results/A1-0x/` 不改写；新实验另开编号目录（下一个从 `A1-09` 起）。
+1. **归档只读**：`data/a1_ocr/`、各轮已落盘的 `data/A1-0x/`、`results/A1-0x/` 不改写；新实验另开编号目录（下一个从 `A1-09` 起）。
 2. **数据守恒**：**推理阶段只读原始图片**，不得打开参考标注（`manifest.json` 的 bboxes/question_ids/kinds、`reference.json` 等）；标注只能在评估阶段使用。测试集推理只允许读取 Task 分组与图片文件列表。
 3. **先冻结再测试**：测试前把算法脚本复制到 `scripts/<ID>/frozen/` 并记录 sha256（写入 `freeze.json`）；冻结文件不可修改；首次测试结果永久保留。
 4. **独立测试集不调参**：未参与过优化的数据才能当独立测试；一旦用它暴露问题并修复，它就降级为回归集，需在报告中写明。electronic_v2 目前仅首测，若之后用它改进，同样转回归。
@@ -32,7 +32,7 @@
 
 ## 4. 环境与运行
 
-- Python（已装 RapidOCR/pyarrow/cv2 等）：`C:/workspace/interview/____offerGiveMe/interview/a1_ocr/.venv/Scripts/python.exe`
+- Python（已装 RapidOCR/pyarrow/cv2 等）：`C:/workspace/interview/____offerGiveMe/project/jsxst/.venv/Scripts/python.exe`
 - 工作目录：`C:/workspace/interview/____offerGiveMe/project/jsxst/scripts/<ID>/`
 - 常用命令：
 
