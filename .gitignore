@@ -1,0 +1,31 @@
+# Local experiment artifacts (can be large; regenerate or keep locally)
+/data/
+/datasets/
+/results/
+
+# Runtime data / uploaded papers / SQLite database
+/service/data/
+/service/runtime/
+*.db
+*.sqlite3
+
+# Secrets & local environment
+.env
+.env.*
+*.pem
+*.key
+service/.env
+
+# Python caches / virtualenvs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

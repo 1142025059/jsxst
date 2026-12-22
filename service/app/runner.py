@@ -1,0 +1,196 @@
+"""Run orchestration: execute a parsing strategy, persist usage/questions/crops."""
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Any
+
+from .config import DATA_DIR, RUN_DIR, STRATEGIES
+from .db import db, dumps, loads, now_iso, row_to_dict
+from .files import crop_image_from_pages, get_page_previews, media_url
+from .strategies.common import StrategyError, StrategyResult, make_usage
+from .strategies.tencent import run_tencent_async
+from .strategies.workflow import run_workflow
+
+LLM_PROVIDERS = {"dashscope", "deepseek", "openai", "qwen", "tencent_llm"}
+
+
+def _summarize_usage(usage: list[dict[str, Any]]) -> dict[str, Any]:
+    api_calls = sum(int(u.get("calls") or 0) for u in usage)
+    llm_calls = sum(int(u.get("calls") or 0) for u in usage if u.get("provider") in LLM_PROVIDERS)
+    total_tokens = sum(int(u.get("total_tokens") or 0) for u in usage)
+    prompt_tokens = sum(int(u.get("prompt_tokens") or 0) for u in usage)
+    completion_tokens = sum(int(u.get("completion_tokens") or 0) for u in usage)
+    cost_cny = round(sum(float(u.get("cost_cny") or 0.0) for u in usage), 6)
+    cost_usd = round(sum(float(u.get("cost_usd") or 0.0) for u in usage), 8)
+    return {
+        "api_calls": api_calls,
+        "llm_calls": llm_calls,
+        "other_calls": max(0, api_calls - llm_calls),
+        "total_tokens": total_tokens,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "cost_cny": cost_cny,
+        "cost_usd": cost_usd,
+    }
+
+
+def create_pending_run(task_id: int, strategy: str, config: dict[str, Any] | None) -> int:
+    if strategy not in STRATEGIES:
+        raise ValueError(f"未知解析策略: {strategy}")
+    with db() as conn:
+        task = conn.execute("SELECT id FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not task:
+            raise ValueError("任务不存在")
+        page_count = conn.execute("SELECT COUNT(*) AS n FROM task_pages WHERE task_id=?", (task_id,)).fetchone()["n"]
+        if page_count == 0:
+            raise ValueError("任务没有可解析的页面/文件")
+        cur = conn.execute(
+            """INSERT INTO parsing_runs (task_id, strategy, strategy_label, status, started_at,
+               config_json, total_pages, usage_json)
+               VALUES (?, ?, ?, 'running', ?, ?, ?, '[]')""",
+            (task_id, strategy, STRATEGIES[strategy]["name"], now_iso(), dumps(config or {}), page_count),
+        )
+        return int(cur.lastrowid)
+
+
+def execute_run(task_id: int, strategy: str, config: dict[str, Any] | None = None) -> int:
+    run_id = create_pending_run(task_id, strategy, config)
+    run_dir = RUN_DIR / f"run_{run_id}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+    with db() as conn:
+        page_rows = get_page_previews(conn, task_id)
+
+    result: StrategyResult | None = None
+    error: str | None = None
+    usage_records: list[dict[str, Any]] = []
+    try:
+        if strategy == "tencent_async":
+            result = run_tencent_async(page_rows, run_dir, config or {})
+        elif strategy == "workflow_7bad":
+            result = run_workflow(page_rows, run_dir, config or {})
+        else:
+            raise StrategyError(f"未知解析策略: {strategy}")
+        usage_records = result.usage
+    except Exception as exc:
+        error = str(exc) or f"{type(exc).__name__}"
+        if isinstance(exc, StrategyError):
+            usage_records = exc.usage
+        elif hasattr(exc, "usage"):
+            usage_records = getattr(exc, "usage") or []
+
+    duration_ms = round((time.perf_counter() - t0) * 1000)
+    finished_at = now_iso()
+    totals = _summarize_usage(usage_records)
+
+    if result is not None:
+        # generate one stacked crop per question from original ordered page previews
+        page_preview_paths = {int(p["page_order"]): DATA_DIR / p["preview_path"] for p in page_rows}
+        crops_dir = run_dir / "crops"
+        crops_dir.mkdir(parents=True, exist_ok=True)
+        for q in result.questions:
+            crop_rel = None
+            if q.get("fragments"):
+                crop_path = crops_dir / f"q_{int(q['order']):03d}.jpg"
+                try:
+                    crop_image_from_pages(page_preview_paths, q["fragments"], crop_path)
+                    if crop_path.exists():
+                        crop_rel = str(crop_path.relative_to(DATA_DIR)).replace("\\", "/")
+                except Exception:
+                    crop_rel = None
+            q["crop_path"] = crop_rel
+
+        with db() as conn:
+            conn.execute("DELETE FROM run_questions WHERE run_id=?", (run_id,))
+            for q in result.questions:
+                conn.execute(
+                    """INSERT INTO run_questions (run_id, sort_order, question_no, page,
+                       fragments_json, text, crop_path, raw_json)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        run_id,
+                        int(q.get("order") or 0),
+                        str(q.get("question_no") or ""),
+                        int(q.get("page") or 1) if q.get("page") is not None else None,
+                        dumps(q.get("fragments") or []),
+                        q.get("text") or "",
+                        q.get("crop_path"),
+                        dumps({k: v for k, v in q.items() if k not in ("fragments",)}),
+                    ),
+                )
+            conn.execute(
+                """UPDATE parsing_runs SET status='success', finished_at=?, duration_ms=?,
+                   error=NULL, api_calls=?, llm_calls=?, other_calls=?,
+                   total_tokens=?, prompt_tokens=?, completion_tokens=?,
+                   cost_cny=?, cost_usd=?, total_pages=?, question_count=?,
+                   usage_json=?, result_json=? WHERE id=?""",
+                (
+                    finished_at, duration_ms, totals["api_calls"], totals["llm_calls"], totals["other_calls"],
+                    totals["total_tokens"], totals["prompt_tokens"], totals["completion_tokens"],
+                    totals["cost_cny"], totals["cost_usd"], int(result.total_pages or len(page_rows)),
+                    len(result.questions), dumps(usage_records), dumps(result.meta or {}), run_id,
+                ),
+            )
+    else:
+        with db() as conn:
+            conn.execute(
+                """UPDATE parsing_runs SET status='failed', finished_at=?, duration_ms=?,
+                   error=?, api_calls=?, llm_calls=?, other_calls=?,
+                   total_tokens=?, prompt_tokens=?, completion_tokens=?,
+                   cost_cny=?, cost_usd=?, question_count=0,
+                   usage_json=?, result_json='{}' WHERE id=?""",
+                (
+                    finished_at, duration_ms, error[:4000],
+                    totals["api_calls"], totals["llm_calls"], totals["other_calls"],
+                    totals["total_tokens"], totals["prompt_tokens"], totals["completion_tokens"],
+                    totals["cost_cny"], totals["cost_usd"], dumps(usage_records), run_id,
+                ),
+            )
+    return run_id
+
+
+def run_summary(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "task_id": row["task_id"],
+        "strategy": row["strategy"],
+        "strategy_label": row["strategy_label"] or (STRATEGIES.get(row["strategy"], {}) or {}).get("name", row["strategy"]),
+        "status": row["status"],
+        "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+        "duration_ms": row["duration_ms"],
+        "error": row["error"],
+        "api_calls": row["api_calls"],
+        "llm_calls": row["llm_calls"],
+        "other_calls": row["other_calls"],
+        "total_tokens": row["total_tokens"],
+        "prompt_tokens": row["prompt_tokens"],
+        "completion_tokens": row["completion_tokens"],
+        "cost_cny": row["cost_cny"],
+        "cost_usd": row["cost_usd"],
+        "total_pages": row["total_pages"],
+        "question_count": row["question_count"],
+    }
+
+
+def get_run_detail(conn, run_id: int) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM parsing_runs WHERE id=?", (run_id,)).fetchone()
+    if not row:
+        return None
+    d = run_summary(dict(row))
+    d["config"] = loads(row["config_json"], {})
+    d["usage"] = loads(row["usage_json"], [])
+    d["meta"] = loads(row["result_json"], {})
+    qrows = conn.execute(
+        "SELECT * FROM run_questions WHERE run_id=? ORDER BY sort_order, id", (run_id,)
+    ).fetchall()
+    qs = []
+    for qr in qrows:
+        qd = dict(qr)
+        qd["fragments"] = loads(qd.pop("fragments_json"), [])
+        qd["raw"] = loads(qd.pop("raw_json"), {})
+        qd["crop_url"] = media_url(qd.get("crop_path"))
+        qs.append(qd)
+    d["questions"] = qs
+    return d

@@ -1,0 +1,52 @@
+{
+  "experiment": "A1-32",
+  "variant": "electronic_v5_10task_independent_test_prompt_v3_2",
+  "created_at": "2026-12-20T06:20:50+08:00",
+  "note": "electronic_v5 独立 10 Task 测试集（与现有 49 Task 无 source_id/split_group/图像哈希重叠）；运行前冻结 OCR/候选块/VLM分组/扩框后处理/strict0/judge v2 脚本与 prompt；推理只读原图，参考标注仅评估阶段使用",
+  "files": {
+    "bfv2.py": {
+      "sha256": "bd9850e06d96d775f0ab50236c904ee77028a5cb4fff701c171f8538521dd926",
+      "bytes": 13316
+    },
+    "build_candidates_nomerge.py": {
+      "sha256": "1d29a4c0d26f2b35cf224b1553989de865350685a28c3773e4160b05a429fc13",
+      "bytes": 9810
+    },
+    "crop_compose.py": {
+      "sha256": "ce8fcff6bf927a7cd158a91e4f59d05bd84f717fc1245557de4f4acf61d491d1",
+      "bytes": 1501
+    },
+    "evaluate.py": {
+      "sha256": "c124b0c95a5fcbc83958490d7b44304591d573a0c34b6ebd3162a6ddbc3298a3",
+      "bytes": 9296
+    },
+    "extract_qwen35_ocr.py": {
+      "sha256": "73b4e19c7339553f9ef1913c3cafc28d1267aea2d77ec90284a8550ba54687a8",
+      "bytes": 4196
+    },
+    "postprocess_expand.py": {
+      "sha256": "75ccebf90159737c383d26d5c40fccc8972694b081769ee455ca9b3c5afb2aa1",
+      "bytes": 12478
+    },
+    "prompt_judge_v2.txt": {
+      "sha256": "2f86d97a0dee9eb8183f00078523fb2113a0ac154d11af3a17dcbda64600b159",
+      "bytes": 2386
+    },
+    "prompt_v3_2.txt": {
+      "sha256": "1adba6c5ee940e8abd76242bfc5090c3b95889f7ec3333768618f6eca3f0fd09",
+      "bytes": 4847
+    },
+    "run_grouping_v32.py": {
+      "sha256": "b3c1ad3904098197a4f5cddf17e4a27ec14abf2ccf34cb7307cd5173cad0df94",
+      "bytes": 16657
+    },
+    "run_judge_v2.py": {
+      "sha256": "857b51f0b747989291f0d75d791f55c939a08abe35ce30241232c4ac838737e5",
+      "bytes": 9996
+    },
+    "schema.json": {
+      "sha256": "c9d3f0bfb41db188da79855fa3fff8d03ce13100cb6d008ab90ca72940c54871",
+      "bytes": 992
+    }
+  }
+}

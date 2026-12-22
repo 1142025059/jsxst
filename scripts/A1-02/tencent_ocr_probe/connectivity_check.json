@@ -1,0 +1,47 @@
+{
+  "credentials": {
+    "secret_id_envs": {
+      "TENCENTCLOUD_SECRET_ID": false,
+      "TENCENT_SECRET_ID": false,
+      "TC_SECRET_ID": false
+    },
+    "secret_key_envs": {
+      "TENCENTCLOUD_SECRET_KEY": false,
+      "TENCENT_SECRET_KEY": false,
+      "TC_SECRET_KEY": false
+    },
+    "region_set": false
+  },
+  "region": "<unset>",
+  "action": "layout",
+  "image": "C:\\workspace\\interview\\____offerGiveMe\\project\\jsxst\\data\\A1-02\\input\\t5-page2.jpg",
+  "connectivity": {
+    "unsigned": {
+      "http_status": 200,
+      "elapsed_s": 0.13,
+      "error_code": "InvalidParameter",
+      "error_message": "Url key and value should be split by `=`.",
+      "request_id": "90096ed7-29da-4053-a86f-021c4692929d"
+    },
+    "signed_with_dummy_credentials": {
+      "http_status": 200,
+      "elapsed_s": 0.072,
+      "error_code": "AuthFailure.SecretIdNotFound",
+      "error_message": "The SecretId is not found, please ensure that your SecretId is correct.",
+      "request_id": "29c72f34-4460-4aea-a23c-cd2b318e81d0"
+    }
+  },
+  "result": "SKIPPED_MISSING_CREDENTIALS",
+  "missing": {
+    "secret_id": [
+      "TENCENTCLOUD_SECRET_ID",
+      "TENCENT_SECRET_ID",
+      "TC_SECRET_ID"
+    ],
+    "secret_key": [
+      "TENCENTCLOUD_SECRET_KEY",
+      "TENCENT_SECRET_KEY",
+      "TC_SECRET_KEY"
+    ]
+  }
+}

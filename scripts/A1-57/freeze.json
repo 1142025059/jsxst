@@ -1,0 +1,23 @@
+{
+  "experiment": "A1-57",
+  "frozen_at": "2026-12-20T23:48:35.6808049+08:00",
+  "files": {
+    "candidate_filter.py": "bf63d6bbeec8754ef1f1ac34c39281f6e885fd65fd3dd9fcc6ad789e3d0c98e7",
+    "run_group.py": "b79d44af684e73a7588b640262c6449230e8f94c19cf62019aef777e662a45b6",
+    "run_clean.py": "2366fcc4aec9fbefd3c35dc1481b1bbbcdb4c2b085c4b2363c759d0a54aace14",
+    "prompt_judge_v2.txt": "e5aa67b868ce812eaf76886c0d59ed8f78d7c3efdf2a53f21f41b87546c39712",
+    "run_judge.py": "8defbe621dd91b59bd245934c7f7b84aa5f03281485f63dba34d27caf9ddf6c0",
+    "schema.json": "c9d3f0bfb41db188da79855fa3fff8d03ce13100cb6d008ab90ca72940c54871",
+    "run_grouping_v32.py": "be7434752f833a0edd5779e51fda6926413f4c07df10e9b5871d5946a6d03a3b",
+    "extract_qwen35_ocr.py": "c8528c9e7b99a9b81fc601de1fb7ddfe8a0dc14457ec521f6417eaf49f18f8de",
+    "prompt_v3_2.txt": "68653cde562e0a197985194839e5c6e2b5d71b46925e5f91005e8ece7f60d2fe",
+    "build_dataset_v6.py": "14b417507dee7b94a0d136f4439205b2bbe8243998d42ad4173b52d75d003126",
+    "bfv2_stage.py": "c2c8f28d332641308455f7c5761230dde33e7f753791090897b9db3a10e4588b",
+    "postprocess_expand.py": "15faaf5ed4605344623f8c1754e273cc95a680bbdf095a53fc2bc72dbc8d344b",
+    "run_post_flags.py": "fec7712fb0087011e73173358d9f0b8af68caf32574bd416081caaa468fd7b7d",
+    "build_candidates_nomerge.py": "3abd19e247e95c315d8a049c7d0a1ef18e2460ff032c744ccaaeb81efadfc23a",
+    "run_judge_v2.py": "a2b115b576a2cc1a6d3d2b17168b865bbffed9492fbe5ba21ac64708fc16e2c8",
+    "crop_compose.py": "ce8fcff6bf927a7cd158a91e4f59d05bd84f717fc1245557de4f4acf61d491d1",
+    "run_flags.py": "4fb86690228c485262eacb0e26b297d7524897b827fa1b680c72d2fb27ebdf7c"
+  }
+}

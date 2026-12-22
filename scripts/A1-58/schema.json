@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "block_grouping_no_coordinates",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "questions",
+    "ignored_blocks"
+  ],
+  "properties": {
+    "questions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "number",
+          "block_ids"
+        ],
+        "properties": {
+          "number": {
+            "type": "string",
+            "pattern": "^[0-9]{1,2}$"
+          },
+          "block_ids": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "pattern": "^B[0-9]+$"
+            }
+          }
+        }
+      }
+    },
+    "ignored_blocks": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^B[0-9]+$"
+      }
+    }
+  }
+}

@@ -1,0 +1,52 @@
+{
+  "experiment": "A1-36",
+  "variant": "boundedblank_expand",
+  "created_at": "2026-12-20T07:01:11+08:00",
+  "note": "A1-36 有界涂白：仅当前 fragment 判断框内可涂白；小 figure/ignored 残片需贴合判断框且紧贴本题保留内容才保护；极小上标/括号连通域保护；外题文字仅判断框内涂白",
+  "files": {
+    "bfv2.py": {
+      "sha256": "bd9850e06d96d775f0ab50236c904ee77028a5cb4fff701c171f8538521dd926",
+      "bytes": 13316
+    },
+    "build_candidates_nomerge.py": {
+      "sha256": "7f2bfd6f1b01e73eaf556ec7f81af5f67bb37d507e9f6b221889fc9e8335354d",
+      "bytes": 9810
+    },
+    "crop_compose.py": {
+      "sha256": "ce8fcff6bf927a7cd158a91e4f59d05bd84f717fc1245557de4f4acf61d491d1",
+      "bytes": 1501
+    },
+    "evaluate.py": {
+      "sha256": "c124b0c95a5fcbc83958490d7b44304591d573a0c34b6ebd3162a6ddbc3298a3",
+      "bytes": 9296
+    },
+    "extract_qwen35_ocr.py": {
+      "sha256": "5f06fc2c5686485e3be834e40ae7f22859db7bb69591da2fc0d16949c893845d",
+      "bytes": 4196
+    },
+    "postprocess_expand.py": {
+      "sha256": "59a1ba1ddf8d26a3695bdb9da09162f67015a2d50debd10d8e2326d9b9187fd5",
+      "bytes": 14099
+    },
+    "prompt_judge_v2.txt": {
+      "sha256": "e5aa67b868ce812eaf76886c0d59ed8f78d7c3efdf2a53f21f41b87546c39712",
+      "bytes": 2405
+    },
+    "prompt_v3_2.txt": {
+      "sha256": "68653cde562e0a197985194839e5c6e2b5d71b46925e5f91005e8ece7f60d2fe",
+      "bytes": 4864
+    },
+    "run_grouping_v32.py": {
+      "sha256": "be7434752f833a0edd5779e51fda6926413f4c07df10e9b5871d5946a6d03a3b",
+      "bytes": 16657
+    },
+    "run_judge_v2.py": {
+      "sha256": "72edf1ba51b62066eae564bf5a937606a9069ca3e5c53982f4fceb9a5a0bceb4",
+      "bytes": 9996
+    },
+    "schema.json": {
+      "sha256": "c9d3f0bfb41db188da79855fa3fff8d03ce13100cb6d008ab90ca72940c54871",
+      "bytes": 992
+    }
+  }
+}

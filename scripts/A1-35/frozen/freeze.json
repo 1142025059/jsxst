@@ -1,0 +1,52 @@
+{
+  "experiment": "A1-35",
+  "variant": "boundedblank_expand",
+  "created_at": "2026-12-20T06:58:52+08:00",
+  "note": "A1-35 有界涂白：涂白仅限当前 fragment 判断框内；小 figure/ignored 残片与紧贴保留文字的微小连通域保护；外题完整文字块仍仅在判断框内涂白；复用 A1-32 OCR/候选块/分组产物",
+  "files": {
+    "bfv2.py": {
+      "sha256": "bd9850e06d96d775f0ab50236c904ee77028a5cb4fff701c171f8538521dd926",
+      "bytes": 13316
+    },
+    "build_candidates_nomerge.py": {
+      "sha256": "0114d57ef85ad36d5d12c7c6f4921db00ab68f9ddf73ad2b5aa8189c7f4b4f2e",
+      "bytes": 9810
+    },
+    "crop_compose.py": {
+      "sha256": "ce8fcff6bf927a7cd158a91e4f59d05bd84f717fc1245557de4f4acf61d491d1",
+      "bytes": 1501
+    },
+    "evaluate.py": {
+      "sha256": "c124b0c95a5fcbc83958490d7b44304591d573a0c34b6ebd3162a6ddbc3298a3",
+      "bytes": 9296
+    },
+    "extract_qwen35_ocr.py": {
+      "sha256": "fe524055cabd4fad84969e5f9996f8c3ef3cf7886b85f8bc1be95b8ae0f4d68a",
+      "bytes": 4196
+    },
+    "postprocess_expand.py": {
+      "sha256": "1206fdcd4d822f71be02e540b4e14af0ed73804d09942ca42b369cac3ab765bd",
+      "bytes": 13717
+    },
+    "prompt_judge_v2.txt": {
+      "sha256": "e5aa67b868ce812eaf76886c0d59ed8f78d7c3efdf2a53f21f41b87546c39712",
+      "bytes": 2405
+    },
+    "prompt_v3_2.txt": {
+      "sha256": "68653cde562e0a197985194839e5c6e2b5d71b46925e5f91005e8ece7f60d2fe",
+      "bytes": 4864
+    },
+    "run_grouping_v32.py": {
+      "sha256": "c36949dc96a50bb6e07ad4260264c0e19816164e2a9583d97d722ce1f33932bf",
+      "bytes": 16657
+    },
+    "run_judge_v2.py": {
+      "sha256": "e492d54903bd6c2839713d6f8a8e62b1c2942380e239c2d316ab9c2beeb114a1",
+      "bytes": 9996
+    },
+    "schema.json": {
+      "sha256": "c9d3f0bfb41db188da79855fa3fff8d03ce13100cb6d008ab90ca72940c54871",
+      "bytes": 992
+    }
+  }
+}

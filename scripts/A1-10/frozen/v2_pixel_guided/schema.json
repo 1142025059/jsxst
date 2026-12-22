@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "exam_question_regions_norm1000",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "questions"
+  ],
+  "properties": {
+    "questions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "number",
+          "fragments"
+        ],
+        "properties": {
+          "number": {
+            "type": "string",
+            "pattern": "^[0-9]{1,2}$",
+            "description": "印刷的阿拉伯数字题号，不含标点"
+          },
+          "fragments": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "page",
+                "bbox"
+              ],
+              "properties": {
+                "page": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Task 内页序号，从 1 开始"
+                },
+                "bbox": {
+                  "type": "array",
+                  "minItems": 4,
+                  "maxItems": 4,
+                  "items": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1000
+                  },
+                  "description": "每页归一化坐标 [x0,y0,x1,y1]，0–1000 整数"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

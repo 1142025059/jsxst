@@ -1,0 +1,110 @@
+"""Application configuration and credential helpers for jsxst service."""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+SERVICE_DIR = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = SERVICE_DIR.parent
+DATA_DIR = Path(os.environ.get("JSXST_DATA_DIR", SERVICE_DIR / "data")).resolve()
+DB_PATH = Path(os.environ.get("JSXST_DB_PATH", DATA_DIR / "jsxst.db")).resolve()
+UPLOAD_DIR = DATA_DIR / "uploads"
+RUN_DIR = DATA_DIR / "runs"
+FRONTEND_DIR = SERVICE_DIR / "app" / "static"
+
+# ---------- pricing (public list prices, used for unified cost reporting) ----------
+TENCENT_PRICE_PER_PAGE_CNY = 0.24  # Tencent Cloud OCR question split, postpaid list price
+QWEN_INPUT_PER_M_CNY = 0.5  # qwen3.5-ocr estimate used in A1-15
+QWEN_OUTPUT_PER_M_CNY = 2.0
+DEEPSEEK_CACHE_HIT_PER_M_USD = 0.003
+DEEPSEEK_CACHE_MISS_PER_M_USD = 0.15
+DEEPSEEK_OUTPUT_PER_M_USD = 0.6
+USD_TO_CNY = 7.2
+
+STRATEGIES = {
+    "tencent_async": {
+        "id": "tencent_async",
+        "name": "腾讯云异步试卷切题",
+        "description": "腾讯云 OCR SubmitQuestionSplitJob / DescribeQuestionSplitJob；仅将同一 ResultList 的多 Coord 合并为一道题的多个片段，不做额外后处理。",
+        "cost_hint": "按页计费，刊例价 ¥0.24/页；首次开通可能有 1,000 页共享免费包，实际现金可能为 0。",
+    },
+    "workflow_7bad": {
+        "id": "workflow_7bad",
+        "name": "工作流（7 bad case 验证版）",
+        "description": "原 A1-36 工作流：qwen3.5-ocr 行定位 → 候选块 → deepseek-flash 分组 → 扩框/空白后处理；仅历史 7 个 bad case 验证过。",
+        "cost_hint": "按 token 估算：qwen3.5-ocr 输入 ¥0.5/M、输出 ¥2/M；deepseek-flash 按官方低峰价折 ¥（估算）。",
+    },
+}
+
+TENCENT_SID_NAMES = ("TENCENTCLOUD_SECRET_ID", "TENCENT_SECRET_ID", "TC_SECRET_ID")
+TENCENT_KEY_NAMES = ("TENCENTCLOUD_SECRET_KEY", "TENCENT_SECRET_KEY", "TC_SECRET_KEY")
+TENCENT_REGION_NAMES = ("TENCENTCLOUD_REGION", "TENCENT_REGION")
+
+
+def _read_windows_env(name: str) -> str | None:
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment") as key:
+            value, _ = winreg.QueryValueEx(key, name)
+            return str(value) if value else None
+    except Exception:
+        return None
+
+
+def get_env(*names: str) -> str | None:
+    for name in names:
+        value = os.environ.get(name)
+        if value:
+            return value
+    for name in names:
+        value = _read_windows_env(name)
+        if value:
+            return value
+    return None
+
+
+def ensure_runtime_env() -> None:
+    """Load known credentials from Windows user env into process env if absent.
+
+    Values are never logged or persisted by the application.
+    """
+    for names in (
+        TENCENT_SID_NAMES,
+        TENCENT_KEY_NAMES,
+        TENCENT_REGION_NAMES,
+        ("DASHSCOPE_API_KEY", "QWEN_API_KEY"),
+        ("DEEPSEEK_API_KEY",),
+    ):
+        value = get_env(*names)
+        if value:
+            for name in names:
+                os.environ.setdefault(name, value)
+
+
+def missing_credentials(strategy: str) -> list[str]:
+    missing: list[str] = []
+    if strategy == "tencent_async":
+        if not get_env(*TENCENT_SID_NAMES):
+            missing.append("TENCENTCLOUD_SECRET_ID")
+        if not get_env(*TENCENT_KEY_NAMES):
+            missing.append("TENCENTCLOUD_SECRET_KEY")
+    elif strategy == "workflow_7bad":
+        if not get_env("DASHSCOPE_API_KEY", "QWEN_API_KEY"):
+            missing.append("DASHSCOPE_API_KEY")
+        if not get_env("DEEPSEEK_API_KEY"):
+            missing.append("DEEPSEEK_API_KEY")
+    return missing
+
+
+def ensure_dirs() -> None:
+    for path in (DATA_DIR, UPLOAD_DIR, RUN_DIR, FRONTEND_DIR):
+        path.mkdir(parents=True, exist_ok=True)
+
+
+# Ensure the legacy scripts use the same Python interpreter when imported in-process.
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))

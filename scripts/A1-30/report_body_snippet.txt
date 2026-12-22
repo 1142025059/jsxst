@@ -1,0 +1,81 @@
+title = "A1-30 · 独立测试集 electronic_v4（10 Task）首轮测试报告（冻结流程）"
+    links = (f'<a href="../../data/A1-30/group_prompt_v3_1_post_multi_expand/predictions.json">predictions.json</a> · '
+             f'<a href="../../data/A1-30/group_prompt_v3_1_post_multi_expand/comparison.json">comparison.json</a> · '
+             f'<a href="../../data/A1-30/flags.json">flags.json</a> · '
+             f'<a href="../../data/A1-30/judge/predictions.json">judge/predictions.json</a> · '
+             f'<a href="../../data/A1-30/reference_source.json">reference_source.json</a> · '
+             f'<a href="../../data/A1-30/task_map.json">task_map.json</a> · '
+             f'<a href="../../data/A1-30/freeze.json">freeze.json</a> · '
+             f'<a href="../../data/A1-30_log_group.txt">group log</a> · '
+             f'<a href="../../data/A1-30_log_stages1.txt">eval/flags log</a> · '
+             f'<a href="../../data/A1-30_log_judge.txt">judge log</a>')
+
+    body = f"""<h1>{title}</h1>
+<div class="top">方案：<b>OCR + VLM 主线</b>（qwen3.5-ocr 每行独立成文字块、无 <code>line_merge</code>；残余墨迹独立成 figure 小块、无规则吸附，归属统一交 VLM 分组；后处理按页中位文字行高外扩 <code>EX=max(10,0.45*font)</code>、<code>EY=max(14,1.5*font)</code> 并涂白非法墨迹；strict0 基于涂白交付图比较；judge v2 业务口径允许少量多余/噪点）。<br>
+本批为<b>全新独立测试集</b> <code>electronic_v4</code>（10 Task / 26 页 / 204 题 / 211 参考片；原 39 Task 统一作为 dev/回归集）。流程在测试前已复制到 <code>scripts/A1-30/frozen/</code> 并写入 <code>data/A1-30/freeze.json</code>（sha256），本轮为冻结后的<b>首次测试</b>，<b>未用测试集调参</b>；首测结果永久保留，若后续据本批问题修改规则，本测试集降级为回归集并在新报告注明。<br>
+资源：{links}<br>
+汇报格式按 <b>AGENTS.md §6</b>：每个 flag 案例 2×2 网格四图——标准标注结果（参考裁图+绿框）｜规则结果（涂白交付页 ROI：绿框=参考、红框=预测、蓝=漏墨像素、橙=多墨像素，标 miss/extra px）｜VLM 结果（预测交付裁图+红框）｜分析结果（分块视图①原始 OCR 行 + 分块视图②后处理候选块与 VLM 归属，均只画自身框、不叠加参考/预测框）；无 overview/zoom；图片 base64 内嵌。</div>
+<div class="stats">
+  <div class="stat"><b>{agg['ok']} / {agg['rq']}（{agg['ok']/agg['rq']*100:.2f}%）</b>合计通过（规则 {agg['rule']} + judge(v2) pass {agg['jp']}）</div>
+  <div class="stat"><b>{agg['allpass']} / 10</b>Task 全题通过（未通过 Task：{', '.join('T%02d' % r['task'] for r in rows_t if not r['allpass']) or '无'}）</div>
+  <div class="stat"><b>{agg['rule']} / {agg['rq']}</b>涂白交付图 strict0 规则通过 ｜ flag {agg['flags']} 条</div>
+  <div class="stat"><b>{agg['jp']} pass / {agg['jf']} fail / {agg['jn']} 非法</b>judge（业务口径 v2；{agg['flags']} 条 flag 行）</div>
+  <div class="stat"><b>missing 0 / extra 0</b>题号配对 204/204；参考片 211 / 预测片 210（T02-Q16 参考 2 片→预测 1 片合并）</div>
+  <div class="stat"><b>miss=0 的 flag：{miss0} / {agg['flags']}</b>（非零 miss {len(miss_pos)} 题；extra 中位 {extra_med}、最大 {extra_max} px）</div>
+</div>
+
+<section class="case">
+  <div class="title">逐 Task 结果（10 Task / 26 页）</div>
+  <table><thead><tr><th>Task</th><th>数据集</th><th>参考题</th><th>VLM 预测题</th><th>参考片</th><th>预测片</th><th>规则通过</th><th>flag</th><th>judge pass/fail/非法</th><th>合计（规则+judge v2）</th></tr></thead>
+  <tbody>{''.join(trows)}</tbody></table>
+  <div class="sub">口径：规则 strict0（<b>涂白交付图</b>：miss&gt;0 或 extra&gt;0 或片数/页序/题号不一致即 flag）→ judge v2 业务口径（允许少量多余/噪点不影响做题即 pass；截断/缺必要内容/大量多余/多出整图整题 fail）。合计 = 规则通过 + judge pass。规则口径下 0 flag 的 Task 为 T05 / T08 / T09 / T10（4/10），judge 业务口径 Task 全通过 9/10。</div>
+</section>
+
+<section class="case">
+  <div class="title">未通过项与重点规则差异（judge v2 fail：{len(fails)} 题）</div>
+  <table><thead><tr><th>Case</th><th>Task</th><th>category</th><th>conf</th><th>judge reason</th></tr></thead><tbody>{''.join(fail_rows) if fail_rows else '<tr><td colspan="5">本轮无 judge fail 项</td></tr>'}</tbody></table>
+  <div class="sub">
+  <b>① 唯一 judge fail：T6-Q18-0（T06 / source gk2021）</b>：参考裁图第(1)②小问有分数 <code>1/11</code>，预测交付图该处为空白，judge 判 <b>fail / missing_element / high</b>（“缺失第(1)②小问中的分数1/11，题干出现空白，必要公式整块丢失”）。<br>
+  代码/产物证据：该分数被 OCR 正常识别为候选文字块 <b>B135</b>（text=<code>"1/11"</code>，page=2，bbox=<code>[614,348,638,396]</code>），并非 OCR 漏识别；但 VLM 分组把 B135 放进了 <b>ignored_blocks</b>，没有归给 Q18（Q18 block_ids 为 B127–B134、B136–B141，不含 B135）；后处理按非本题块将其涂白，导致交付裁图缺失。分块视图①（原始 OCR）可见 B135，分块视图②（后处理候选块）标为 <code>IGN</code>，可逐图核对。修复建议（本轮按独立测试集纪律未改）：在分组 prompt 中强调“独立成块的公式/分数/上标若紧贴某题行内文字且语义属于该题，不得因文本短或像数字而归 IGN”；或在后处理对 ignored 的紧贴本题文字行的小公式块做保护。由于本批为严格独立测试集，本轮不改规则、不重跑，保留首测失败记录；若后续采用建议修复，electronic_v4 降级为回归集。<br>
+  <b>② 规则 flag 但 judge v2 pass 的重点项</b>：<br>
+  - <b>T2-Q16-0</b>：strict0 flag <code>fragment_count_mismatch + page_sequence_mismatch + ink_diff</code>（miss 0 / extra 1998）。参考为 2 片（题干 [199,1280,1545,1609] + 右侧图形/续片 [1223,1394,1546,1831]，均 page 3），预测为 1 片（[184,1219,1560,1875]）把两片合并成一个大矩形；judge v2 看交付裁图认为题干、三小问及配图完整，判 pass / extra_margin_or_noise / high。规则片数口径仍记 1 条 flag。<br>
+  - <b>T4-Q1-0 / T4-Q2-0 / T4-Q3-0</b>：strict0 各 miss 54 px（参考末尾答题括号未进入预测框），judge v2 均认为仅少非必要的答题括号、题干与选项完整可做题 → pass / missing_element / high。<br>
+  - 其余规则 flag 均为少量空白边/页边墨点/邻题答题线等（多数 miss=0、extra 很小），judge v2 判 pass；明细见下表与逐案证据卡。<br>
+  <b>③ judge v2 业务结论分布</b>：{esc('，'.join(f'{str(k[0])}/{str(k[1])}：{v}' for k, v in cat_all.most_common()))}。<br>
+  <b>④ 待人工终裁提示</b>：strict0 flag {agg['flags']} 题中 judge pass {agg['jp']} 题；其中 T2-Q16-0 的片数合并与 T4-Q1/Q2/Q3 的 54px 缺答题括号属“业务 v2 pass 但 0 容差口径可疑”，可按逐案证据卡规则结果面板人工复核；judge 原始 verdict/category/confidence/reason 均原样保留。
+  </div>
+</section>
+
+<section class="case">
+  <div class="title">候选块统计（A1-25 rev2 现行：OCR 行块 + 残余墨迹 figure 块，无规则归属）</div>
+  <table><thead><tr><th>Task</th><th>名称</th><th>页数</th><th>候选块</th><th>文字块</th><th>图示/残墨块</th><th>snap 扩框块数</th><th>每页块数</th></tr></thead><tbody>
+  {''.join(f"<tr><td>T{o['task']:02d}</td><td>{esc(tmap[o['task']]['name'])}</td><td>{o['pages']}</td><td>{o['blocks']}</td><td>{o['text']}</td><td>{o['figure']}</td><td>{o.get('snapped', 0)}</td><td>{o['blocks']/max(1,o['pages']):.1f}</td></tr>" for o in sorted(cand_ov, key=lambda x: x['task']))}
+  </tbody></table>
+  <div class="sub">本批：{n_pages} 页 / {n_blocks} 候选块（文字 {n_text}，图示/残墨 {n_fig}）。候选块规则：qwen3.5-ocr 每行独立成文字块（无 line_merge）；残余墨迹（≥12px 连通域）独立成 figure 小块，<b>不做规则吸附、归属交 VLM</b>；<code>snap_blocks_to_ink</code> 只对“多数像素落在 OCR 行框内”的墨迹连通域做逐块扩框（cap=0.75*font）；家具/页码清理见 candidates/cleanup_stats.json。</div>
+</section>
+
+<section class="case" id="flagtable">
+  <div class="title">规则 flag → judge(v2) 明细（{agg['flags']} 项：{agg['jp']} pass / {agg['jf']} fail / {agg['jn']} 非法；fail 置顶）</div>
+  <table><thead><tr><th>Case</th><th>Task</th><th>规则 flag</th><th>miss / extra</th><th>judge v2</th><th>category</th><th>conf</th><th>reason</th><th>证据</th></tr></thead>
+  <tbody>{''.join(frows)}</tbody></table>
+</section>
+
+<section class="case">
+  <div class="title">逐案证据卡（{len(cards)} 个 flag，<span class="bad">judge fail 置顶</span>：标准标注结果 ｜ 规则结果 ｜ VLM 结果 ｜ 分析结果）</div>
+  <div class="sub">2×2 网格依次为：左上 标准标注结果（参考裁图+绿框）｜右上 规则结果（参考/预测框 + 漏墨/多墨像素）｜左下 VLM 结果（预测交付裁图+红框）｜右下 分析结果（上：分块视图① 原始 OCR 行；下：分块视图② 后处理候选块 + VLM 归属；均只画自身框，不叠加参考/预测框）。judge 的 verdict/category/confidence/reason 原样保留在卡片标题下。</div>
+</section>
+{''.join(cards)}
+
+<section class="case">
+  <div class="title">运行记录</div>
+  <table><thead><tr><th>阶段</th><th>配置</th><th>耗时 / 调用</th><th>结果</th></tr></thead><tbody>
+  <tr><td>输入与候选块</td><td>10 Task / 26 页（data/A1-30/input，来自 datasets/test/electronic_v4），A1-25 rev2 候选块生成脚本</td><td>OCR 26 页 + 候选块 CPU 处理（见日志）</td><td>{n_pages} 页 / {n_blocks} 块（文字 {n_text}，图示/残墨 {n_fig}）</td></tr>
+  <tr><td>VLM 分组</td><td>deepseek-flash prompt_v3_1（group_prompt_v3_1，测试前冻结）</td><td>{gtot['calls']} 次调用，{gtot['seconds']:.1f}s；tokens {gtot['usage']['total_tokens']:,}</td><td>{gtot['predicted_questions']} 题 / {gtot['predicted_fragments']} 片（10/10 Task attempts=1，missing=0）</td></tr>
+  <tr><td>后处理（扩框）</td><td>A1-30/postprocess_expand.py（冻结副本同 A1-29 修复版）：EX=max(10,0.45f)、EY=max(14,1.5f)；完全落扩框内的残余 figure 连通域不涂白，外题 figure 块已被 VLM 明确归属其他题时不保留；紧贴拼接</td><td>{post_sec:.1f}s</td><td>交付 {agg['rq']} 题 / {pred_doc['total']['predicted_fragments']} 片</td></tr>
+  <tr><td>规则评测</td><td>A1-30/bfv2.py（涂白交付图 strict0，occurrence 配对）+ A1-23/evaluate.py（INK_PX_TOL=30）</td><td>—</td><td>evaluate ok {comp['total']['ok_questions']}/{comp['total']['rows_total']}（missing {comp['total']['missing']} / extra {comp['total']['extra']}；fragment_count_mismatch {comp['total']['fragment_count_mismatch']} / page_sequence_mismatch {comp['total']['page_sequence_mismatch']}）；strict0 flag {agg['flags']}，规则通过 {agg['rule']}/204</td></tr>
+  <tr><td>VLM judge</td><td>deepseek-flash，prompt_judge_v2.txt（业务口径 v2）；run_judge_v2.py 并发执行（{agg['flags']} 条 flag）</td><td>{jtotal['calls']} 次调用，{jtotal['seconds']:.1f}s；tokens {jtotal['usage'].get('total_tokens',0):,}</td><td>{agg['jp']} pass / {agg['jf']} fail / {agg['jn']} 非法（{agg['flags']} 条 flag）</td></tr>
+  <tr><td>冻结</td><td>scripts/A1-30/frozen/ + data/A1-30/freeze.json（OCR/候选块/分组/后处理/评测/judge prompt/脚本 sha256）</td><td>{len(freeze.get('files', {}))} 个文件</td><td>{esc(freeze.get('created_at'))}</td></tr>
+  <tr><td>测试集纪律</td><td>独立测试集 electronic_v4（datasets/test/electronic_v4）；39 Task（v1 9 + v2 10 + v3 20）为 dev/回归集</td><td>—</td><td>首测后未改规则、未调参；若据本批问题修复则本批降级为回归集并在报告注明</td></tr>
+  </tbody></table>
+</section>
+"""

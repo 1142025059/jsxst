@@ -1,0 +1,52 @@
+{
+  "experiment": "A1-33",
+  "variant": "tightblank_expand_regression_from_A1-32",
+  "created_at": "2026-12-20T06:52:45+08:00",
+  "note": "A1-33 收紧涂白策略验证：仅当前题目扩框判断范围内、VLM 明确归给其他题的完整 text 块可涂白；figure/残墨/ignored/部分越界块一律保留（宁可多不可少）；复用 A1-32 OCR/候选块/VLM 分组产物",
+  "files": {
+    "bfv2.py": {
+      "sha256": "bd9850e06d96d775f0ab50236c904ee77028a5cb4fff701c171f8538521dd926",
+      "bytes": 13316
+    },
+    "build_candidates_nomerge.py": {
+      "sha256": "a7494422c58f1295d76e16e376bdb993e013e718d88e8194ecc842dfb619b613",
+      "bytes": 9810
+    },
+    "crop_compose.py": {
+      "sha256": "ce8fcff6bf927a7cd158a91e4f59d05bd84f717fc1245557de4f4acf61d491d1",
+      "bytes": 1501
+    },
+    "evaluate.py": {
+      "sha256": "c124b0c95a5fcbc83958490d7b44304591d573a0c34b6ebd3162a6ddbc3298a3",
+      "bytes": 9296
+    },
+    "extract_qwen35_ocr.py": {
+      "sha256": "90b45940247cff7dfae1c7b103800b452a1b9b940899c8538b1c7dd339ee030c",
+      "bytes": 4196
+    },
+    "postprocess_expand.py": {
+      "sha256": "41480c885b38b591ec3b49d22a8e746249928d41618c124652a497a616f84d07",
+      "bytes": 12987
+    },
+    "prompt_judge_v2.txt": {
+      "sha256": "e5aa67b868ce812eaf76886c0d59ed8f78d7c3efdf2a53f21f41b87546c39712",
+      "bytes": 2405
+    },
+    "prompt_v3_2.txt": {
+      "sha256": "68653cde562e0a197985194839e5c6e2b5d71b46925e5f91005e8ece7f60d2fe",
+      "bytes": 4864
+    },
+    "run_grouping_v32.py": {
+      "sha256": "e3ba18a979368926df67a5d4ce48f0901ffca090d87e3d830bcc39bf9d58a16a",
+      "bytes": 16657
+    },
+    "run_judge_v2.py": {
+      "sha256": "998478e17a0275529e7eb68d8a6905e0e023cc4814f9b14f1dc29210176bedaf",
+      "bytes": 9996
+    },
+    "schema.json": {
+      "sha256": "c9d3f0bfb41db188da79855fa3fff8d03ce13100cb6d008ab90ca72940c54871",
+      "bytes": 992
+    }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "refined_bbox_norm1000",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "bbox"
+  ],
+  "properties": {
+    "bbox": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 1000
+      },
+      "description": "裁剪图内归一化坐标 [x0,y0,x1,y1]，0–1000 整数，x1>x0，y1>y0"
+    }
+  }
+}

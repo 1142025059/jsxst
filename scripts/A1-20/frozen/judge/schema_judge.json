@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "required": ["verdict", "category", "confidence", "reason"],
+  "properties": {
+    "verdict": {"type": "string", "enum": ["pass", "fail"]},
+    "category": {"type": "string", "enum": ["truncation", "foreign_content", "missing_element", "antialias", "extra_margin_or_noise", "other"]},
+    "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+    "reason": {"type": "string", "maxLength": 120}
+  },
+  "additionalProperties": false
+}
