@@ -190,6 +190,12 @@ async def create_task(
             raise HTTPException(status_code=400, detail=f"文件过大（>80MB）: {filename}")
         payload.append((filename, content, uf.content_type))
 
+    if len(payload) > 1 and any(filename.lower().endswith(".pdf") for filename, _, _ in payload):
+        raise HTTPException(
+            status_code=400,
+            detail="一个任务只能对应一份试卷：请只上传 1 个 PDF，或多张同一份试卷的图片",
+        )
+
     task_id = None
     try:
         with db() as conn:

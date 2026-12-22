@@ -148,7 +148,7 @@ function taskRowHtml(t) {
         <div class="task-row-desc">${escapeHtml(t.description || '暂无备注')}</div>
       </div>
       <div class="task-row-stats">
-        <span>${t.file_count} 个文件</span>
+        <span>1 份试卷</span>
         <span>${t.page_count} 页</span>
         <span>${escapeHtml(fmtTime(t.created_at))}</span>
       </div>
@@ -171,7 +171,7 @@ function renderTaskList() {
     el.innerHTML = `
       <div class="empty-list-card">
         <h3>还没有任务</h3>
-        <p>上传一份试卷开始：支持图片与 PDF，多个文件按题目顺序排列。</p>
+        <p>上传一份试卷开始：支持 1 个 PDF 或多张同一份试卷的页面图片。</p>
         <button class="btn btn-primary" onclick="openUpload('tasks')">＋ 上传任务</button>
       </div>`;
     return;
@@ -238,8 +238,7 @@ function renderTaskHeader() {
   $('#taskDesc').textContent = d.task.description || '';
   $('#taskDesc').style.display = d.task.description ? '' : 'none';
   $('#taskMeta').innerHTML = `
-    <span>任务 #${d.task.id}</span>
-    <span>${d.task.file_count} 个文件</span>
+    <span>1 份试卷</span>
     <span>${d.task.page_count} 页</span>
     <span>创建于 ${escapeHtml(fmtTime(d.task.created_at))}</span>`;
 }
@@ -296,40 +295,36 @@ function updateParseControls() {
 function renderFiles() {
   const d = state.detail;
   const el = $('#fileList');
-  $('#fileCountBadge').textContent = d.files.length;
-  if (!d.files.length) {
-    el.innerHTML = '<div class="empty-tip">还没有文件</div>';
+  const source = $('#paperSourceLine');
+  $('#paperPageCountBadge').textContent = d.pages.length;
+  if (!d.pages.length) {
+    source.innerHTML = '';
+    el.innerHTML = '<div class="empty-tip">还没有试卷页面</div>';
     return;
   }
-  el.innerHTML = d.files.map((f, idx) => {
-    const pageStrip = (f.pages || []).map(p => `
-      <div class="file-page-thumb" onclick="openLightbox('${escapeHtml(p.preview_url)}')" title="全局第 ${p.page_order} 页">
-        <img src="${escapeHtml(p.preview_url)}" loading="lazy" />
-        <span class="pg-label">P${p.page_order}</span>
-      </div>`).join('');
-    const rangeText = f.page_start != null ? `全局页 ${f.page_start}${f.page_end && f.page_end !== f.page_start ? '–' + f.page_end : ''}` : '—';
+  const filesById = new Map(d.files.map(f => [f.id, f]));
+  const fileLinks = d.files.map(f => `<a href="${escapeHtml(f.download_url)}" target="_blank" rel="noopener">${escapeHtml(f.filename)}</a>`).join('、');
+  const totalBytes = d.files.reduce((sum, f) => sum + f.size_bytes, 0);
+  const kinds = [...new Set(d.files.map(f => f.kind === 'pdf' ? 'PDF' : '图片'))].join(' + ');
+  source.innerHTML = `
+    <span class="paper-source-name">来源：${fileLinks}</span>
+    <span>${kinds} · ${d.pages.length} 页 · ${fmtBytes(totalBytes)}</span>`;
+  const canReorderImages = d.files.length > 1 && d.files.every(f => f.kind === 'image');
+  el.innerHTML = d.pages.map(p => {
+    const f = filesById.get(p.file_id);
+    const fidx = f ? d.files.findIndex(x => x.id === f.id) : -1;
+    const reorder = canReorderImages && fidx >= 0 ? `
+      <div class="paper-page-order">
+        <button class="btn btn-ghost btn-sm" ${fidx === 0 ? 'disabled' : ''} onclick="event.stopPropagation(); moveFile(${fidx}, -1)" title="上一页">↑</button>
+        <button class="btn btn-ghost btn-sm" ${fidx === d.files.length - 1 ? 'disabled' : ''} onclick="event.stopPropagation(); moveFile(${fidx}, 1)" title="下一页">↓</button>
+      </div>` : '';
     return `
-      <div class="file-card">
-        <div class="file-order">
-          <div class="seq">${idx + 1}</div>
-          <div class="file-order-btns">
-            <button class="btn btn-ghost btn-sm" ${idx === 0 ? 'disabled' : ''} onclick="moveFile(${idx}, -1)" title="上移">↑</button>
-            <button class="btn btn-ghost btn-sm" ${idx === d.files.length - 1 ? 'disabled' : ''} onclick="moveFile(${idx}, 1)" title="下移">↓</button>
-          </div>
+      <div class="paper-page-card">
+        <div class="paper-page-thumb" onclick="openLightbox('${escapeHtml(p.preview_url)}')" title="查看第 ${p.page_order} 页">
+          <img src="${escapeHtml(p.preview_url)}" loading="lazy" />
+          <span class="pg-label">P${p.page_order}</span>
         </div>
-        <div class="file-info">
-          <div class="file-name">${escapeHtml(f.filename)}</div>
-          <div class="file-meta">
-            <span>${f.kind === 'pdf' ? 'PDF' : '图片'}</span>
-            <span>${f.page_count} 页</span>
-            <span>${rangeText}</span>
-            <span>${fmtBytes(f.size_bytes)}</span>
-          </div>
-          <div class="file-pages-strip">${pageStrip}</div>
-        </div>
-        <div class="file-actions">
-          <a class="btn btn-ghost btn-sm" href="${escapeHtml(f.download_url)}" target="_blank" rel="noopener">原文件</a>
-        </div>
+        ${reorder}
       </div>`;
   }).join('');
 }
@@ -355,7 +350,7 @@ async function moveFile(index, delta) {
     if (state.activeRunId) {
       await loadRun(state.activeRunId, { skipDetailReload: true });
     }
-    toast('文件顺序已更新');
+    toast('页面顺序已更新');
   } catch (e) {
     toast(`调整顺序失败: ${e.message}`, true);
   }
@@ -687,11 +682,27 @@ async function pickUploadFiles() {
       types: UPLOAD_PICKER_TYPES,
     });
     state.uploadFiles = await Promise.all(handles.map((h) => h.getFile()));
+    const err = paperSelectionError(state.uploadFiles);
+    if (err) {
+      state.uploadFiles = [];
+      renderUploadPreview();
+      toast(err, true);
+      return;
+    }
     renderUploadPreview();
   } catch (e) {
     if (e && e.name === 'AbortError') return;
     toast(`选择文件失败: ${e.message}`, true);
   }
+}
+
+function paperSelectionError(files) {
+  if (!files || !files.length) return null;
+  const pdfCount = files.filter(f => /\.pdf$/i.test(f.name)).length;
+  if (files.length > 1 && pdfCount > 0) {
+    return '一个任务只能对应一份试卷：请只上传 1 个 PDF，或多张同一份试卷的图片';
+  }
+  return null;
 }
 
 function openUpload(origin = 'tasks') {
@@ -713,7 +724,9 @@ function renderUploadPreview() {
   $('#uploadFilePreview').innerHTML = files.map((f, i) => `
     <div class="uf-item">${i + 1}. ${escapeHtml(f.name)}（${fmtBytes(f.size)}）</div>`).join('');
   const hint = $('#uploadPickHint');
-  if (hint) hint.textContent = files.length ? `已选择 ${files.length} 个文件` : '支持多选；下次会记住上次选择的文件夹';
+  if (hint) hint.textContent = files.length
+    ? `已选择 ${files.length} 个文件${files.length > 1 ? '（作为同一份试卷的页面）' : ''}`
+    : '选择一个 PDF，或多选同一份试卷的页面图片；下次会记住上次选择的文件夹';
 }
 
 async function handleUploadSubmit(ev) {
@@ -723,6 +736,11 @@ async function handleUploadSubmit(ev) {
   const files = state.uploadFiles.length ? state.uploadFiles : Array.from($('#uploadFiles').files || []);
   if (!name) { toast('请填写任务名称', true); return; }
   if (!files.length) { toast('请选择试卷文件', true); return; }
+  const pdfCount = files.filter(f => /\.pdf$/i.test(f.name)).length;
+  if (files.length > 1 && pdfCount > 0) {
+    toast('一个任务只能对应一份试卷：请只上传 1 个 PDF，或多张同一份试卷的图片', true);
+    return;
+  }
   const origin = state.uploadOrigin || 'tasks';
   const fd = new FormData();
   fd.append('name', name);
@@ -738,11 +756,11 @@ async function handleUploadSubmit(ev) {
     await loadTasks();
     if (origin === 'detail') {
       await selectTask(detail.task.id);
-      toast(`新任务已创建：${detail.task.name}（${detail.task.file_count} 个文件 / ${detail.task.page_count} 页）`);
+      toast(`新任务已创建：${detail.task.name}（1 份试卷 · ${detail.task.page_count} 页）`);
     } else {
       showView('tasksView');
       setActiveNav('tasks');
-      toast(`新任务已创建并排在最上面：${detail.task.name}（${detail.task.file_count} 个文件 / ${detail.task.page_count} 页）`);
+      toast(`新任务已创建并排在最上面：${detail.task.name}（1 份试卷 · ${detail.task.page_count} 页）`);
     }
   } catch (e) {
     statusEl.textContent = '';
@@ -788,7 +806,16 @@ document.addEventListener('DOMContentLoaded', () => {
   $('#uploadForm').addEventListener('submit', handleUploadSubmit);
   $('#uploadPickBtn').addEventListener('click', pickUploadFiles);
   $('#uploadFiles').addEventListener('change', () => {
-    state.uploadFiles = Array.from($('#uploadFiles').files || []);
+    const picked = Array.from($('#uploadFiles').files || []);
+    const err = paperSelectionError(picked);
+    if (err) {
+      $('#uploadFiles').value = '';
+      state.uploadFiles = [];
+      renderUploadPreview();
+      toast(err, true);
+      return;
+    }
+    state.uploadFiles = picked;
     renderUploadPreview();
   });
   $('#uploadModal').addEventListener('click', (e) => { if (e.target.id === 'uploadModal') closeUpload(); });

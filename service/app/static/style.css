@@ -306,35 +306,25 @@ button, input, textarea { font: inherit; }
 .strategy-card-cost { font-size: 12px; color: #3f4a5e; background: rgba(255,255,255,.75); border-radius: 7px; padding: 5px 8px; }
 .parse-panel-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 12px; gap: 10px; flex-wrap: wrap; }
 
-/* ---------- files ---------- */
-.file-list { display: flex; flex-direction: column; gap: 10px; }
-.file-card {
-  border: 1px solid var(--border);
-  border-radius: 11px;
-  padding: 10px 12px;
-  display: flex;
-  gap: 12px;
-  align-items: center;
-  background: #fcfdff;
+/* ---------- paper ---------- */
+.paper-source-line {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 10px;
+  flex-wrap: wrap; color: var(--muted); font-size: 12px; margin-bottom: 12px;
 }
-.file-info { flex: 1; min-width: 0; }
-.file-name { font-weight: 600; word-break: break-all; }
-.file-meta { color: var(--muted); font-size: 12px; margin-top: 2px; display: flex; gap: 10px; flex-wrap: wrap; }
-.file-order { display: flex; flex-direction: column; align-items: center; gap: 4px; flex-shrink: 0; }
-.file-order .seq { font-weight: 800; color: var(--primary); font-size: 15px; }
-.file-order-btns { display: flex; gap: 4px; }
-.file-pages-strip { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
-.file-page-thumb {
-  position: relative; width: 52px; height: 68px; border-radius: 5px; overflow: hidden;
-  border: 1px solid var(--border); background: #f1f5f9; cursor: zoom-in; flex-shrink: 0;
+.paper-source-name a { color: var(--primary); text-decoration: none; }
+.paper-source-name a:hover { text-decoration: underline; }
+.paper-pages-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 12px; }
+.paper-page-card { display: flex; flex-direction: column; gap: 6px; }
+.paper-page-thumb {
+  position: relative; aspect-ratio: 3 / 4; border-radius: 7px; overflow: hidden;
+  border: 1px solid var(--border); background: #f1f5f9; cursor: zoom-in;
 }
-.file-page-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.file-page-thumb .pg-label {
-  position: absolute; right: 2px; bottom: 2px; background: rgba(15,23,42,.75); color: #fff;
+.paper-page-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.paper-page-thumb .pg-label {
+  position: absolute; right: 4px; bottom: 4px; background: rgba(15,23,42,.75); color: #fff;
   font-size: 10px; padding: 0 4px; border-radius: 3px;
 }
-.file-actions { display: flex; flex-direction: column; gap: 6px; align-items: flex-end; }
-.file-actions a { text-decoration: none; }
+.paper-page-order { display: flex; justify-content: center; gap: 6px; }
 
 /* ---------- runs ---------- */
 .run-list { overflow-x: auto; }

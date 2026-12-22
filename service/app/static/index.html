@@ -100,10 +100,11 @@
 
       <section class="panel">
         <div class="section-head">
-          <h2>任务文件 <span id="fileCountBadge" class="badge"></span></h2>
-          <span class="muted small">文件顺序即页面顺序；可上下调整</span>
+          <h2>试卷 <span id="paperPageCountBadge" class="badge"></span></h2>
+          <span class="muted small">一个任务对应一份试卷，页面按 P1、P2… 顺序展示</span>
         </div>
-        <div id="fileList" class="file-list"></div>
+        <div id="paperSourceLine" class="paper-source-line"></div>
+        <div id="fileList" class="paper-pages-grid"></div>
       </section>
 
       <section class="panel">
@@ -157,10 +158,10 @@
           <textarea id="uploadDesc" rows="2" placeholder="试卷来源、说明等"></textarea>
         </label>
         <div class="field">
-          <span>试卷文件（图片 / PDF，可多选，按选择顺序排列）*</span>
+          <span>试卷文件（1 个 PDF，或同一份试卷的多张图片）*</span>
           <div class="upload-pick-row">
             <button type="button" id="uploadPickBtn" class="btn btn-ghost-blue btn-sm">选择文件</button>
-            <span id="uploadPickHint" class="muted small">支持多选；下次会记住上次选择的文件夹</span>
+            <span id="uploadPickHint" class="muted small">选择一个 PDF，或多选同一份试卷的页面图片；下次会记住上次选择的文件夹</span>
           </div>
           <input id="uploadFiles" type="file" multiple accept=".pdf,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff" class="upload-file-native" tabindex="-1" />
         </div>
