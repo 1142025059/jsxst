@@ -8,116 +8,144 @@
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
-  <header class="topbar">
+  <aside class="sidebar">
     <div class="brand">
       <div class="brand-logo">J</div>
-      <div>
-        <div class="brand-title">jsxst 试卷切题工作台</div>
-        <div class="brand-sub">任务上传 · 多策略题目解析 · 耗时与成本统计</div>
+      <div class="brand-text">
+        <div class="brand-name">jsxst</div>
+        <div class="brand-sub">试卷切题工作台</div>
       </div>
     </div>
-    <div class="topbar-right">
+
+    <nav class="side-nav">
+      <div class="nav-section-label">内容</div>
+      <button class="nav-item active" data-nav="tasks" onclick="navigate('tasks')">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>
+        <span>我的任务</span>
+        <span id="navTaskCount" class="nav-count"></span>
+      </button>
+
+      <div class="nav-section-label">工具</div>
+      <button class="nav-item" data-nav="strategies" onclick="navigate('strategies')">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3z"/></svg>
+        <span>解析策略</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-foot">
       <span id="healthDot" class="dot dot-gray"></span>
       <span id="healthText" class="muted">连接中…</span>
-      <button id="openUploadBtn" class="btn btn-primary">＋ 上传试卷</button>
     </div>
-  </header>
+  </aside>
 
-  <div class="layout">
-    <aside class="sidebar">
-      <div class="sidebar-head">
-        <span>任务列表</span>
-        <button id="refreshTasksBtn" class="btn btn-ghost btn-sm">刷新</button>
+  <main class="main" id="main">
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- 我的任务列表 -->
+    <section id="tasksView" class="view">
+      <div class="page-head">
+        <div>
+          <h1>我的任务</h1>
+          <p id="tasksSubtitle" class="page-sub">按上传时间倒序，最新上传的任务排在最上面</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-ghost" onclick="loadTasks()">刷新</button>
+          <button class="btn btn-primary" onclick="openUpload('tasks')">＋ 上传任务</button>
+        </div>
       </div>
-      <div id="taskList" class="task-list">
-        <div class="empty-tip">暂无任务，点击右上角上传试卷</div>
+      <div id="taskList" class="task-rows">
+        <div class="list-loading muted">加载中…</div>
       </div>
-    </aside>
+    </section>
 
-    <main class="main">
-      <div id="toast" class="toast hidden"></div>
+    <!-- 解析策略说明 -->
+    <section id="strategiesView" class="view hidden">
+      <div class="page-head">
+        <div>
+          <h1>解析策略</h1>
+          <p class="page-sub">当前工作台支持的题目解析策略与成本口径</p>
+        </div>
+      </div>
+      <div id="strategyInfoCards" class="strategy-info-grid"></div>
+    </section>
 
-      <section id="emptyState" class="panel empty-state">
-        <h2>开始一份新的试卷任务</h2>
-        <p>上传图片或 PDF 作为任务文件，支持一个任务多文件并按题目顺序调整先后。上传后可选择策略进行题目解析，并查看耗时、调用次数、Token 与成本。</p>
-        <button class="btn btn-primary" onclick="openUpload()">上传试卷文件</button>
+    <!-- 任务详情 -->
+    <section id="taskView" class="view hidden">
+      <div class="detail-top">
+        <button class="back-link" onclick="backToTasks()">← 返回我的任务</button>
+      </div>
+      <div class="page-head detail-head">
+        <div>
+          <h1 id="taskName"></h1>
+          <p id="taskDesc" class="page-sub"></p>
+          <div id="taskMeta" class="meta-line"></div>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-primary" onclick="openUpload('detail')">＋ 上传任务</button>
+          <button id="parseToggleBtn" class="btn btn-ghost-blue">▶ 解析试卷</button>
+          <button id="deleteTaskBtn" class="btn btn-danger-ghost">删除任务</button>
+        </div>
+      </div>
+
+      <section id="parsePanel" class="panel parse-panel hidden">
+        <div class="parse-panel-head">
+          <strong>选择解析策略</strong>
+          <span class="muted">每次解析都会记录耗时、外部调用次数与预估成本</span>
+        </div>
+        <div id="strategyCards" class="strategy-cards"></div>
+        <div class="parse-panel-foot">
+          <span id="parseHint" class="muted"></span>
+          <button id="runParseBtn" class="btn btn-primary" disabled>开始解析</button>
+        </div>
       </section>
 
-      <div id="taskView" class="hidden">
-        <section class="panel task-header">
-          <div class="task-title-row">
-            <div>
-              <h1 id="taskName"></h1>
-              <p id="taskDesc" class="muted"></p>
-              <div id="taskMeta" class="meta-line"></div>
-            </div>
-            <div class="task-actions">
-              <button id="parseToggleBtn" class="btn btn-primary">▶ 解析试卷</button>
-              <button id="deleteTaskBtn" class="btn btn-danger-ghost">删除任务</button>
-            </div>
-          </div>
-          <div id="parsePanel" class="parse-panel hidden">
-            <div class="parse-panel-head">
-              <strong>选择解析策略</strong>
-              <span class="muted">每次解析都会记录耗时、外部调用次数与预估成本</span>
-            </div>
-            <div id="strategyCards" class="strategy-cards"></div>
-            <div class="parse-panel-foot">
-              <span id="parseHint" class="muted"></span>
-              <button id="runParseBtn" class="btn btn-primary" disabled>开始解析</button>
-            </div>
-          </div>
-        </section>
+      <section class="panel">
+        <div class="section-head">
+          <h2>任务文件 <span id="fileCountBadge" class="badge"></span></h2>
+          <span class="muted small">文件顺序即页面顺序；可上下调整</span>
+        </div>
+        <div id="fileList" class="file-list"></div>
+      </section>
 
-        <section class="panel">
-          <div class="section-head">
-            <h2>任务文件 <span id="fileCountBadge" class="badge"></span></h2>
-            <span class="muted small">文件顺序即页面顺序；可上下调整</span>
-          </div>
-          <div id="fileList" class="file-list"></div>
-        </section>
+      <section class="panel">
+        <div class="section-head">
+          <h2>解析历史 <span id="runCountBadge" class="badge"></span></h2>
+          <span class="muted small">点击某次解析查看结果与统计</span>
+        </div>
+        <div id="runList" class="run-list"></div>
+      </section>
 
-        <section class="panel">
-          <div class="section-head">
-            <h2>解析历史 <span id="runCountBadge" class="badge"></span></h2>
-            <span class="muted small">点击某次解析查看结果与统计</span>
+      <section id="runDetailPanel" class="panel hidden">
+        <div class="section-head">
+          <h2>解析结果 <span id="detailRunBadge" class="badge"></span></h2>
+          <button id="closeRunDetailBtn" class="btn btn-ghost btn-sm">收起</button>
+        </div>
+        <div id="runSummaryCards" class="stat-grid"></div>
+        <div id="runErrorBox" class="error-box hidden"></div>
+        <div id="usageTableWrap"></div>
+        <div id="questionSection" class="question-section hidden">
+          <div class="section-head sub">
+            <h3>题目列表与定位</h3>
+            <label class="checkbox-label">
+              <input type="checkbox" id="showAllBoxes" />
+              显示本页全部题目框
+            </label>
           </div>
-          <div id="runList" class="run-list"></div>
-        </section>
-
-        <section id="runDetailPanel" class="panel hidden">
-          <div class="section-head">
-            <h2>解析结果 <span id="detailRunBadge" class="badge"></span></h2>
-            <button id="closeRunDetailBtn" class="btn btn-ghost btn-sm">收起</button>
-          </div>
-          <div id="runSummaryCards" class="stat-grid"></div>
-          <div id="runErrorBox" class="error-box hidden"></div>
-          <div id="usageTableWrap"></div>
-
-          <div id="questionSection" class="question-section hidden">
-            <div class="section-head sub">
-              <h3>题目列表与定位</h3>
-              <label class="checkbox-label">
-                <input type="checkbox" id="showAllBoxes" />
-                显示本页全部题目框
-              </label>
-            </div>
-            <div class="question-layout">
-              <div id="questionList" class="question-list"></div>
-              <div id="viewer" class="viewer">
-                <div class="viewer-empty muted">选择左侧题目查看定位与裁剪图</div>
-              </div>
+          <div class="question-layout">
+            <div id="questionList" class="question-list"></div>
+            <div id="viewer" class="viewer">
+              <div class="viewer-empty muted">选择左侧题目查看定位与裁剪图</div>
             </div>
           </div>
-        </section>
-      </div>
-    </main>
-  </div>
+        </div>
+      </section>
+    </section>
+  </main>
 
   <div id="uploadModal" class="modal hidden">
     <div class="modal-card">
       <div class="modal-head">
-        <h2>上传试卷</h2>
+        <h2>上传任务</h2>
         <button class="btn btn-ghost btn-sm" onclick="closeUpload()">✕</button>
       </div>
       <form id="uploadForm">
@@ -136,7 +164,7 @@
         <div id="uploadFilePreview" class="upload-file-preview"></div>
         <div class="modal-foot">
           <span id="uploadStatus" class="muted"></span>
-          <div>
+          <div class="modal-actions">
             <button type="button" class="btn btn-ghost" onclick="closeUpload()">取消</button>
             <button id="uploadSubmitBtn" type="submit" class="btn btn-primary">上传并创建任务</button>
           </div>

@@ -1,5 +1,6 @@
 /* jsxst frontend (vanilla JS, no build step) */
 const state = {
+  view: 'tasks',
   tasks: [],
   currentTaskId: null,
   detail: null,
@@ -9,6 +10,7 @@ const state = {
   selectedQuestionId: null,
   showAllBoxes: false,
   parsing: false,
+  uploadOrigin: 'tasks',
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -61,7 +63,7 @@ function toast(message, isError = false) {
   el.className = `toast${isError ? ' error' : ''}`;
   el.classList.remove('hidden');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add('hidden'), isError ? 5000 : 3000);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), isError ? 5000 : 3200);
 }
 
 async function api(url, options = {}) {
@@ -76,7 +78,40 @@ async function api(url, options = {}) {
   return data;
 }
 
-/* ---------- health & tasks ---------- */
+/* ---------- navigation & views ---------- */
+function showView(viewId) {
+  $$('.view').forEach(v => v.classList.toggle('hidden', v.id !== viewId));
+  const main = $('#main');
+  if (main) main.scrollTop = 0;
+}
+
+function setActiveNav(nav) {
+  $$('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.nav === nav));
+}
+
+async function navigate(view) {
+  state.view = view;
+  if (view === 'tasks') {
+    setActiveNav('tasks');
+    showView('tasksView');
+    await loadTasks();
+  } else if (view === 'strategies') {
+    setActiveNav('strategies');
+    showView('strategiesView');
+    await loadStrategiesPage();
+  }
+}
+
+async function backToTasks() {
+  state.currentTaskId = null;
+  state.detail = null;
+  state.activeRunId = null;
+  state.activeRun = null;
+  state.selectedQuestionId = null;
+  await navigate('tasks');
+}
+
+/* ---------- health & tasks list ---------- */
 async function loadHealth() {
   try {
     await api('/api/health');
@@ -88,50 +123,91 @@ async function loadHealth() {
   }
 }
 
-async function loadTasks({ autoSelect = true } = {}) {
+async function loadTasks() {
   try {
     state.tasks = await api('/api/tasks');
     renderTaskList();
-    if (autoSelect && state.currentTaskId == null && state.tasks.length > 0) {
-      await selectTask(state.tasks[0].id);
-    } else if (!state.tasks.length) {
-      $('#emptyState').classList.remove('hidden');
-      $('#taskView').classList.add('hidden');
-    }
   } catch (e) {
     toast(`加载任务列表失败: ${e.message}`, true);
   }
 }
 
-function renderTaskList() {
-  const el = $('#taskList');
-  if (!state.tasks.length) {
-    el.innerHTML = '<div class="empty-tip">暂无任务，点击右上角上传试卷</div>';
-    return;
-  }
-  el.innerHTML = state.tasks.map(t => {
-    const last = t.last_run;
-    const lastInfo = last ? `最近: ${last.status === 'success' ? '成功' : last.status === 'failed' ? '失败' : last.status}` : '尚未解析';
-    return `
-      <div class="task-item ${t.id === state.currentTaskId ? 'active' : ''}" onclick="selectTask(${t.id})">
-        <div class="task-item-name">${escapeHtml(t.name)}</div>
-        <div class="task-item-meta">
-          <span>#${t.id}</span>
-          <span>${t.file_count} 文件 / ${t.page_count} 页</span>
-          <span>${escapeHtml(lastInfo)}</span>
-        </div>
-      </div>`;
-  }).join('');
+function taskRowHtml(t) {
+  const last = t.last_run;
+  const lastHtml = last
+    ? `<div class="task-last">${statusPill(last.status)}<span class="task-last-meta">${escapeHtml(last.strategy_label || last.strategy)} · ${last.question_count} 题 · ${fmtMs(last.duration_ms)} · ${fmtCost(last.cost_cny, last.cost_usd)}</span></div>`
+    : `<span class="task-last-empty">尚未解析</span>`;
+  return `
+    <div class="task-row" onclick="selectTask(${t.id})">
+      <div class="task-row-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3h7l4 4v14H7z"/><path d="M14 3v4h4M10 12h6M10 16h6"/></svg>
+      </div>
+      <div class="task-row-main">
+        <div class="task-row-name">${escapeHtml(t.name)}</div>
+        <div class="task-row-desc">${escapeHtml(t.description || '暂无备注')}</div>
+      </div>
+      <div class="task-row-stats">
+        <span>${t.file_count} 个文件</span>
+        <span>${t.page_count} 页</span>
+        <span>${escapeHtml(fmtTime(t.created_at))}</span>
+      </div>
+      <div class="task-row-last">${lastHtml}</div>
+      <div class="task-row-arrow">›</div>
+    </div>`;
 }
 
+function renderTaskList() {
+  const el = $('#taskList');
+  const count = state.tasks.length;
+  const navCount = $('#navTaskCount');
+  if (navCount) navCount.textContent = count ? String(count) : '';
+  const sub = $('#tasksSubtitle');
+  if (sub) sub.textContent = count
+    ? `共 ${count} 个任务 · 按上传时间倒序，最新上传的任务排在最上面`
+    : '按上传时间倒序，最新上传的任务排在最上面';
+
+  if (!count) {
+    el.innerHTML = `
+      <div class="empty-list-card">
+        <h3>还没有任务</h3>
+        <p>上传一份试卷开始：支持图片与 PDF，多个文件按题目顺序排列。</p>
+        <button class="btn btn-primary" onclick="openUpload('tasks')">＋ 上传任务</button>
+      </div>`;
+    return;
+  }
+  el.innerHTML = state.tasks.map(taskRowHtml).join('');
+}
+
+/* ---------- strategies info view ---------- */
+async function loadStrategiesPage() {
+  const el = $('#strategyInfoCards');
+  el.innerHTML = '<div class="list-loading muted">加载中…</div>';
+  try {
+    const list = await api('/api/strategies');
+    el.innerHTML = list.map(s => `
+      <div class="strategy-info-card">
+        <h3>${escapeHtml(s.name)} ${s.available ? '<span class="status-pill status-success">可用</span>' : '<span class="status-pill status-failed">缺少配置</span>'}</h3>
+        <p>${escapeHtml(s.description)}</p>
+        <div class="strategy-cost-line">${escapeHtml(s.cost_hint)}</div>
+        ${s.available ? '' : `<div class="unavailable">缺少环境变量：${escapeHtml((s.missing_env || []).join(', '))}</div>`}
+      </div>`).join('');
+  } catch (e) {
+    el.innerHTML = `<div class="empty-tip">加载解析策略失败：${escapeHtml(e.message)}</div>`;
+  }
+}
+
+/* ---------- task detail ---------- */
 async function selectTask(taskId) {
   state.currentTaskId = taskId;
   state.activeRunId = null;
   state.activeRun = null;
   state.selectedQuestionId = null;
+  state.view = 'detail';
   $('#runDetailPanel').classList.add('hidden');
   $('#parsePanel').classList.add('hidden');
-  renderTaskList();
+  $('#parseToggleBtn').textContent = '▶ 解析试卷';
+  setActiveNav('tasks');
+  showView('taskView');
   await loadTaskDetail({ autoLoadRun: true });
 }
 
@@ -144,8 +220,6 @@ async function loadTaskDetail({ autoLoadRun = false } = {}) {
     renderStrategies();
     renderFiles();
     renderRunList();
-    $('#emptyState').classList.add('hidden');
-    $('#taskView').classList.remove('hidden');
     if (autoLoadRun && detail.runs && detail.runs.length) {
       const latest = detail.runs[0];
       state.activeRunId = latest.id;
@@ -169,7 +243,6 @@ function renderTaskHeader() {
     <span>创建于 ${escapeHtml(fmtTime(d.task.created_at))}</span>`;
 }
 
-/* ---------- strategies & files ---------- */
 function renderStrategies() {
   const d = state.detail;
   if (!d || !d.strategies) return;
@@ -374,7 +447,6 @@ async function loadRun(runId, { skipDetailReload = false } = {}) {
     if (state.detail) renderRunList();
     renderRunDetail();
     if (!skipDetailReload && state.currentTaskId != null) {
-      // keep task detail fresh (run history may have changed); avoid recursion
       try {
         const d = await api(`/api/tasks/${state.currentTaskId}`);
         state.detail = d;
@@ -587,7 +659,8 @@ function renderViewer() {
 }
 
 /* ---------- upload ---------- */
-function openUpload() {
+function openUpload(origin = 'tasks') {
+  state.uploadOrigin = origin;
   $('#uploadModal').classList.remove('hidden');
   $('#uploadForm').reset();
   $('#uploadFilePreview').innerHTML = '';
@@ -610,6 +683,7 @@ async function handleUploadSubmit(ev) {
   const files = Array.from($('#uploadFiles').files || []);
   if (!name) { toast('请填写任务名称', true); return; }
   if (!files.length) { toast('请选择试卷文件', true); return; }
+  const origin = state.uploadOrigin || 'tasks';
   const fd = new FormData();
   fd.append('name', name);
   fd.append('description', desc);
@@ -621,9 +695,15 @@ async function handleUploadSubmit(ev) {
   try {
     const detail = await api('/api/tasks', { method: 'POST', body: fd });
     closeUpload();
-    await loadTasks({ autoSelect: false });
-    await selectTask(detail.task.id);
-    toast(`任务已创建：${detail.task.name}（${detail.task.file_count} 个文件 / ${detail.task.page_count} 页）`);
+    await loadTasks();
+    if (origin === 'detail') {
+      await selectTask(detail.task.id);
+      toast(`新任务已创建：${detail.task.name}（${detail.task.file_count} 个文件 / ${detail.task.page_count} 页）`);
+    } else {
+      showView('tasksView');
+      setActiveNav('tasks');
+      toast(`新任务已创建并排在最上面：${detail.task.name}（${detail.task.file_count} 个文件 / ${detail.task.page_count} 页）`);
+    }
   } catch (e) {
     statusEl.textContent = '';
     toast(`上传失败: ${e.message}`, true);
@@ -649,9 +729,9 @@ async function deleteCurrentTask() {
     await api(`/api/tasks/${state.detail.task.id}`, { method: 'DELETE' });
     state.currentTaskId = null; state.detail = null; state.activeRun = null; state.activeRunId = null;
     $('#runDetailPanel').classList.add('hidden');
-    $('#taskView').classList.add('hidden');
-    $('#emptyState').classList.remove('hidden');
-    await loadTasks({ autoSelect: false });
+    await loadTasks();
+    showView('tasksView');
+    setActiveNav('tasks');
     toast('任务已删除');
   } catch (e) {
     toast(`删除失败: ${e.message}`, true);
@@ -660,8 +740,6 @@ async function deleteCurrentTask() {
 
 /* ---------- init ---------- */
 document.addEventListener('DOMContentLoaded', () => {
-  $('#openUploadBtn').onclick = openUpload;
-  $('#refreshTasksBtn').onclick = () => loadTasks({ autoSelect: false });
   $('#parseToggleBtn').onclick = toggleParsePanel;
   $('#runParseBtn').onclick = startParse;
   $('#deleteTaskBtn').onclick = deleteCurrentTask;
@@ -677,5 +755,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
   loadHealth();
-  loadTasks();
+  const taskParam = new URLSearchParams(window.location.search).get('task');
+  if (taskParam && /^\d+$/.test(taskParam)) {
+    navigate('tasks').then(() => selectTask(Number(taskParam)));
+  } else {
+    navigate('tasks');
+  }
 });

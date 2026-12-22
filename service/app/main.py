@@ -146,7 +146,7 @@ def strategies():
 @app.get("/api/tasks")
 def list_tasks():
     with db() as conn:
-        rows = conn.execute("SELECT * FROM tasks ORDER BY id DESC").fetchall()
+        rows = conn.execute("SELECT * FROM tasks ORDER BY created_at DESC, id DESC").fetchall()
         out = []
         for r in rows:
             d = dict(r)
