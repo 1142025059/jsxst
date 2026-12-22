@@ -210,10 +210,8 @@ function taskRowHtml(t) {
         <div class="task-row-desc">${escapeHtml(t.description || '暂无备注')}</div>
       </div>
       <div class="task-row-stats">
-        <span>1 份试卷</span>
         <span>${t.file_count} 个文件</span>
         <span>${t.page_count} 页</span>
-        <span>${escapeHtml(fmtTime(t.created_at))}</span>
       </div>
       <div class="task-row-status">${taskStatusHtml(t)}</div>
       <div class="task-row-actions">
@@ -288,10 +286,8 @@ function renderPaperModal() {
   if (!d) return;
   $('#paperModalTitle').textContent = d.task.name;
   $('#paperModalMeta').innerHTML = `
-    <span>1 份试卷</span>
     <span>${d.files.length} 个文件</span>
-    <span>${d.pages.length} 页</span>
-    <span>创建于 ${escapeHtml(fmtTime(d.task.created_at))}</span>`;
+    <span>${d.pages.length} 页</span>`;
   renderPaperFiles();
   renderPaperPages();
 }
@@ -775,7 +771,7 @@ function renderUploadPreview() {
     <div class="uf-item">${i + 1}. ${escapeHtml(f.name)}（${fmtBytes(f.size)}）</div>`).join('');
   const hint = $('#uploadPickHint');
   if (hint) hint.textContent = files.length
-    ? `已选择 ${files.length} 个文件；第 1 个文件的页面排在最前，依次拼接为同一份试卷`
+    ? `已选择 ${files.length} 个文件；第 1 个文件的页面排在最前，依次拼接`
     : '可上传多个 PDF / 图片；文件按选择顺序排列，第 i 个文件的内容排在第 i+1 个之前';
 }
 
