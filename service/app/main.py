@@ -168,6 +168,25 @@ def delete_collection(collection_id: int):
     return {"ok": True, "deleted_tasks": len(task_ids)}
 
 
+def _latest_runs_by_strategy(conn, task_id: int) -> list[dict[str, Any]]:
+    """Return only the latest parsing run for each strategy of a task.
+
+    The online workspace exposes the current result per strategy rather than
+    historical versions, so multiple runs of the same strategy collapse to the
+    newest run id while different strategies remain selectable.
+    """
+    rows = conn.execute(
+        """SELECT r.* FROM parsing_runs r
+           WHERE r.task_id=? AND r.id = (
+               SELECT MAX(r2.id) FROM parsing_runs r2
+               WHERE r2.task_id = r.task_id AND r2.strategy = r.strategy
+           )
+           ORDER BY r.id DESC""",
+        (task_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def _task_detail(conn, task_id: int) -> dict[str, Any]:
     task = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
     if not task:
@@ -178,9 +197,7 @@ def _task_detail(conn, task_id: int) -> dict[str, Any]:
     pages = [dict(r) for r in conn.execute(
         "SELECT * FROM task_pages WHERE task_id=? ORDER BY page_order", (task_id,)
     ).fetchall()]
-    runs_rows = [dict(r) for r in conn.execute(
-        "SELECT * FROM parsing_runs WHERE task_id=? ORDER BY id DESC LIMIT 60", (task_id,)
-    ).fetchall()]
+    runs_rows = _latest_runs_by_strategy(conn, task_id)
 
     pages_out = []
     for p in pages:
@@ -449,9 +466,7 @@ def list_task_runs(task_id: int):
         exists = conn.execute("SELECT id FROM tasks WHERE id=?", (task_id,)).fetchone()
         if not exists:
             raise HTTPException(status_code=404, detail="任务不存在")
-        rows = [dict(r) for r in conn.execute(
-            "SELECT * FROM parsing_runs WHERE task_id=? ORDER BY id DESC", (task_id,)
-        ).fetchall()]
+        rows = _latest_runs_by_strategy(conn, task_id)
         return [run_summary(r) for r in rows]
 
 
