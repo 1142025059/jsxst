@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from .config import (
     DATA_DIR,
     FRONTEND_DIR,
+    PRICING_ROWS,
     RUN_DIR,
     STRATEGIES,
     UPLOAD_DIR,
@@ -142,6 +143,11 @@ def strategies():
         missing = missing_credentials(sid)
         out.append({**s, "available": len(missing) == 0, "missing_env": missing})
     return out
+
+
+@app.get("/api/pricing")
+def pricing():
+    return {"rows": PRICING_ROWS}
 
 
 @app.get("/api/tasks")

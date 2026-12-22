@@ -313,6 +313,6 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
             "candidate_blocks": len(blocks),
             "group_attempts": d_calls,
             "reported_models": d_reported_models,
-            "strategy_note": "原 A1-36 工作流（qwen3.5-ocr 行定位 + 候选块 + deepseek-flash 分组 + 原 expand 后处理），历史仅验证过 7 个 bad case。",
+            "strategy_note": "切题工作流：qwen3.5-ocr 行定位 → 候选块 → deepseek-flash 分组 → 扩框/空白后处理。",
         },
     )

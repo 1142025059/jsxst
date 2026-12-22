@@ -310,8 +310,7 @@ button, input, textarea { font: inherit; }
 .strategy-card.selected { border-color: var(--primary); background: var(--primary-soft); box-shadow: 0 0 0 2px rgba(59, 91, 253, .12); }
 .strategy-card.disabled { opacity: .55; cursor: not-allowed; }
 .strategy-card-title { font-weight: 700; display: flex; gap: 8px; align-items: center; justify-content: space-between; }
-.strategy-card-desc { font-size: 12px; color: #566176; margin: 6px 0; }
-.strategy-card-cost { font-size: 12px; color: #3f4a5e; background: rgba(255,255,255,.75); border-radius: 7px; padding: 5px 8px; }
+.strategy-card-missing { font-size: 12px; color: #b91c1c; margin-top: 6px; }
 .parse-panel-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 12px; gap: 10px; flex-wrap: wrap; }
 
 /* ---------- paper ---------- */
@@ -370,7 +369,9 @@ button, input, textarea { font: inherit; }
 .error-box { background: var(--danger-soft); color: #991b1b; border: 1px solid #fecaca; border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; white-space: pre-wrap; }
 
 .usage-box { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: #fcfdff; margin-bottom: 12px; }
+.usage-box-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; }
 .usage-box h4 { margin: 0 0 8px; font-size: 13px; }
+.usage-box-head h4 { margin: 0; }
 .usage-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .usage-table th, .usage-table td { text-align: left; padding: 6px 7px; border-bottom: 1px solid #eef1f6; vertical-align: top; }
 .usage-table th { color: var(--muted); font-weight: 600; }
@@ -430,7 +431,13 @@ button, input, textarea { font: inherit; }
 .modal-card.modal-result { width: min(1320px, 96vw); }
 .modal-card.modal-parse { width: min(920px, 96vw); }
 .modal-card.modal-confirm { width: min(440px, 96vw); }
+.modal-card.modal-pricing { width: min(760px, 96vw); }
 .modal-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+.modal-head-actions { display: flex; align-items: center; gap: 8px; }
+.pricing-table-wrap { overflow-x: auto; }
+.pricing-table td:first-child { font-weight: 600; white-space: nowrap; }
+.pricing-table td:nth-child(2) { white-space: nowrap; }
+.pricing-footnote { margin: 10px 0 0; }
 .modal-head h2 { margin: 0; font-size: 18px; }
 .confirm-message { margin: 6px 0 16px; color: #3c475a; }
 .result-toolbar {

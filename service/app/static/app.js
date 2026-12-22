@@ -18,6 +18,7 @@ const state = {
   uploadFiles: [],
   batchFiles: [],
   pendingDeleteTaskId: null,
+  pricingRows: null,
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -120,6 +121,45 @@ function closeModal(selector) {
   if (el) el.classList.add('hidden');
 }
 
+/* ---------- pricing modal ---------- */
+async function openPricingModal() {
+  openModal('#pricingModal');
+  const wrap = $('#pricingTableWrap');
+  if (!state.pricingRows) {
+    wrap.innerHTML = '<div class="list-loading muted">加载中…</div>';
+    try {
+      const data = await api('/api/pricing');
+      state.pricingRows = data.rows || [];
+    } catch (e) {
+      wrap.innerHTML = `<div class="empty-tip">加载计价说明失败：${escapeHtml(e.message)}</div>`;
+      return;
+    }
+  }
+  renderPricingTable();
+}
+
+function renderPricingTable() {
+  const rows = state.pricingRows || [];
+  const wrap = $('#pricingTableWrap');
+  if (!rows.length) {
+    wrap.innerHTML = '<div class="empty-tip">暂无计价信息</div>';
+    return;
+  }
+  wrap.innerHTML = `
+    <table class="usage-table pricing-table">
+      <thead><tr><th>模型</th><th>计费方式</th><th>定价</th><th>说明</th></tr></thead>
+      <tbody>
+        ${rows.map(r => `
+          <tr>
+            <td>${escapeHtml(r.model || '')}</td>
+            <td>${escapeHtml(r.billing || '')}</td>
+            <td>${escapeHtml(r.price || '')}</td>
+            <td>${escapeHtml(r.note || '')}</td>
+          </tr>`).join('')}
+      </tbody>
+    </table>`;
+}
+
 /* ---------- health & tasks list ---------- */
 async function loadHealth() {
   try {
@@ -218,8 +258,6 @@ async function loadStrategiesPage() {
     el.innerHTML = list.map(s => `
       <div class="strategy-info-card">
         <h3>${escapeHtml(s.name)} ${s.available ? '<span class="status-pill status-success">可用</span>' : '<span class="status-pill status-failed">缺少配置</span>'}</h3>
-        <p>${escapeHtml(s.description)}</p>
-        <div class="strategy-cost-line">${escapeHtml(s.cost_hint)}</div>
         ${s.available ? '' : `<div class="unavailable">缺少环境变量：${escapeHtml((s.missing_env || []).join(', '))}</div>`}
       </div>`).join('');
   } catch (e) {
@@ -357,7 +395,7 @@ function renderStrategies() {
   cards.innerHTML = state.parseStrategies.map(s => {
     const selected = s.id === state.selectedStrategy;
     const disabled = !s.available;
-    const missing = disabled ? `<div class="strategy-card-cost" style="color:#b91c1c">缺少环境变量：${escapeHtml((s.missing_env || []).join(', '))}</div>` : '';
+    const missing = disabled ? `<div class="strategy-card-missing">缺少环境变量：${escapeHtml((s.missing_env || []).join(', '))}</div>` : '';
     return `
       <div class="strategy-card ${selected ? 'selected' : ''} ${disabled ? 'disabled' : ''}"
            onclick="${disabled ? '' : `chooseStrategy('${s.id}')`}">
@@ -365,8 +403,6 @@ function renderStrategies() {
           <span>${escapeHtml(s.name)}</span>
           ${selected ? '<span class="badge">已选择</span>' : ''}
         </div>
-        <div class="strategy-card-desc">${escapeHtml(s.description)}</div>
-        <div class="strategy-card-cost">${escapeHtml(s.cost_hint)}</div>
         ${missing}
       </div>`;
   }).join('');
@@ -484,10 +520,8 @@ function usageNotes(u) {
   const detail = u.detail || {};
   const parts = [];
   if (u.billable_units && u.billable_units.pages != null) {
-    const price = u.billable_units.unit_price_cny != null ? ` × ¥${u.billable_units.unit_price_cny}/页` : '';
-    parts.push(`计费页数：${u.billable_units.pages} 页${price}`);
+    parts.push(`计费页数：${u.billable_units.pages} 页`);
   }
-  if (detail.pricing_note) parts.push(detail.pricing_note);
   if (detail.free_quota_note) parts.push(detail.free_quota_note);
   if (detail.job_id) parts.push(`JobId：${detail.job_id}`);
   if (detail.poll_count != null) parts.push(`轮询次数：${detail.poll_count}`);
@@ -551,7 +585,10 @@ function renderRunDetail() {
   const usage = run.usage || [];
   const usageHtml = usage.length ? `
     <div class="usage-box">
-      <h4>外部调用与成本明细</h4>
+      <div class="usage-box-head">
+        <h4>外部调用与成本明细</h4>
+        <button class="btn btn-ghost-blue btn-sm" onclick="openPricingModal()">计价说明</button>
+      </div>
       <table class="usage-table">
         <thead><tr><th>Provider</th><th>模型/接口</th><th>操作</th><th>调用次数</th><th>耗时</th><th>输入/输出 Token</th><th>成本</th><th>说明</th></tr></thead>
         <tbody>
@@ -568,7 +605,6 @@ function renderRunDetail() {
             </tr>`).join('')}
         </tbody>
       </table>
-      <div class="usage-note">说明：腾讯云按后付费刊例价 ¥0.24/页统计，未扣减免费资源包；工作流按 token 估算价统计。实际账单以各平台为准。</div>
     </div>` : '';
   const metaText = metaNotes(run.meta);
   $('#usageTableWrap').innerHTML = usageHtml + (metaText ? `<div class="usage-box"><h4>本次运行信息</h4><div class="usage-note">${escapeHtml(metaText)}</div></div>` : '');
@@ -902,6 +938,7 @@ document.addEventListener('DOMContentLoaded', () => {
   modalCloseOnBackdrop('#parseModal');
   modalCloseOnBackdrop('#resultModal');
   modalCloseOnBackdrop('#confirmModal');
+  modalCloseOnBackdrop('#pricingModal');
 
   $('#uploadForm').addEventListener('submit', handleUploadSubmit);
   $('#uploadPickBtn').addEventListener('click', pickUploadFiles);
@@ -932,7 +969,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      ['#uploadModal', '#batchUploadModal', '#paperModal', '#parseModal', '#resultModal', '#confirmModal']
+      ['#uploadModal', '#batchUploadModal', '#paperModal', '#parseModal', '#resultModal', '#confirmModal', '#pricingModal']
         .forEach(closeModal);
       $$('.image-lightbox').forEach(el => el.remove());
     }

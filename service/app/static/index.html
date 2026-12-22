@@ -63,7 +63,10 @@
       <div class="page-head">
         <div>
           <h1>解析策略</h1>
-          <p class="page-sub">当前工作台支持的题目解析策略与成本口径</p>
+          <p class="page-sub">当前工作台支持的题目解析策略</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn btn-ghost-blue" onclick="openPricingModal()">计价说明</button>
         </div>
       </div>
       <div id="strategyInfoCards" class="strategy-info-grid"></div>
@@ -156,7 +159,10 @@
     <div class="modal-card modal-parse">
       <div class="modal-head">
         <h2>解析任务 · <span id="parseTaskName"></span></h2>
-        <button class="btn btn-ghost btn-sm" onclick="closeModal('#parseModal')">✕</button>
+        <div class="modal-head-actions">
+          <button class="btn btn-ghost-blue btn-sm" onclick="openPricingModal()">计价说明</button>
+          <button class="btn btn-ghost btn-sm" onclick="closeModal('#parseModal')">✕</button>
+        </div>
       </div>
       <p class="muted small">选择解析策略；每次解析都会记录耗时、外部调用次数与预估成本。</p>
       <div id="strategyCards" class="strategy-cards"></div>
@@ -206,6 +212,18 @@
           </div>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- 计价说明 -->
+  <div id="pricingModal" class="modal hidden">
+    <div class="modal-card modal-pricing">
+      <div class="modal-head">
+        <h2>计价说明</h2>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('#pricingModal')">✕</button>
+      </div>
+      <div id="pricingTableWrap" class="pricing-table-wrap"></div>
+      <p class="muted small pricing-footnote">以上为公开刊例价或估算价，实际账单以各平台为准。</p>
     </div>
   </div>
 

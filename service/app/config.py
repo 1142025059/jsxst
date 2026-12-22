@@ -22,6 +22,31 @@ DEEPSEEK_CACHE_MISS_PER_M_USD = 0.15
 DEEPSEEK_OUTPUT_PER_M_USD = 0.6
 USD_TO_CNY = 7.2
 
+PRICING_ROWS = [
+    {
+        "model": "腾讯云试卷切题 OCR",
+        "billing": "按页",
+        "price": f"¥{TENCENT_PRICE_PER_PAGE_CNY:g} / 页",
+        "note": "后付费刊例价，不扣减免费资源包",
+    },
+    {
+        "model": "qwen3.5-ocr",
+        "billing": "按 token",
+        "price": f"输入 ¥{QWEN_INPUT_PER_M_CNY:g}/M；输出 ¥{QWEN_OUTPUT_PER_M_CNY:g}/M",
+        "note": "DashScope 估算价",
+    },
+    {
+        "model": "deepseek-flash",
+        "billing": "按 token",
+        "price": (
+            f"缓存命中 ${DEEPSEEK_CACHE_HIT_PER_M_USD:g}/M；"
+            f"未命中 ${DEEPSEEK_CACHE_MISS_PER_M_USD:g}/M；"
+            f"输出 ${DEEPSEEK_OUTPUT_PER_M_USD:g}/M"
+        ),
+        "note": f"官方低峰价，USD→CNY {USD_TO_CNY:g} 折算估算",
+    },
+]
+
 STRATEGIES = {
     "tencent_async": {
         "id": "tencent_async",
@@ -31,9 +56,9 @@ STRATEGIES = {
     },
     "workflow_7bad": {
         "id": "workflow_7bad",
-        "name": "工作流（7 bad case 验证版）",
-        "description": "原 A1-36 工作流：qwen3.5-ocr 行定位 → 候选块 → deepseek-flash 分组 → 扩框/空白后处理；仅历史 7 个 bad case 验证过。",
-        "cost_hint": "按 token 估算：qwen3.5-ocr 输入 ¥0.5/M、输出 ¥2/M；deepseek-flash 按官方低峰价折 ¥（估算）。",
+        "name": "切题工作流",
+        "description": "",
+        "cost_hint": "",
     },
 }
 
