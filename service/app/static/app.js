@@ -830,7 +830,8 @@ async function openResultModal(taskId) {
   openModal('#resultModal');
   $('#resultTaskName').textContent = '加载中…';
   $('#detailRunBadge').textContent = '';
-  $('#resultRunSelect').innerHTML = '';
+  const currentText = $('#resultCurrentText');
+  if (currentText) currentText.textContent = '加载中…';
   $('#resultRunHint').textContent = '';
   $('#runDetailPanel').classList.add('hidden');
   $('#runErrorBox').classList.add('hidden');
@@ -849,7 +850,6 @@ async function openResultModal(taskId) {
       return;
     }
     state.activeRunId = runs[0].id;
-    renderResultHistory();
     await loadResultRun(runs[0].id);
   } catch (e) {
     closeModal('#resultModal');
@@ -857,25 +857,8 @@ async function openResultModal(taskId) {
   }
 }
 
-function renderResultHistory() {
-  const d = state.resultDetail;
-  const sel = $('#resultRunSelect');
-  if (!d || !d.runs) { sel.innerHTML = ''; return; }
-  sel.innerHTML = d.runs.slice(0, 2).map(r => `
-    <option value="${r.id}">${escapeHtml(r.strategy_label || r.strategy)} · #${r.id} · ${escapeHtml(fmtTime(r.started_at || r.queued_at))} · ${escapeHtml(statusLabel(r.status))} · ${r.question_count} 题</option>`).join('');
-  if (state.activeRunId) sel.value = String(state.activeRunId);
-}
-
-function ensureResultRunOption(run) {
-  const sel = $('#resultRunSelect');
-  if (!sel) return;
-  if (![...sel.options].some(o => o.value === String(run.id))) {
-    const opt = document.createElement('option');
-    opt.value = String(run.id);
-    opt.textContent = `历史 · ${run.strategy_label || run.strategy} · #${run.id} · ${fmtTime(run.started_at || run.queued_at)} · ${statusLabel(run.status)}`;
-    sel.appendChild(opt);
-  }
-  sel.value = String(run.id);
+function currentRunSummary(run) {
+  return `${run.strategy_label || run.strategy} · #${run.id} · ${fmtTime(run.started_at || run.queued_at)} · ${statusLabel(run.status)}`;
 }
 
 function historyItemHtml(r) {
@@ -943,10 +926,11 @@ async function loadResultRun(runId) {
     state.questionSearch = '';
     const search = $('#questionSearch');
     if (search) search.value = '';
-    ensureResultRunOption(run);
-    const hint = $('#resultRunHint');
+    const currentText = $('#resultCurrentText');
+    if (currentText) currentText.textContent = currentRunSummary(run);
     const isLatest = (state.resultDetail?.runs || []).some(r => Number(r.id) === Number(run.id));
-    if (hint) hint.textContent = `当前显示${isLatest ? '' : '历史记录'} ${run.strategy_label || run.strategy} · ${fmtTime(run.started_at)} · ${run.total_pages} 页`;
+    const hint = $('#resultRunHint');
+    if (hint) hint.textContent = `${isLatest ? '最新' : '历史记录'} · ${run.total_pages} 页 · ${run.question_count ?? (run.questions || []).length} 题`;
     renderRunDetail();
   } catch (e) {
     toast(`加载解析结果失败: ${e.message}`, true);

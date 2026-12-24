@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>jsxst 试卷切题工作台</title>
   <link rel="icon" href="/static/favicon.ico" />
-  <link rel="stylesheet" href="/static/style.css?v=20261224d" />
+  <link rel="stylesheet" href="/static/style.css?v=20261224e" />
 </head>
 <body>
   <aside class="sidebar">
@@ -235,10 +235,10 @@
           <div id="resultRunHint" class="result-subline"></div>
         </div>
         <div class="result-header-actions">
-          <label class="run-picker">
-            <span>最新结果（每个方法 1 条）</span>
-            <select id="resultRunSelect" onchange="loadResultRun(Number(this.value))"></select>
-          </label>
+          <div class="current-result-display">
+            <span class="current-result-label">当前显示</span>
+            <span id="resultCurrentText" class="current-result-text">—</span>
+          </div>
           <button type="button" class="btn btn-ghost btn-sm" onclick="openResultHistory()" title="查看所有历史解析记录，按解析方法分组">历史结果</button>
           <button class="btn btn-ghost btn-sm result-close" onclick="closeModal('#resultModal')">✕</button>
         </div>
@@ -324,6 +324,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261224j"></script>
+  <script src="/static/app.js?v=20261224k"></script>
 </body>
 </html>
