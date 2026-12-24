@@ -1468,7 +1468,7 @@ function evalComparePane(runId, q, side) {
   if (!isRef && q.type === 'missing_pred') {
     return `<figure class="eval-compare-pane"><figcaption>${tag}${label}</figcaption><div class="eval-compare-placeholder">我们的结果中缺少该题</div></figure>`;
   }
-  const url = `/api/runs/${runId}/compare?question_no=${encodeURIComponent(q.question_no)}&occurrence=${occ}&side=${side}&v=20261225a`;
+  const url = `/api/runs/${runId}/compare?question_no=${encodeURIComponent(q.question_no)}&occurrence=${occ}&side=${side}&v=20261225b`;
   return `<figure class="eval-compare-pane">
     <figcaption>${tag}${label}</figcaption>
     <div class="eval-compare-body" data-src="${url}">

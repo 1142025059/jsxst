@@ -798,19 +798,12 @@ def render_compare_jpeg(run_id: int, question_no: str, occurrence: int = 0, side
         if fp.is_file():
             try:
                 im = Image.open(fp).convert("RGB")
-                margin = 10
-                canvas = Image.new("RGB", (im.width + 2 * margin, im.height + 2 * margin), "white")
-                canvas.paste(im, (margin, margin))
-                draw = ImageDraw.Draw(canvas)
-                draw.rectangle([margin - 2, margin - 2, margin + im.width + 1, margin + im.height + 1],
-                               outline=(239, 68, 68), width=3)
                 buf = io.BytesIO()
-                canvas.save(buf, format="JPEG", quality=92)
+                im.save(buf, format="JPEG", quality=92)
                 return buf.getvalue()
             except Exception:
                 pass
-    color = None if side == "ref" else (239, 68, 68)
-    img = _crop_with_boxes(imgs, q["fragments"], color)
+    img = _crop_with_boxes(imgs, q["fragments"], None)
     if img is None:
         return None
     buf = io.BytesIO()
