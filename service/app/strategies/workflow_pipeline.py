@@ -511,7 +511,6 @@ def apply_global_duplicate_cleanup(work: Path, input_dir: Path, images: list[str
         items.append(dict(q=q, qi=qi, num=n, occ=occ, rec=recs.get((n, occ)), g=g))
 
     pages = {pi: np.array(Image.open(input_dir / fn).convert("L")) for pi, fn in enumerate(imgs, 1)}
-    H, W = next(iter(pages.values())).shape
     M = {}
     placements = {}
     for it in items:
@@ -523,7 +522,8 @@ def apply_global_duplicate_cleanup(work: Path, input_dir: Path, images: list[str
             raise RuntimeError(f"clean crop 尺寸不匹配 Q{q['num']}: {im.shape} != {size}")
         dark = im < 170
         for pi in pages:
-            M[(q["id"], pi)] = np.zeros((H, W), bool)
+            # Pages in one task may have different pixel sizes; keep one mask per page shape.
+            M[(q["id"], pi)] = np.zeros(pages[pi].shape, bool)
         for page, x0, y0, x1, y1, cx, cy in pls:
             sub = dark[cy:cy + (y1 - y0), cx:cx + (x1 - x0)]
             M[(q["id"], page)][y0:y1, x0:x1] |= sub
