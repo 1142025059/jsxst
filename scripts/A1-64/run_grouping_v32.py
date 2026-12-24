@@ -222,10 +222,10 @@ def build_predictions(ti, images, blocks, grouping):
     return qs_out
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--live", action="store_true")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     if not args.live:
         raise SystemExit("pass --live")
     if (OUT_DIR / "predictions.json").exists() or (OUT_DIR / "freeze.json").exists():

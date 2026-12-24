@@ -48,14 +48,15 @@ FastAPI 异步 API（无状态；POST /runs 返回 202 + run_id）
   ├─ JobQueue 接口       → 本地 parsing_runs(status=queued) / 未来 Redis/Celery/Arq
   └─ RateLimiter 接口    → 仅预留架构位置，当前不启用
                     ↓
-Worker 进程（python -m app.worker）
-  ├─ 原子认领 queued run，写 running / heartbeat
-  ├─ 执行 tencent_async / workflow_7bad
+Worker 进程（python -m app.worker，asyncio 调度 + 有界运行线程池）
+  ├─ 原子认领 queued run，写 running / heartbeat（事件循环异步维护）
+  ├─ 单进程默认最多并发执行 10 个 run（JSXST_WORKER_CONCURRENCY）
+  ├─ 执行 tencent_async / workflow_7bad（同步策略管线 offload 到线程池）
   └─ 写回 success/failed、题目结果和裁图
 ```
 
 - **API 不在请求线程内执行解析**：`POST /api/tasks/{id}/runs` 只入队并返回 `202`，前端轮询 `GET /api/runs/{run_id}` 或 `/api/runs/batch?ids=...`。
-- **Worker 是独立进程**：本地由 `dev.ps1` 启动一个；线上可水平扩多个 Worker 实例，队列原子认领避免重复执行。
+- **Worker 是异步并发的独立进程**：一个 Worker 进程用 asyncio 事件循环认领任务、维护心跳，并把同步策略管线放进有界线程池执行；远程 OCR/VLM/腾讯云调用等待期间可同时挂起多个 run，不需要按并发数扩进程。需要进程级隔离/CPU 扩展时，仍可水平增加多个 Worker 实例。
 - **可替换的本地/生产适配器**：本地默认 `profile=local`、`db=sqlite`、`queue=sqlite`、`blob=local`，不需要任何中间件；未来部署只需替换对应实现并设置环境变量。
 - **故障恢复**：Worker 定期写 `heartbeat_at`，服务启动/轮询时回收超时租约（超过 `JSXST_WORKER_STALE_SECONDS`），按 `JSXST_WORKER_MAX_ATTEMPTS` 重试或失败。
 - **限流**：当前未实现；线上部署前的推荐位置是队列并发度、策略供应商配额和租户配额，不阻塞当前 API 主流程。
@@ -72,6 +73,7 @@ Worker 进程（python -m app.worker）
 | `JSXST_WORKER_HEARTBEAT_SECONDS` | `10.0` | Worker 心跳间隔 |
 | `JSXST_WORKER_STALE_SECONDS` | `900.0` | 超时租约回收阈值 |
 | `JSXST_WORKER_MAX_ATTEMPTS` | `3` | 同一 run 最大尝试次数 |
+| `JSXST_WORKER_CONCURRENCY` | `10` | 单个 Worker 进程内同时执行的 run 数上限（1–64） |
 | `JSXST_WORKER_ID` | 主机名-PID | 可选固定 Worker 标识 |
 
 ## 必需的 API 凭据（仅通过环境变量提供，不写入仓库/日志/数据库）
@@ -94,13 +96,13 @@ Worker 进程（python -m app.worker）
      - 将任务的有序页面合成为一个多页 PDF 提交；
      - **只做一条轻量规则**：同一个 `ResultList` 中的多个 `Coord` 按其 `CoordPageIndex` 合并为同一道题的多个片段（覆盖跨栏/跨页）；不做扩框、空白涂白、孤儿合并等额外后处理；空文本整题条目原样保留。
      - 提交接口不自动重试，避免重复计费；同一 `JobId` 轮询查询不计费。
-   - `workflow_7bad`：A1-67 + A1-68 切题工作流（当前同步版本）。
+   - `workflow_7bad`：A1-67 + A1-68 切题工作流（同步策略管线，由异步 Worker 调度并发执行）。
      - `qwen3.5-ocr` 全页行级 OCR → 不分栏候选块与伪图示过滤 → `deepseek-flash` thinking 语义分组（候选表不含栏号）→ 空间聚类片段 + 规则扩框 + `deepseek-flash` 全块 VLM 清洗 → 全局重复墨迹校验与擦除（A1-68，保守保护，无参考标注）；
      - 每次运行使用独立工作目录 `service/data/runs/run_<id>/workflow`，不会覆盖历史结果；重复墨迹清理后的裁图写入 `clean/crops/predicted_dup/`，并保留 `clean/crops/predicted/` 原图与 `clean/dup_check/decisions.json`。
 3. **异步运行**
    - `POST /api/tasks/{id}/runs` 创建 `queued` 状态的 `parsing_runs` 记录并立即返回 `202`；
    - Worker 原子认领后写 `running`，执行策略后写 `success/failed`，前端轮询状态并展示结果；
-   - 同一 Task 不同策略、不同 Task 都能独立排队；Worker 可多实例水平扩展。
+   - 同一 Task 不同策略、不同 Task 都能独立排队；单个 Worker 进程默认并发 10 个 run，需要时也可多实例水平扩展。
 3. **统计与成本**
    - 记录每次解析的开始/结束时间、总耗时（`duration_ms`）；
    - 统计外部调用次数：`api_calls`（提交+轮询或 LLM 调用总次数）、`llm_calls`、`other_calls`；
@@ -140,7 +142,7 @@ service/
 │   ├── repository.py    # TaskRepository 接口 + SQLite 本地实现
 │   ├── job_queue.py     # JobQueue 接口 + SQLite 队列本地实现
 │   ├── blob_storage.py  # BlobStorage 接口 + 本地文件实现
-│   ├── worker.py        # 独立后台 Worker 进程
+│   ├── worker.py        # 独立后台 Worker（asyncio 调度 + 有界运行线程池）
 │   ├── db.py            # SQLite schema 与连接
 │   ├── config.py        # 路径、策略、profile、价格、环境变量读取
 │   ├── files.py         # 上传、PDF/图片渲染、页序、裁剪图

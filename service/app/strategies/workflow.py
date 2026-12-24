@@ -16,7 +16,6 @@ import importlib.util
 import json
 import os
 import shutil
-import sys
 import threading
 import time
 from pathlib import Path
@@ -38,8 +37,8 @@ from .common import (
     token_counts,
 )
 
-WORKFLOW_LOCK = threading.Lock()
 SCRIPTS = PROJECT_ROOT / "scripts" / "A1-64"
+_TASKS_FILE_LOCK = threading.Lock()
 
 
 def _load_module(path: Path, name: str):
@@ -58,18 +57,10 @@ def _ensure_placeholder_tasks_file() -> None:
     globals TASKS are patched immediately afterward for each isolated run.
     """
     p = PROJECT_ROOT / "data" / "A1-36" / "tasks.json"
-    if not p.exists():
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text("{}", encoding="utf-8")
-
-
-def _run_main(module, argv: list[str]) -> None:
-    old = sys.argv[:]
-    sys.argv = argv
-    try:
-        module.main()
-    finally:
-        sys.argv = old
+    with _TASKS_FILE_LOCK:
+        if not p.exists():
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("{}", encoding="utf-8")
 
 
 def _merge_usage(dst: dict[str, Any], src: dict[str, Any] | None) -> None:
@@ -86,11 +77,10 @@ def run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] | 
     if not get_env("DEEPSEEK_API_KEY"):
         raise StrategyError("缺少 DEEPSEEK_API_KEY，无法调用 deepseek-flash")
 
-    with WORKFLOW_LOCK:
-        return _run_workflow_locked(page_rows, run_dir)
+    return _run_workflow(page_rows, run_dir)
 
 
-def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult:
+def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
     work = run_dir / "workflow"
     input_dir = work / "input"
     input_dir.mkdir(parents=True, exist_ok=True)
@@ -121,7 +111,9 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
         m_ocr.TASKS = tasks
         if hasattr(m_ocr, "WORKERS"):
             m_ocr.WORKERS = workers
-        _run_main(m_ocr, ["extract_ocr"])
+        # Each run loads its own module instance and works in run_<id>/workflow;
+        # do not mutate global sys.argv, so concurrent runs stay isolated.
+        m_ocr.main()
     except Exception as exc:
         raise StrategyError(f"工作流 OCR 阶段异常: {type(exc).__name__}: {exc}") from exc
     stage_timings_ms["ocr"] = round((time.perf_counter() - t0) * 1000)
@@ -194,7 +186,7 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
         # A1-67 direct blocks prompt: no column number in the candidate table.
         m_group.build_prompt = lambda ti, blks, imgs, _m=m_group: build_prompt_no_columns(
             _m.PROMPT_FILE, _m.SCHEMA_FILE, blks, imgs)
-        _run_main(m_group, ["group", "--live"])
+        m_group.main(["--live"])
     except Exception as exc:
         group_error = f"{type(exc).__name__}: {exc}"
     stage_timings_ms["grouping"] = round((time.perf_counter() - t0) * 1000)

@@ -25,6 +25,10 @@ WORKER_POLL_SECONDS = max(0.2, float(os.environ.get("JSXST_WORKER_POLL_SECONDS",
 WORKER_HEARTBEAT_SECONDS = max(1.0, float(os.environ.get("JSXST_WORKER_HEARTBEAT_SECONDS", "10.0")))
 WORKER_STALE_SECONDS = max(30.0, float(os.environ.get("JSXST_WORKER_STALE_SECONDS", "900.0")))
 WORKER_MAX_ATTEMPTS = max(1, int(os.environ.get("JSXST_WORKER_MAX_ATTEMPTS", "3")))
+# Number of runs one worker process may execute concurrently. Remote OCR/VLM/cloud
+# calls dominate wall time, so one process can safely wait on many runs at once;
+# local CPU-heavy stages are still bounded by this slot count and the machine.
+WORKER_CONCURRENCY = min(64, max(1, int(os.environ.get("JSXST_WORKER_CONCURRENCY", "10"))))
 
 # ---------- pricing (public list prices, used for unified cost reporting) ----------
 TENCENT_PRICE_PER_PAGE_CNY = 0.24  # Tencent Cloud OCR question split, postpaid list price
