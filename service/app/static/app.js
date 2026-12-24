@@ -886,7 +886,13 @@ function renderHistoryList(runs) {
     if (!groups.has(key)) groups.set(key, { label: r.strategy_label || r.strategy || key, runs: [] });
     groups.get(key).runs.push(r);
   }
-  wrap.innerHTML = [...groups.values()].map(g => `
+  const strategyOrder = new Map((state.resultDetail?.strategies || []).map((s, i) => [s.id, i]));
+  const orderedGroups = [...groups.entries()].sort(([ka], [kb]) => {
+    const oa = strategyOrder.has(ka) ? strategyOrder.get(ka) : Number.MAX_SAFE_INTEGER;
+    const ob = strategyOrder.has(kb) ? strategyOrder.get(kb) : Number.MAX_SAFE_INTEGER;
+    return oa - ob;
+  }).map(([, g]) => g);
+  wrap.innerHTML = orderedGroups.map(g => `
     <section class="history-group">
       <div class="history-group-head">
         <h3>${escapeHtml(g.label)}</h3>
