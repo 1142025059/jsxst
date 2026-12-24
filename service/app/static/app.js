@@ -238,11 +238,11 @@ async function loadCollections() {
 }
 
 function collectionRowHtml(c) {
-  const busy = state.parsing && state.parsingCollectionId === c.id;
+  const submitting = state.parsing && state.parsingCollectionId === c.id;
   const allParsed = c.task_count > 0 && c.parsed_count >= c.task_count;
   let status = '<span class="task-status-unparsed">未解析</span>';
-  if (busy) {
-    status = `<div class="task-status"><span class="status-pill status-running">一键切题中…</span><div class="task-last-meta">正在处理集合内任务</div></div>`;
+  if (submitting) {
+    status = `<div class="task-status"><span class="status-pill status-running">正在提交…</span><div class="task-last-meta">正在写入后台队列</div></div>`;
   } else if (allParsed) {
     status = `<div class="task-status"><span class="status-pill status-success">全部已解析</span><div class="task-last-meta">${c.parsed_count} / ${c.task_count} 个任务成功</div></div>`;
   } else if (c.parsed_count > 0) {
@@ -264,8 +264,8 @@ function collectionRowHtml(c) {
       <div class="task-row-status">${status}</div>
       <div class="task-row-actions" onclick="event.stopPropagation()">
         <button class="btn btn-ghost-blue btn-sm" onclick="enterCollection(${c.id})">进入集合</button>
-        <button class="btn btn-primary btn-sm" onclick="openCollectionParseModal(${c.id})" ${state.parsing || !c.task_count ? 'disabled' : ''}>一键切题</button>
-        <button class="btn btn-danger-ghost btn-sm" onclick="askDeleteCollection(${c.id})" ${state.parsing ? 'disabled' : ''}>一键删除</button>
+        <button class="btn btn-primary btn-sm" onclick="openCollectionParseModal(${c.id})" ${!c.task_count ? 'disabled' : ''}>一键切题</button>
+        <button class="btn btn-danger-ghost btn-sm" onclick="askDeleteCollection(${c.id})" ${submitting ? 'disabled' : ''}>一键删除</button>
       </div>
     </div>`;
 }
@@ -355,18 +355,37 @@ async function loadTasks() {
   try {
     state.tasks = await api(`/api/tasks?collection_id=${state.currentCollection.id}`);
     renderTaskList();
+    scheduleTaskPoll();
   } catch (e) {
     toast(`加载任务列表失败: ${e.message}`, true);
   }
 }
 
+let taskPollTimer = null;
+function scheduleTaskPoll() {
+  if (taskPollTimer) clearTimeout(taskPollTimer);
+  taskPollTimer = null;
+  if (state.view !== 'tasks' || !state.currentCollection) return;
+  const hasActive = (state.tasks || []).some(t =>
+    t.last_run && (t.last_run.status === 'queued' || t.last_run.status === 'running')
+  );
+  if (!hasActive) return;
+  taskPollTimer = setTimeout(async () => {
+    taskPollTimer = null;
+    if (state.view === 'tasks' && state.currentCollection) await loadTasks();
+  }, 1500);
+}
+
 function taskStatusHtml(t) {
-  if (state.parsingTaskId === t.id) {
-    return `<div class="task-status"><span class="status-pill status-running">解析中…</span><div class="task-last-meta" id="taskParseElapsed">请求已发送 · 已用时 0.0 s</div></div>`;
-  }
   const last = t.last_run;
   if (!last) {
     return `<div class="task-status"><span class="task-status-unparsed">未解析</span></div>`;
+  }
+  if (last.status === 'queued' || last.status === 'running') {
+    return `<div class="task-status">
+      ${statusPill(last.status)}
+      <div class="task-last-meta">${escapeHtml(last.strategy_label || last.strategy)} · 运行 #${last.id} · 后台处理中</div>
+    </div>`;
   }
   return `<div class="task-status">
     <button class="task-result-btn" onclick="openResultModal(${t.id})" title="查看最新解析结果">
@@ -378,7 +397,8 @@ function taskStatusHtml(t) {
 }
 
 function taskRowHtml(t) {
-  const parseDisabled = state.parsing ? 'disabled' : '';
+  const active = t.last_run && (t.last_run.status === 'queued' || t.last_run.status === 'running');
+  const parseDisabled = active ? 'disabled' : '';
   return `
     <div class="task-row">
       <div class="task-row-icon">
@@ -537,10 +557,6 @@ async function moveFile(index, delta) {
 
 /* ---------- parse modal ---------- */
 async function openParseModal(taskId) {
-  if (state.parsing) {
-    toast('当前有任务正在解析，请等待完成后再操作', true);
-    return;
-  }
   state.parseMode = 'task';
   state.parseDetail = null;
   state.parseTaskId = taskId;
@@ -570,10 +586,6 @@ async function openParseModal(taskId) {
 }
 
 async function openCollectionParseModal(collectionId) {
-  if (state.parsing) {
-    toast('当前有任务正在解析，请等待完成后再操作', true);
-    return;
-  }
   const coll = state.collections.find(c => c.id === collectionId);
   if (!coll) return;
   state.parseMode = 'collection';
@@ -595,7 +607,9 @@ async function openCollectionParseModal(collectionId) {
       api('/api/strategies'),
     ]);
     state.parseStrategies = list || [];
-    const pending = (tasks || []).filter(t => !(t.last_run && t.last_run.status === 'success'));
+    const pending = (tasks || []).filter(t =>
+      !(t.last_run && ['success', 'queued', 'running'].includes(t.last_run.status))
+    );
     state.parseCollectionTasks = pending;
     const firstAvailable = state.parseStrategies.find(s => s.available);
     state.selectedStrategy = firstAvailable ? firstAvailable.id : null;
@@ -682,7 +696,7 @@ function updateParseControls() {
   if (state.parsing) {
     updateParseTimer();
   } else if (noPending) {
-    hint.textContent = '集合内任务均已成功解析，无需重复切题；如需重跑请在集合内对单个任务操作';
+    hint.textContent = '集合内没有待提交的任务（已成功或正在解析中）；如需重跑请在集合内对单个任务操作';
   } else if (s) {
     const name = (state.parseStrategies || []).find(x => x.id === s)?.name || s;
     hint.textContent = isCollection
@@ -715,10 +729,9 @@ async function startParse() {
   if (!state.parseTaskId) return;
   const taskId = state.parseTaskId;
   const strategy = state.selectedStrategy;
+  const strategyName = (state.parseStrategies || []).find(x => x.id === strategy)?.name || strategy;
   state.parsing = true;
   state.parsingTaskId = taskId;
-  renderTaskList();
-  startParseTimer();
   updateParseControls();
   try {
     const queued = await api(`/api/tasks/${taskId}/runs`, {
@@ -726,28 +739,15 @@ async function startParse() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ strategy, config: {} }),
     });
-    const run = await waitForRun(queued.id, (r) => {
-      const hint = $('#parseHint');
-      if (hint) {
-        hint.textContent = r.status === 'queued'
-          ? `后台排队中… 运行 #${r.id}`
-          : `后台解析中… 运行 #${r.id} · ${r.worker_id || 'worker'}`;
-      }
-    });
-    if (run.status === 'success') {
-      toast(`解析完成：${run.question_count} 题，耗时 ${fmtMs(run.duration_ms)}，成本 ${fmtCost(run.cost_cny)}`);
-    } else {
-      toast(`解析失败：${run.error || '未知错误'}`, true);
-    }
     closeModal('#parseModal');
+    toast(`已提交后台解析：运行 #${queued.id}（${strategyName}）`);
+    if (state.view === 'tasks') await loadTasks();
   } catch (e) {
     toast(`解析请求失败: ${e.message}`, true);
   } finally {
-    stopParseTimer();
     state.parsing = false;
     state.parsingTaskId = null;
     updateParseControls();
-    await loadTasks();
   }
 }
 
@@ -777,57 +777,31 @@ async function startCollectionParse() {
   state.parsing = true;
   state.parsingCollectionId = cid;
   state.collectionProgressText = '';
-  startParseTimer();
   renderCollectionList();
   updateParseControls();
-  let ok = 0, fail = 0, totalCost = 0, totalDuration = 0;
+  let queuedCount = 0;
+  let fail = 0;
   let lastErr = '';
-  const queuedRuns = [];
   try {
     // Submit all runs quickly; execution is performed asynchronously by workers.
     for (let i = 0; i < tasks.length; i++) {
       const t = tasks[i];
-      state.parsingTaskId = t.id;
       state.collectionProgressText = `正在提交后台任务 ${i + 1}/${tasks.length}：${t.name}`;
       const nameEl = $('#parseTaskName');
       if (nameEl) nameEl.textContent = `${cname}（${i + 1}/${tasks.length}）`;
-      updateParseTimer();
       try {
-        const run = await api(`/api/tasks/${t.id}/runs`, {
+        await api(`/api/tasks/${t.id}/runs`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ strategy, config: {} }),
         });
-        queuedRuns.push({ task: t, runId: run.id, taskName: t.name });
+        queuedCount++;
       } catch (e) {
         fail++;
         lastErr = e.message;
       }
     }
-
-    const pending = new Map(queuedRuns.map(x => [x.runId, x]));
-    const total = queuedRuns.length;
-    while (pending.size > 0) {
-      const ids = [...pending.keys()].join(',');
-      const runs = await api(`/api/runs/batch?ids=${ids}`);
-      for (const run of runs) {
-        if (run.status === 'success' || run.status === 'failed') {
-          pending.delete(run.id);
-          totalCost += Number(run.cost_cny || 0);
-          totalDuration += Number(run.duration_ms || 0);
-          if (run.status === 'success') ok++;
-          else { fail++; lastErr = run.error || '未知错误'; }
-        }
-      }
-      const done = total - pending.size;
-      state.collectionProgressText = `后台切题中：${done}/${total} 已结束，${pending.size} 排队/运行中`;
-      const nameEl = $('#parseTaskName');
-      if (nameEl) nameEl.textContent = `${cname}（${done}/${total}）`;
-      updateParseTimer();
-      if (pending.size > 0) await sleep(1000);
-    }
   } finally {
-    stopParseTimer();
     state.parsing = false;
     state.parsingTaskId = null;
     state.parsingCollectionId = null;
@@ -837,8 +811,11 @@ async function startCollectionParse() {
     await loadCollections();
     if (state.currentCollection && state.currentCollection.id === cid) await loadTasks();
   }
-  const summary = `一键切题完成：成功 ${ok} / ${tasks.length}${fail ? `，失败 ${fail}（${lastErr}）` : ''}；累计耗时 ${fmtMs(totalDuration)}，累计成本 ${fmtCost(totalCost)}`;
-  toast(summary, fail > 0 && ok === 0);
+  if (queuedCount > 0) {
+    toast(`已提交 ${queuedCount} 个后台任务${fail ? `，失败 ${fail}（${lastErr}）` : ''}，可继续提交其他任务`);
+  } else {
+    toast(`提交失败：${lastErr || '未知错误'}`, true);
+  }
 }
 
 /* ---------- result modal: latest run by default, history switchable ---------- */
