@@ -25,6 +25,7 @@ const state = {
   selectedQuestionId: null,
   questionSearch: '',
   showAllBoxes: false,
+  pageGallery: null,
   uploadFiles: [],
   batchFiles: [],
   pendingDeleteTaskId: null,
@@ -1152,6 +1153,87 @@ function renderViewer() {
     </div>`;
 }
 
+/* ---------- full-page gallery: original pages / annotated pages ---------- */
+function galleryBoxHtml(frag, label) {
+  const b = frag.bbox_norm || [];
+  if (b.length !== 4) return '';
+  const x0 = Math.max(0, Math.min(1, Number(b[0])));
+  const y0 = Math.max(0, Math.min(1, Number(b[1])));
+  const x1 = Math.max(0, Math.min(1, Number(b[2])));
+  const y1 = Math.max(0, Math.min(1, Number(b[3])));
+  if (x1 <= x0 || y1 <= y0) return '';
+  return `<div class="gallery-box" style="left:${x0 * 100}%;top:${y0 * 100}%;width:${(x1 - x0) * 100}%;height:${(y1 - y0) * 100}%">
+    <span class="gallery-box-label">${escapeHtml(label)}</span>
+  </div>`;
+}
+
+function openPageGallery(withBoxes) {
+  const detail = state.resultDetail;
+  const pages = ((detail && detail.pages) || []).slice()
+    .sort((a, b) => Number(a.page_order) - Number(b.page_order));
+  if (!pages.length) { toast('当前任务没有可查看的原页图片', true); return; }
+  state.pageGallery = { pages, withBoxes: !!withBoxes, index: 0 };
+  renderPageGallery();
+}
+
+function closePageGallery() {
+  state.pageGallery = null;
+  const el = $('#pageGallery');
+  if (el) el.remove();
+}
+
+function stepPageGallery(delta) {
+  const g = state.pageGallery;
+  if (!g) return;
+  const next = g.index + delta;
+  if (next < 0 || next >= g.pages.length) return;
+  g.index = next;
+  renderPageGallery();
+}
+
+function renderPageGallery() {
+  const g = state.pageGallery;
+  if (!g) return;
+  let root = $('#pageGallery');
+  if (root) root.remove();
+  const page = g.pages[g.index];
+  const pageNo = Number(page.page_order);
+  let boxes = '';
+  if (g.withBoxes) {
+    for (const q of (state.activeRun && state.activeRun.questions) || []) {
+      for (const frag of (q.fragments || [])) {
+        if (Number(frag.page) !== pageNo) continue;
+        boxes += galleryBoxHtml(frag, `Q${q.question_no || q.sort_order}`);
+      }
+    }
+  }
+  const boxCount = (boxes.match(/class="gallery-box"/g) || []).length;
+  root = document.createElement('div');
+  root.id = 'pageGallery';
+  root.className = 'page-gallery';
+  root.innerHTML = `
+    <div class="page-gallery-bar">
+      <div class="page-gallery-title">
+        ${g.withBoxes ? '识别结果标注' : '原图'}
+        <span class="page-gallery-meta">第 ${escapeHtml(pageNo)} 页 · ${g.index + 1} / ${g.pages.length}${g.withBoxes ? ` · 本页 ${boxCount} 个识别框` : ''}</span>
+      </div>
+      <button type="button" class="page-gallery-close" onclick="closePageGallery()" title="关闭">✕</button>
+    </div>
+    <div class="page-gallery-stage">
+      <button type="button" class="page-gallery-nav" onclick="stepPageGallery(-1)" ${g.index <= 0 ? 'disabled' : ''} title="上一张">‹</button>
+      <div class="page-gallery-canvas">
+        <div class="page-gallery-overlay-wrap">
+          <img src="${escapeHtml(page.preview_url)}" alt="第 ${escapeHtml(pageNo)} 页原图" />
+          ${boxes}
+        </div>
+      </div>
+      <button type="button" class="page-gallery-nav" onclick="stepPageGallery(1)" ${g.index >= g.pages.length - 1 ? 'disabled' : ''} title="下一张">›</button>
+    </div>
+    <div class="page-gallery-hint">← / → 切换图片 · Esc 关闭</div>`;
+  root.onclick = (e) => { if (e.target === root) closePageGallery(); };
+  document.body.appendChild(root);
+}
+
 /* ---------- upload (one task: multiple ordered files) ---------- */
 const UPLOAD_PICKER_ID = 'jsxst-upload-files';
 const UPLOAD_PICKER_TYPES = [
@@ -1468,6 +1550,11 @@ document.addEventListener('DOMContentLoaded', () => {
   $('#showAllBoxes').onchange = (e) => { state.showAllBoxes = e.target.checked; renderViewer(); };
 
   document.addEventListener('keydown', (e) => {
+    if (state.pageGallery) {
+      if (e.key === 'Escape') { e.preventDefault(); closePageGallery(); return; }
+      if (e.key === 'ArrowLeft') { e.preventDefault(); stepPageGallery(-1); return; }
+      if (e.key === 'ArrowRight') { e.preventDefault(); stepPageGallery(1); return; }
+    }
     if (e.key === 'Escape') {
       ['#uploadModal', '#batchUploadModal', '#paperModal', '#parseModal', '#resultModal', '#confirmModal', '#pricingModal', '#collectionModal']
         .forEach(closeModal);

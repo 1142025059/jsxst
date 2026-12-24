@@ -259,6 +259,8 @@
               <span id="questionCountBadge" class="badge"></span>
             </div>
             <div class="question-toolbar-actions">
+              <button type="button" class="btn btn-ghost btn-sm" onclick="openPageGallery(false)" title="查看任务原页图片">查看原图</button>
+              <button type="button" class="btn btn-ghost btn-sm" onclick="openPageGallery(true)" title="查看原页图片并叠加识别结果红框">查看标注图</button>
               <input id="questionSearch" class="question-search" type="search" placeholder="搜索题号或题干…" oninput="filterQuestions(this.value)" />
               <label class="checkbox-label">
                 <input type="checkbox" id="showAllBoxes" />
@@ -307,6 +309,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261224f"></script>
+  <script src="/static/app.js?v=20261224g"></script>
 </body>
 </html>
