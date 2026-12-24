@@ -369,6 +369,8 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
                 lab, stats, owners = ctx.owners()
                 kept_boxes = [[by_id[k]["x0"], by_id[k]["y0"], by_id[k]["x1"], by_id[k]["y1"]]
                               for k in kept_eff if k in by_id and by_id[k]["page"] == pi]
+                removed_boxes = [by_id[k] for k in removed
+                                 if k in by_id and by_id[k]["page"] == pi]
                 rem_comps = []
                 for comp_id, ow in owners.items():
                     if ow in removed:
@@ -379,6 +381,28 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
                         if pe._tiny_component_near_kept(ctx, cb, kept_boxes):
                             continue
                         rem_comps.append(comp_id)
+                # OCR can miss one glyph of a removed neighbour line (e.g. one answer
+                # bracket while its partner is a removed figure block).  Erase tiny
+                # unowned components sitting on a removed neighbour's y-band, but
+                # keep anything protected near/inside kept blocks.
+                for comp_id, ow in owners.items():
+                    if ow is not None:
+                        continue
+                    x, y, w, h, _a = [int(v) for v in stats[comp_id]]
+                    cb = [x, y, x + w, y + h]
+                    if not pe._intersects_frag(cb, [f["bbox"]]):
+                        continue
+                    if w > 0.8 * ctx.font or h > 1.2 * ctx.font:
+                        continue
+                    if any(cb[0] < kb[2] and cb[2] > kb[0] and cb[1] < kb[3] and cb[3] > kb[1]
+                           for kb in kept_boxes):
+                        continue
+                    if pe._tiny_component_near_kept(ctx, cb, kept_boxes):
+                        continue
+                    if not any(cb[1] < rb["y1"] + 1 and cb[3] > rb["y0"] - 1
+                               for rb in removed_boxes):
+                        continue
+                    rem_comps.append(comp_id)
                 if rem_comps:
                     raw_bad = np.isin(lab, rem_comps)
                     bad_mask = cv2.dilate(raw_bad.astype(np.uint8),
@@ -386,6 +410,24 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
                     bad_mask &= ~((ctx.ink > 0) & ~raw_bad)
                     bad_mask &= pe.frag_range_mask([f["bbox"]], ctx.H, ctx.W)
                     cleaned_pages[pi][bad_mask] = 255
+                # Removed neighbour text on a disjoint y-band: clear the whole band
+                # inside this fragment as well, including light anti-aliased ink
+                # not covered by dark connected components.
+                for rb in removed_boxes:
+                    if rb.get("kind") != "text":
+                        continue
+                    by0, by1 = rb["y0"] - 2, rb["y1"] + 2
+                    if any(kb[1] < by1 and kb[3] > by0 for kb in kept_boxes):
+                        continue
+                    yr0, yr1 = max(f["bbox"][1], by0), min(f["bbox"][3], by1)
+                    if yr1 <= yr0:
+                        continue
+                    band_mask = pe.frag_range_mask(
+                        [[f["bbox"][0], yr0, f["bbox"][2], yr1]], ctx.H, ctx.W)
+                    for kb in kept_boxes:
+                        band_mask[max(0, kb[1] - 2):kb[3] + 2,
+                                  max(0, kb[0] - 2):kb[2] + 2] = False
+                    cleaned_pages[pi][band_mask] = 255
         pages_im = [Image.fromarray(cleaned_pages[pi]).convert("RGB") if pi in cleaned_pages
                     else Image.fromarray(base_imgs[pi]).convert("RGB")
                     for pi in range(1, len(images) + 1)]
