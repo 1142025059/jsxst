@@ -1,7 +1,7 @@
 # jsxst · OCR + 规则试卷切题项目
 
 > 面向题目入库的切题模块：输入试卷图片列表（一个 Task = 一份试卷），输出每道题的碎片坐标 `{page, column, bbox}`。
-> 当前阶段：**电子试卷切题原型**（本地 RapidOCR + 规则，无 LLM 调用）；已新增 `service/` 轻量工作台（FastAPI + SQLite + 静态前端，支持腾讯云异步切题与工作流两种策略）；尚未做真实拍摄场景。
+> 当前阶段：**电子试卷切题原型**（本地 RapidOCR + 规则，无 LLM 调用）；已新增 `service/` 工作台（异步 FastAPI + 队列 + Worker + SQLite/本地存储，支持腾讯云异步切题与工作流两种策略，预留生产适配器接口）；尚未做真实拍摄场景。
 
 - 最后更新：2026-12-22
 - 项目根：`project/jsxst/`（自包含：`.venv/`、`data/a1_ocr/` 均在本目录内）
@@ -65,7 +65,7 @@
 | 数据集来源、筛选、划分、目录约定 | [datasets/README.md](datasets/README.md) | V1 / electronic_v2、去重证据、后续 Test-B/C |
 | 脚本/冻结算法怎么跑 | [scripts/README.md](scripts/README.md) | 各版本入口与运行命令 |
 | 数据目录结构与文件含义 | [data/README.md](data/README.md) | predictions / comparison / bad_cases / crops … |
-| 后端服务与接口 | [service/README.md](service/README.md) | FastAPI + SQLite + 静态前端工作台（上传/排序/策略解析/成本统计/框选查看） |
+| 后端服务与接口 | [service/README.md](service/README.md) | 异步 FastAPI + 队列 + Worker 工作台（上传/排序/策略解析/成本统计/框选查看） |
 | 给 Agent 的硬约束与工作流 | [AGENTS.md](AGENTS.md) | 必须先读的规则、路由、检查清单，**面向 AI 代理** |
 
 > 上级工作区还有一份 `AGENTS.md`，管的是简历与求职约束，和本项目文档并行，不要混用。
@@ -93,7 +93,7 @@ project/jsxst/
 │   ├── RND_PROCESS.md       # 研发过程
 │   ├── bad_cases/README.md  # Bad Case 类型库
 │   ├── A1-02 … A1-08/       # report.md / index.html / review_*.html
-└── service/             # FastAPI + SQLite + 静态前端工作台（app/、requirements.txt、README.md）
+└── service/             # 异步 FastAPI + 队列 + Worker 工作台（app/、requirements.txt、README.md）
 ```
 
 ## 算法一句话

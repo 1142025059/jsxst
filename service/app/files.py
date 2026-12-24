@@ -8,6 +8,7 @@ from pathlib import Path
 import fitz  # PyMuPDF
 from PIL import Image, ImageOps
 
+from .blob_storage import get_blob_storage
 from .config import DATA_DIR, UPLOAD_DIR
 from .db import dumps, loads, now_iso
 
@@ -26,7 +27,7 @@ def safe_filename(name: str) -> str:
 def media_url(relative_path: str | None) -> str | None:
     if not relative_path:
         return None
-    return "/media/" + relative_path.replace("\\", "/").lstrip("/")
+    return get_blob_storage().public_url(relative_path)
 
 
 def _rgb_image(im: Image.Image) -> Image.Image:
@@ -69,7 +70,7 @@ def _pdf_to_previews(src: Path, page_dest_dir: Path, start_index: int) -> list[d
             im.save(dst, "JPEG", quality=88, optimize=True)
             out.append({
                 "file_page_index": local_idx,
-                "preview_path": str(dst.relative_to(DATA_DIR)).replace("\\", "/"),
+                "preview_name": dst.name,
                 "width": im.width,
                 "height": im.height,
             })
@@ -86,16 +87,20 @@ def ingest_uploaded_file(task_id: int, filename: str, content: bytes, mime_type:
     if len(content) == 0:
         raise ValueError(f"空文件: {filename}")
 
-    task_dir = UPLOAD_DIR / f"task_{task_id}"
-    files_dir = task_dir / "files"
-    pages_dir = task_dir / "pages"
+    storage = get_blob_storage()
+    task_key_prefix = f"uploads/task_{task_id}"
+    files_key_prefix = f"{task_key_prefix}/files"
+    pages_key_prefix = f"{task_key_prefix}/pages"
+    files_dir = storage.local_path(files_key_prefix)
+    pages_dir = storage.local_path(pages_key_prefix)
     files_dir.mkdir(parents=True, exist_ok=True)
     pages_dir.mkdir(parents=True, exist_ok=True)
 
     safe = safe_filename(filename)
     stored_name = f"f{sort_order:03d}_{safe}"
-    stored_path = files_dir / stored_name
-    stored_path.write_bytes(content)
+    stored_key = f"{files_key_prefix}/{stored_name}"
+    storage.save_bytes(stored_key, content)
+    stored_path = storage.local_path(stored_key)
 
     kind = "pdf" if ext in PDF_EXTENSIONS else "image"
     pages: list[dict] = []
@@ -106,15 +111,17 @@ def ingest_uploaded_file(task_id: int, filename: str, content: bytes, mime_type:
         w, h = _image_to_preview(stored_path, dst)
         pages.append({
             "file_page_index": 1,
-            "preview_path": str(dst.relative_to(DATA_DIR)).replace("\\", "/"),
+            "preview_name": dst.name,
             "width": w,
             "height": h,
         })
+    for p in pages:
+        p["preview_path"] = f"{pages_key_prefix}/{p.pop('preview_name')}"
 
     return {
         "filename": safe,
         "stored_name": stored_name,
-        "stored_path": str(stored_path.relative_to(DATA_DIR)).replace("\\", "/"),
+        "stored_path": stored_key,
         "mime_type": mime_type or "",
         "size_bytes": len(content),
         "sort_order": sort_order,

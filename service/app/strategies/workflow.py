@@ -97,7 +97,7 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
 
     names: list[str] = []
     for idx, row in enumerate(page_rows, 1):
-        src = DATA_DIR / row["preview_path"]
+        src = Path(row.get("local_preview_path") or (DATA_DIR / row["preview_path"]))
         name = f"page{idx:04d}.jpg"
         shutil.copyfile(src, input_dir / name)
         names.append(name)

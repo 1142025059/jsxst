@@ -1,13 +1,15 @@
-"""Run orchestration: execute a parsing strategy, persist usage/questions/crops."""
+"""Parsing run execution and persistence for background workers."""
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Any
 
+from .blob_storage import get_blob_storage
 from .config import DATA_DIR, RUN_DIR, STRATEGIES
-from .db import db, dumps, loads, now_iso, row_to_dict
+from .db import db, dumps, loads, now_iso
 from .files import crop_image_from_pages, get_page_previews, media_url
-from .strategies.common import StrategyError, StrategyResult, make_usage
+from .strategies.common import StrategyError, StrategyResult
 from .strategies.tencent import run_tencent_async
 from .strategies.workflow import run_workflow
 
@@ -34,41 +36,33 @@ def _summarize_usage(usage: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def create_pending_run(task_id: int, strategy: str, config: dict[str, Any] | None) -> int:
-    if strategy not in STRATEGIES:
-        raise ValueError(f"未知解析策略: {strategy}")
+def process_run(run_id: int) -> None:
+    """Execute one already-claimed run and persist its outcome."""
     with db() as conn:
-        task = conn.execute("SELECT id FROM tasks WHERE id=?", (task_id,)).fetchone()
-        if not task:
-            raise ValueError("任务不存在")
-        page_count = conn.execute("SELECT COUNT(*) AS n FROM task_pages WHERE task_id=?", (task_id,)).fetchone()["n"]
-        if page_count == 0:
-            raise ValueError("任务没有可解析的页面/文件")
-        cur = conn.execute(
-            """INSERT INTO parsing_runs (task_id, strategy, strategy_label, status, started_at,
-               config_json, total_pages, usage_json)
-               VALUES (?, ?, ?, 'running', ?, ?, ?, '[]')""",
-            (task_id, strategy, STRATEGIES[strategy]["name"], now_iso(), dumps(config or {}), page_count),
-        )
-        return int(cur.lastrowid)
+        row = conn.execute("SELECT * FROM parsing_runs WHERE id=?", (run_id,)).fetchone()
+        if not row:
+            return
+        task_id = int(row["task_id"])
+        strategy = str(row["strategy"])
+        config = loads(row["config_json"], {}) or {}
+        page_rows = get_page_previews(conn, task_id)
 
+    store = get_blob_storage()
+    for p in page_rows:
+        p["local_preview_path"] = str(store.local_path(p["preview_path"]))
 
-def execute_run(task_id: int, strategy: str, config: dict[str, Any] | None = None) -> int:
-    run_id = create_pending_run(task_id, strategy, config)
     run_dir = RUN_DIR / f"run_{run_id}"
     run_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
-    with db() as conn:
-        page_rows = get_page_previews(conn, task_id)
 
     result: StrategyResult | None = None
     error: str | None = None
     usage_records: list[dict[str, Any]] = []
     try:
         if strategy == "tencent_async":
-            result = run_tencent_async(page_rows, run_dir, config or {})
+            result = run_tencent_async(page_rows, run_dir, config)
         elif strategy == "workflow_7bad":
-            result = run_workflow(page_rows, run_dir, config or {})
+            result = run_workflow(page_rows, run_dir, config)
         else:
             raise StrategyError(f"未知解析策略: {strategy}")
         usage_records = result.usage
@@ -85,7 +79,7 @@ def execute_run(task_id: int, strategy: str, config: dict[str, Any] | None = Non
 
     if result is not None:
         # generate one stacked crop per question from original ordered page previews
-        page_preview_paths = {int(p["page_order"]): DATA_DIR / p["preview_path"] for p in page_rows}
+        page_preview_paths = {int(p["page_order"]): Path(p["local_preview_path"]) for p in page_rows}
         crops_dir = run_dir / "crops"
         crops_dir.mkdir(parents=True, exist_ok=True)
         for q in result.questions:
@@ -142,13 +136,12 @@ def execute_run(task_id: int, strategy: str, config: dict[str, Any] | None = Non
                    cost_cny=?, cost_usd=?, question_count=0,
                    usage_json=?, result_json='{}' WHERE id=?""",
                 (
-                    finished_at, duration_ms, error[:4000],
+                    finished_at, duration_ms, (error or "unknown error")[:4000],
                     totals["api_calls"], totals["llm_calls"], totals["other_calls"],
                     totals["total_tokens"], totals["prompt_tokens"], totals["completion_tokens"],
                     totals["cost_cny"], totals["cost_usd"], dumps(usage_records), run_id,
                 ),
             )
-    return run_id
 
 
 def run_summary(row: dict[str, Any]) -> dict[str, Any]:
@@ -158,8 +151,12 @@ def run_summary(row: dict[str, Any]) -> dict[str, Any]:
         "strategy": row["strategy"],
         "strategy_label": row["strategy_label"] or (STRATEGIES.get(row["strategy"], {}) or {}).get("name", row["strategy"]),
         "status": row["status"],
+        "queued_at": row.get("queued_at") if isinstance(row, dict) else row["queued_at"],
         "started_at": row["started_at"],
         "finished_at": row["finished_at"],
+        "heartbeat_at": row["heartbeat_at"] if "heartbeat_at" in row.keys() else None,
+        "worker_id": row["worker_id"] if "worker_id" in row.keys() else None,
+        "attempt": row["attempt"] if "attempt" in row.keys() else 0,
         "duration_ms": row["duration_ms"],
         "error": row["error"],
         "api_calls": row["api_calls"],

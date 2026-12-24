@@ -73,7 +73,7 @@ function fmtTime(iso) {
   } catch { return iso; }
 }
 function statusLabel(status) {
-  return status === 'success' ? '成功' : status === 'failed' ? '失败' : status === 'running' ? '运行中' : (status || '—');
+  return status === 'success' ? '成功' : status === 'failed' ? '失败' : status === 'running' ? '运行中' : status === 'queued' ? '排队中' : (status || '—');
 }
 function statusPill(status) {
   return `<span class="status-pill status-${escapeHtml(status || '')}">${escapeHtml(statusLabel(status))}</span>`;
@@ -606,8 +606,8 @@ function updateParseTimer() {
   const hint = $('#parseHint');
   if (hint) {
     hint.textContent = state.parseMode === 'collection'
-      ? (state.collectionProgressText || '正在依次解析集合内任务，请保持页面打开…')
-      : '正在调用策略解析任务，请保持页面打开…';
+      ? (state.collectionProgressText || '任务已提交后台队列，正在等待 Worker 处理…')
+      : '任务已提交后台队列，正在等待 Worker 处理…';
   }
   const timerEl = $('#parseElapsed');
   if (timerEl) {
@@ -662,6 +662,19 @@ function updateParseControls() {
   }
 }
 
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function waitForRun(runId, onUpdate) {
+  while (true) {
+    const run = await api(`/api/runs/${runId}`);
+    if (onUpdate) onUpdate(run);
+    if (run.status === 'success' || run.status === 'failed') return run;
+    await sleep(1000);
+  }
+}
+
 async function startParse() {
   if (state.parsing || !state.selectedStrategy) return;
   if (state.parseMode === 'collection') {
@@ -677,10 +690,18 @@ async function startParse() {
   startParseTimer();
   updateParseControls();
   try {
-    const run = await api(`/api/tasks/${taskId}/runs`, {
+    const queued = await api(`/api/tasks/${taskId}/runs`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ strategy, config: {} }),
+    });
+    const run = await waitForRun(queued.id, (r) => {
+      const hint = $('#parseHint');
+      if (hint) {
+        hint.textContent = r.status === 'queued'
+          ? `后台排队中… 运行 #${r.id}`
+          : `后台解析中… 运行 #${r.id} · ${r.worker_id || 'worker'}`;
+      }
     });
     if (run.status === 'success') {
       toast(`解析完成：${run.question_count} 题，耗时 ${fmtMs(run.duration_ms)}，成本 ${fmtCost(run.cost_cny)}`);
@@ -730,11 +751,13 @@ async function startCollectionParse() {
   updateParseControls();
   let ok = 0, fail = 0, totalCost = 0, totalDuration = 0;
   let lastErr = '';
+  const queuedRuns = [];
   try {
+    // Submit all runs quickly; execution is performed asynchronously by workers.
     for (let i = 0; i < tasks.length; i++) {
       const t = tasks[i];
       state.parsingTaskId = t.id;
-      state.collectionProgressText = `正在一键切题 ${i + 1}/${tasks.length}：${t.name}`;
+      state.collectionProgressText = `正在提交后台任务 ${i + 1}/${tasks.length}：${t.name}`;
       const nameEl = $('#parseTaskName');
       if (nameEl) nameEl.textContent = `${cname}（${i + 1}/${tasks.length}）`;
       updateParseTimer();
@@ -744,14 +767,33 @@ async function startCollectionParse() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ strategy, config: {} }),
         });
-        totalCost += Number(run.cost_cny || 0);
-        totalDuration += Number(run.duration_ms || 0);
-        if (run.status === 'success') ok++;
-        else { fail++; lastErr = run.error || '未知错误'; }
+        queuedRuns.push({ task: t, runId: run.id, taskName: t.name });
       } catch (e) {
         fail++;
         lastErr = e.message;
       }
+    }
+
+    const pending = new Map(queuedRuns.map(x => [x.runId, x]));
+    const total = queuedRuns.length;
+    while (pending.size > 0) {
+      const ids = [...pending.keys()].join(',');
+      const runs = await api(`/api/runs/batch?ids=${ids}`);
+      for (const run of runs) {
+        if (run.status === 'success' || run.status === 'failed') {
+          pending.delete(run.id);
+          totalCost += Number(run.cost_cny || 0);
+          totalDuration += Number(run.duration_ms || 0);
+          if (run.status === 'success') ok++;
+          else { fail++; lastErr = run.error || '未知错误'; }
+        }
+      }
+      const done = total - pending.size;
+      state.collectionProgressText = `后台切题中：${done}/${total} 已结束，${pending.size} 排队/运行中`;
+      const nameEl = $('#parseTaskName');
+      if (nameEl) nameEl.textContent = `${cname}（${done}/${total}）`;
+      updateParseTimer();
+      if (pending.size > 0) await sleep(1000);
     }
   } finally {
     stopParseTimer();
@@ -804,7 +846,7 @@ function renderResultHistory() {
   const sel = $('#resultRunSelect');
   if (!d || !d.runs) { sel.innerHTML = ''; return; }
   sel.innerHTML = d.runs.map((r, idx) => `
-    <option value="${r.id}">${idx === 0 ? '最新 · ' : ''}#${r.id} · ${escapeHtml(fmtTime(r.started_at))} · ${escapeHtml(r.strategy_label || r.strategy)} · ${escapeHtml(statusLabel(r.status))} · ${r.question_count} 题</option>`).join('');
+    <option value="${r.id}">${idx === 0 ? '最新 · ' : ''}#${r.id} · ${escapeHtml(fmtTime(r.started_at || r.queued_at))} · ${escapeHtml(r.strategy_label || r.strategy)} · ${escapeHtml(statusLabel(r.status))} · ${r.question_count} 题</option>`).join('');
   if (state.activeRunId) sel.value = String(state.activeRunId);
 }
 

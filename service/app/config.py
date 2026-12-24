@@ -13,6 +13,19 @@ UPLOAD_DIR = DATA_DIR / "uploads"
 RUN_DIR = DATA_DIR / "runs"
 FRONTEND_DIR = SERVICE_DIR / "app" / "static"
 
+# Runtime/deployment profile. Local defaults require no external middleware;
+# production deployments can swap adapters behind the same interfaces.
+APP_PROFILE = os.environ.get("JSXST_PROFILE", "local").strip().lower() or "local"
+BLOB_BACKEND = os.environ.get("JSXST_BLOB_BACKEND", "local").strip().lower() or "local"
+QUEUE_BACKEND = os.environ.get("JSXST_QUEUE_BACKEND", "sqlite").strip().lower() or "sqlite"
+DB_BACKEND = os.environ.get("JSXST_DB_BACKEND", "sqlite").strip().lower() or "sqlite"
+
+# Worker loop / lease settings.
+WORKER_POLL_SECONDS = max(0.2, float(os.environ.get("JSXST_WORKER_POLL_SECONDS", "1.0")))
+WORKER_HEARTBEAT_SECONDS = max(1.0, float(os.environ.get("JSXST_WORKER_HEARTBEAT_SECONDS", "10.0")))
+WORKER_STALE_SECONDS = max(30.0, float(os.environ.get("JSXST_WORKER_STALE_SECONDS", "900.0")))
+WORKER_MAX_ATTEMPTS = max(1, int(os.environ.get("JSXST_WORKER_MAX_ATTEMPTS", "3")))
+
 # ---------- pricing (public list prices, used for unified cost reporting) ----------
 TENCENT_PRICE_PER_PAGE_CNY = 0.24  # Tencent Cloud OCR question split, postpaid list price
 QWEN_INPUT_PER_M_CNY = 0.5  # qwen3.5-ocr estimate used in A1-15

@@ -1,29 +1,78 @@
-# service · 试卷切题工作台（FastAPI + SQLite + 静态前端）
+# service · 试卷切题工作台（异步 API + 队列 + Worker + 静态前端）
 
 > 总入口见 [`../README.md`](../README.md)。本目录提供一个可直接运行的轻量前端/后端服务：上传试卷任务、按顺序管理多文件、选择策略解析题目、查看定位框与裁剪图，并统计每次解析的耗时、外部调用次数与预估成本。
 
 ## 快捷启动（桌面一键打开）
 
-项目根目录提供与 notebook 类似的启动方式：
+项目根目录提供启动方式：
 
 - `launch.vbs`：后台静默执行 `dev.bat start`，等待 `http://127.0.0.1:8001/api/health` 就绪后，用默认浏览器打开页面。
-- `dev.ps1 start|stop|status|restart`：管理本项目的 uvicorn 进程（仅匹配 `--port 8001`，不会影响 notebook 的 8000 服务），日志在 `service/data/uvicorn.log` / `uvicorn.err.log`。
+- `dev.ps1 start|stop|status|restart`：管理本项目的 **API 进程**（uvicorn，`--port 8001`）和 **Worker 进程**（`python -m app.worker`），不会影响 notebook 的 8000 服务；日志在 `service/data/uvicorn*.log` / `worker*.log`。
 - `dev.bat`：双击/命令行入口，转发到 `dev.ps1`。
 - 桌面快捷方式：目标为 `wscript.exe "<项目根>\launch.vbs"`，图标使用 `service/app/static/favicon.ico`。
 
 ## 快速启动
 
+本地最省事的方式：
+
 ```powershell
-# 在 project/jsxst 目录下
+.\dev.ps1 start
+```
+
+也可以分开启动两个进程：
+
+```powershell
+# 终端 1：API
 .\.venv\Scripts\python.exe -m uvicorn app.main:app `
   --app-dir service --host 127.0.0.1 --port 8001
+
+# 终端 2：Worker（在 service 目录下）
+cd service
+..\.venv\Scripts\python.exe -m app.worker
 ```
 
 打开 <http://127.0.0.1:8001>。
 
 - 依赖见 [`requirements.txt`](requirements.txt)。
 - 首次启动自动创建 `service/data/jsxst.db`、`service/data/uploads/`、`service/data/runs/`；这些运行时数据已被 `.gitignore` 忽略，不会提交。
-- 也支持环境变量覆盖数据目录：`JSXST_DATA_DIR`、`JSXST_DB_PATH`。
+- 支持环境变量覆盖：`JSXST_DATA_DIR`、`JSXST_DB_PATH`，以及下文的 profile/backend/worker 配置。
+
+## 服务端架构与部署
+
+```text
+浏览器
+  ↓
+FastAPI 异步 API（无状态；POST /runs 返回 202 + run_id）
+  ├─ TaskRepository 接口 → 本地 SQLite / 未来 PostgreSQL
+  ├─ BlobStorage 接口    → 本地 service/data / 未来 OSS/S3
+  ├─ JobQueue 接口       → 本地 parsing_runs(status=queued) / 未来 Redis/Celery/Arq
+  └─ RateLimiter 接口    → 仅预留架构位置，当前不启用
+                    ↓
+Worker 进程（python -m app.worker）
+  ├─ 原子认领 queued run，写 running / heartbeat
+  ├─ 执行 tencent_async / workflow_7bad
+  └─ 写回 success/failed、题目结果和裁图
+```
+
+- **API 不在请求线程内执行解析**：`POST /api/tasks/{id}/runs` 只入队并返回 `202`，前端轮询 `GET /api/runs/{run_id}` 或 `/api/runs/batch?ids=...`。
+- **Worker 是独立进程**：本地由 `dev.ps1` 启动一个；线上可水平扩多个 Worker 实例，队列原子认领避免重复执行。
+- **可替换的本地/生产适配器**：本地默认 `profile=local`、`db=sqlite`、`queue=sqlite`、`blob=local`，不需要任何中间件；未来部署只需替换对应实现并设置环境变量。
+- **故障恢复**：Worker 定期写 `heartbeat_at`，服务启动/轮询时回收超时租约（超过 `JSXST_WORKER_STALE_SECONDS`），按 `JSXST_WORKER_MAX_ATTEMPTS` 重试或失败。
+- **限流**：当前未实现；线上部署前的推荐位置是队列并发度、策略供应商配额和租户配额，不阻塞当前 API 主流程。
+
+可用环境变量：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `JSXST_PROFILE` | `local` | 运行环境标识：`local` / 未来 `production` |
+| `JSXST_DB_BACKEND` | `sqlite` | 数据库适配器：本地 `sqlite`，未来 PostgreSQL |
+| `JSXST_QUEUE_BACKEND` | `sqlite` | 队列适配器：本地 `sqlite`（DB 队列），未来 Redis/Celery/Arq |
+| `JSXST_BLOB_BACKEND` | `local` | 对象存储适配器：本地 `local`，未来 OSS/COS/S3 |
+| `JSXST_WORKER_POLL_SECONDS` | `1.0` | Worker 空闲轮询间隔 |
+| `JSXST_WORKER_HEARTBEAT_SECONDS` | `10.0` | Worker 心跳间隔 |
+| `JSXST_WORKER_STALE_SECONDS` | `900.0` | 超时租约回收阈值 |
+| `JSXST_WORKER_MAX_ATTEMPTS` | `3` | 同一 run 最大尝试次数 |
+| `JSXST_WORKER_ID` | 主机名-PID | 可选固定 Worker 标识 |
 
 ## 必需的 API 凭据（仅通过环境变量提供，不写入仓库/日志/数据库）
 
@@ -48,12 +97,16 @@
    - `workflow_7bad`：A1-67 + A1-68 切题工作流（当前同步版本）。
      - `qwen3.5-ocr` 全页行级 OCR → 不分栏候选块与伪图示过滤 → `deepseek-flash` thinking 语义分组（候选表不含栏号）→ 空间聚类片段 + 规则扩框 + `deepseek-flash` 全块 VLM 清洗 → 全局重复墨迹校验与擦除（A1-68，保守保护，无参考标注）；
      - 每次运行使用独立工作目录 `service/data/runs/run_<id>/workflow`，不会覆盖历史结果；重复墨迹清理后的裁图写入 `clean/crops/predicted_dup/`，并保留 `clean/crops/predicted/` 原图与 `clean/dup_check/decisions.json`。
+3. **异步运行**
+   - `POST /api/tasks/{id}/runs` 创建 `queued` 状态的 `parsing_runs` 记录并立即返回 `202`；
+   - Worker 原子认领后写 `running`，执行策略后写 `success/failed`，前端轮询状态并展示结果；
+   - 同一 Task 不同策略、不同 Task 都能独立排队；Worker 可多实例水平扩展。
 3. **统计与成本**
    - 记录每次解析的开始/结束时间、总耗时（`duration_ms`）；
    - 统计外部调用次数：`api_calls`（提交+轮询或 LLM 调用总次数）、`llm_calls`、`other_calls`；
    - 统计 Token（`prompt_tokens`/`completion_tokens`/`total_tokens`）与人民币预估成本 `cost_cny`，并保存每次外部调用的明细 `usage`。
 4. **结果展示**
-   - 解析历史表（耗时、API/LLM 调用、Token、成本）；
+   - 解析历史表（耗时、API/LLM 调用、Token、成本、排队/运行状态）；
    - 按题目显示裁剪图、文本、片段数；
    - 原页定位框叠加：选中题目高亮红框，可勾选显示本页全部题目框（蓝框）。
 
@@ -74,20 +127,24 @@
 - `POST /api/tasks/batch`（multipart：`collection_id`、`files` 多个 PDF）
 - `GET /api/tasks/{id}`、`DELETE /api/tasks/{id}`
 - `PUT /api/tasks/{id}/files/order`（`{"file_ids": [...]}` 调整文件顺序）
-- `POST /api/tasks/{id}/runs`（`{"strategy": "tencent_async" | "workflow_7bad", "config": {...}}`，同步返回解析结果）
-- `GET /api/tasks/{id}/runs`、`GET /api/runs/{run_id}`
-- `/media/...`：预览页、裁剪图与原文件静态访问
+- `POST /api/tasks/{id}/runs`（`{"strategy": "tencent_async" | "workflow_7bad", "config": {...}}`，创建排队 run，返回 `202` 与 run 详情）
+- `GET /api/tasks/{id}/runs`、`GET /api/runs/{run_id}`、`GET /api/runs/batch?ids=1,2,3`
+- `/media/...`：预览页、裁剪图与原文件访问（通过 `BlobStorage` 接口）
 
 ## 目录结构
 
 ```
 service/
 ├── app/
-│   ├── main.py          # FastAPI 路由与静态页面
+│   ├── main.py          # FastAPI 异步路由（薄 API 层）
+│   ├── repository.py    # TaskRepository 接口 + SQLite 本地实现
+│   ├── job_queue.py     # JobQueue 接口 + SQLite 队列本地实现
+│   ├── blob_storage.py  # BlobStorage 接口 + 本地文件实现
+│   ├── worker.py        # 独立后台 Worker 进程
 │   ├── db.py            # SQLite schema 与连接
-│   ├── config.py        # 路径、策略、价格口径、环境变量读取
+│   ├── config.py        # 路径、策略、profile、价格、环境变量读取
 │   ├── files.py         # 上传、PDF/图片渲染、页序、裁剪图
-│   ├── runner.py        # 运行编排、统计汇总、结果入库
+│   ├── runner.py        # run 执行、统计汇总、结果入库
 │   ├── strategies/
 │   │   ├── common.py    # StrategyResult / 成本计算
 │   │   ├── tencent.py   # 腾讯云异步试卷切题

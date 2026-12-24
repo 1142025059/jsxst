@@ -57,8 +57,12 @@ CREATE TABLE IF NOT EXISTS parsing_runs (
     strategy TEXT NOT NULL,
     strategy_label TEXT,
     status TEXT NOT NULL,
+    queued_at TEXT,
     started_at TEXT,
     finished_at TEXT,
+    heartbeat_at TEXT,
+    worker_id TEXT,
+    attempt INTEGER NOT NULL DEFAULT 0,
     duration_ms INTEGER,
     config_json TEXT,
     error TEXT,
@@ -89,6 +93,7 @@ CREATE TABLE IF NOT EXISTS run_questions (
 CREATE INDEX IF NOT EXISTS idx_task_files_task ON task_files(task_id, sort_order);
 CREATE INDEX IF NOT EXISTS idx_task_pages_task ON task_pages(task_id, page_order);
 CREATE INDEX IF NOT EXISTS idx_runs_task ON parsing_runs(task_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_status ON parsing_runs(status, id);
 CREATE INDEX IF NOT EXISTS idx_questions_run ON run_questions(run_id, sort_order);
 """
 
@@ -108,11 +113,23 @@ def connect() -> sqlite3.Connection:
 def init_db() -> None:
     ensure_dirs()
     with connect() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         conn.executescript(SCHEMA)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
         if "collection_id" not in cols:
             conn.execute("ALTER TABLE tasks ADD COLUMN collection_id INTEGER REFERENCES task_collections(id) ON DELETE CASCADE")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_collection ON tasks(collection_id, created_at DESC)")
+        run_cols = {r[1] for r in conn.execute("PRAGMA table_info(parsing_runs)").fetchall()}
+        for col, ddl in (
+            ("queued_at", "queued_at TEXT"),
+            ("heartbeat_at", "heartbeat_at TEXT"),
+            ("worker_id", "worker_id TEXT"),
+            ("attempt", "attempt INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col not in run_cols:
+                conn.execute(f"ALTER TABLE parsing_runs ADD COLUMN {ddl}")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_status ON parsing_runs(status, id)")
         # Keep existing tasks reachable: put any ungrouped task into a default collection.
         n_ungrouped = conn.execute("SELECT COUNT(*) AS n FROM tasks WHERE collection_id IS NULL").fetchone()["n"]
         if n_ungrouped:

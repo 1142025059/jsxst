@@ -216,7 +216,7 @@ def run_tencent_async(page_rows: list[dict], run_dir: Path, config: dict[str, An
     poll_interval = float(config.get("poll_interval_s", 3.0))
     max_wait = float(config.get("poll_timeout_s", 300.0))
 
-    page_paths = [DATA_DIR / row["preview_path"] for row in page_rows]
+    page_paths = [Path(row.get("local_preview_path") or (DATA_DIR / row["preview_path"])) for row in page_rows]
     b64, page_count, pdf_bytes = _request_pdf_base64(page_paths)
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "tencent_input.pdf").write_bytes(pdf_bytes)
