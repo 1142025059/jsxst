@@ -886,7 +886,10 @@ function renderHistoryList(runs) {
     if (!groups.has(key)) groups.set(key, { label: r.strategy_label || r.strategy || key, runs: [] });
     groups.get(key).runs.push(r);
   }
-  const strategyOrder = new Map((state.resultDetail?.strategies || []).map((s, i) => [s.id, i]));
+  const strategyOrder = new Map([
+    ['workflow_7bad', 0],
+    ['tencent_async', 1],
+  ]);
   const orderedGroups = [...groups.entries()].sort(([ka], [kb]) => {
     const oa = strategyOrder.has(ka) ? strategyOrder.get(ka) : Number.MAX_SAFE_INTEGER;
     const ob = strategyOrder.has(kb) ? strategyOrder.get(kb) : Number.MAX_SAFE_INTEGER;
