@@ -141,6 +141,7 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
         ocr_lines += len(doc.get("lines") or [])
     q_cost = qwen_cost_cny(q_prompt, q_completion)
     q_max_seconds = max(q_call_seconds) if q_call_seconds else 0.0
+    q_min_seconds = min(q_call_seconds) if q_call_seconds else 0.0
     q_usage = make_usage(
         "dashscope",
         "qwen3.5-ocr",
@@ -152,6 +153,7 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
         total_tokens=q_total,
         cost_cny=q_cost,
         detail={"pages": total_pages, "ocr_lines": ocr_lines, "errors": ocr_errors,
+                "min_call_seconds": round(q_min_seconds, 3),
                 "max_call_seconds": round(q_max_seconds, 3),
                 "sum_call_seconds": round(q_seconds, 3),
                 "stage_wall_ms": stage_timings_ms["ocr"],
@@ -270,7 +272,9 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
     c_calls = c_prompt = c_completion = c_total = 0
     c_hit = c_miss = 0
     c_seconds = 0.0
+    c_min_call_seconds = float("inf")
     c_max_call_seconds = 0.0
+    c_min_question_seconds = float("inf")
     c_max_question_seconds = 0.0
     c_called_questions = 0
     c_removed_total = 0
@@ -296,6 +300,7 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
                     sec = float(a.get("seconds") or 0.0)
                     c_seconds += sec
                     q_seconds += sec
+                    c_min_call_seconds = min(c_min_call_seconds, sec)
                     c_max_call_seconds = max(c_max_call_seconds, sec)
             else:
                 resp = rec.get("response") or {}
@@ -304,14 +309,19 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
                 sec = float(resp.get("seconds") or 0.0)
                 c_seconds += sec
                 q_seconds += sec
+                c_min_call_seconds = min(c_min_call_seconds, sec)
                 c_max_call_seconds = max(c_max_call_seconds, sec)
                 if resp.get("reported_model"):
                     c_reported_models.append(str(resp["reported_model"]))
             # One question's retries are sequential inside one parallel slot.
+            c_min_question_seconds = min(c_min_question_seconds, q_seconds)
             c_max_question_seconds = max(c_max_question_seconds, q_seconds)
             if rec.get("error"):
                 c_errors.append(f"{rec.get('case_id')}: {rec.get('error')}")
             c_removed_total += len(rec.get("removed") or [])
+    if c_calls == 0:
+        c_min_call_seconds = 0.0
+        c_min_question_seconds = 0.0
     c_prompt, c_completion, c_total = token_counts(clean_usage_all)
     c_hit = int(clean_usage_all.get("prompt_cache_hit_tokens") or 0)
     c_miss = int(clean_usage_all.get("prompt_cache_miss_tokens") or max(0, c_prompt - c_hit))
@@ -331,7 +341,9 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
                 "removed_blocks": c_removed_total,
                 "errors": c_errors,
                 "reported_models": sorted(set(c_reported_models)),
+                "min_call_seconds": round(c_min_call_seconds, 3),
                 "max_call_seconds": round(c_max_call_seconds, 3),
+                "min_question_seconds": round(c_min_question_seconds, 3),
                 "max_question_seconds": round(c_max_question_seconds, 3),
                 "sum_call_seconds": round(c_seconds, 3),
                 "stage_wall_ms": stage_timings_ms["clean"],

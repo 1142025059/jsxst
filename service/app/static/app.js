@@ -896,6 +896,9 @@ function usageNotes(u) {
   if (detail.attempts != null) parts.push(`尝试次数：${detail.attempts}`);
   if (detail.reported_models && detail.reported_models.length) parts.push(`上报模型：${detail.reported_models.join(', ')}`);
   if (detail.ocr_lines != null) parts.push(`OCR 行数：${detail.ocr_lines}`);
+  if (detail.min_call_seconds != null && detail.max_call_seconds != null) {
+    parts.push(`单次耗时：最小 ${fmtMs(detail.min_call_seconds * 1000)} / 最大 ${fmtMs(detail.max_call_seconds * 1000)}`);
+  }
   if (detail.errors && detail.errors.length) parts.push(`错误：${detail.errors.slice(0, 3).join('; ')}`);
   return parts.join('；');
 }
