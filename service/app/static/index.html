@@ -241,7 +241,7 @@
             <span id="resultCurrentText" class="current-result-text">—</span>
           </div>
           <button type="button" class="btn btn-ghost btn-sm" onclick="openReferenceGallery()" title="在原页上查看标准标注绿框">标准标注</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="singleEvalBtn" onclick="openEvaluateModal('run')" title="对当前显示的结果进行严格评测">一键评测</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="singleEvalBtn" onclick="openEvaluateModal('run')" title="对当前显示的结果进行严格评测">评测</button>
           <button type="button" class="btn btn-ghost btn-sm" onclick="openResultHistory()" title="查看所有历史解析记录，按解析方法分组">历史结果</button>
           <button class="btn btn-ghost btn-sm result-close" onclick="closeModal('#resultModal')">✕</button>
         </div>
@@ -303,7 +303,7 @@
       <div class="modal-eval-scroll">
       <div class="modal-head">
         <div>
-          <h2 id="evalModalTitle">一键评测</h2>
+          <h2 id="evalModalTitle">评测</h2>
           <p id="evalTitleHint" class="muted small eval-note"></p>
         </div>
         <button class="btn btn-ghost btn-sm" onclick="closeModal('#evalModal')">✕</button>
@@ -354,6 +354,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261225c"></script>
+  <script src="/static/app.js?v=20261225d"></script>
 </body>
 </html>

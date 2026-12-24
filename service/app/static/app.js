@@ -1641,7 +1641,7 @@ async function openEvaluateModal(mode) {
     if (!run || !detail || !detail.task) { toast('请先打开一个解析结果', true); return; }
     if (run.status !== 'success') { toast('当前结果尚未解析成功，无法评测', true); return; }
     state.evaluation = { mode: 'run', runId: run.id, taskId: detail.task.id, token: Date.now(), running: false, cached: null };
-    $('#evalModalTitle').textContent = `一键评测 · ${detail.task.name || ''}`;
+    $('#evalModalTitle').textContent = `评测 · ${detail.task.name || ''}`;
     $('#evalTitleHint').textContent = '严格评测与 LLM 复核分为两个阶段：严格评测结果会缓存复用，需要时可在同一份结果上继续 LLM 复核';
     $('#evalTargetHint').textContent = `当前结果：${currentRunSummary(run)}`;
   }
