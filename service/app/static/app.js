@@ -22,6 +22,7 @@ const state = {
   activeRunId: null,
   activeRun: null,
   resultDetail: null,
+  resultHistory: [],
   selectedQuestionId: null,
   questionSearch: '',
   showAllBoxes: false,
@@ -393,7 +394,6 @@ function taskStatusHtml(t) {
       ${statusPill(last.status)}
       <span class="task-result-label">查看解析结果</span>
     </button>
-    <div class="task-last-meta">${escapeHtml(last.strategy_label || last.strategy)} · ${last.question_count} 题 · ${fmtMs(last.duration_ms)} · ${fmtCost(last.cost_cny)}</div>
   </div>`;
 }
 
@@ -824,6 +824,7 @@ async function openResultModal(taskId) {
   state.activeRunId = null;
   state.activeRun = null;
   state.resultDetail = null;
+  state.resultHistory = [];
   state.selectedQuestionId = null;
   state.questionSearch = '';
   openModal('#resultModal');
@@ -860,9 +861,77 @@ function renderResultHistory() {
   const d = state.resultDetail;
   const sel = $('#resultRunSelect');
   if (!d || !d.runs) { sel.innerHTML = ''; return; }
-  sel.innerHTML = d.runs.map(r => `
+  sel.innerHTML = d.runs.slice(0, 2).map(r => `
     <option value="${r.id}">${escapeHtml(r.strategy_label || r.strategy)} · #${r.id} · ${escapeHtml(fmtTime(r.started_at || r.queued_at))} · ${escapeHtml(statusLabel(r.status))} · ${r.question_count} 题</option>`).join('');
   if (state.activeRunId) sel.value = String(state.activeRunId);
+}
+
+function ensureResultRunOption(run) {
+  const sel = $('#resultRunSelect');
+  if (!sel) return;
+  if (![...sel.options].some(o => o.value === String(run.id))) {
+    const opt = document.createElement('option');
+    opt.value = String(run.id);
+    opt.textContent = `历史 · ${run.strategy_label || run.strategy} · #${run.id} · ${fmtTime(run.started_at || run.queued_at)} · ${statusLabel(run.status)}`;
+    sel.appendChild(opt);
+  }
+  sel.value = String(run.id);
+}
+
+function historyItemHtml(r) {
+  const active = Number(r.id) === Number(state.activeRunId);
+  return `<button type="button" class="history-run-item ${active ? 'active' : ''}" onclick="selectHistoryRun(${r.id})">
+    <div class="history-run-main">
+      ${statusPill(r.status)}
+      <span class="history-run-id">#${r.id}</span>
+      <span class="history-run-time">${escapeHtml(fmtTime(r.started_at || r.queued_at))}</span>
+      ${active ? '<span class="history-current-tag">当前查看</span>' : ''}
+    </div>
+    <div class="history-run-meta">${r.question_count} 题 · ${fmtMs(r.duration_ms)} · ${fmtCost(r.cost_cny)}</div>
+  </button>`;
+}
+
+function renderHistoryList(runs) {
+  const wrap = $('#historyList');
+  if (!runs.length) {
+    wrap.innerHTML = '<div class="muted">暂无历史记录</div>';
+    return;
+  }
+  const groups = new Map();
+  for (const r of runs) {
+    const key = r.strategy || 'unknown';
+    if (!groups.has(key)) groups.set(key, { label: r.strategy_label || r.strategy || key, runs: [] });
+    groups.get(key).runs.push(r);
+  }
+  wrap.innerHTML = [...groups.values()].map(g => `
+    <section class="history-group">
+      <div class="history-group-head">
+        <h3>${escapeHtml(g.label)}</h3>
+        <span class="badge">${g.runs.length} 次</span>
+      </div>
+      <div class="history-group-list">${g.runs.map(historyItemHtml).join('')}</div>
+    </section>`).join('');
+}
+
+async function openResultHistory() {
+  const detail = state.resultDetail;
+  if (!detail || !detail.task) return;
+  openModal('#historyModal');
+  $('#historyTaskName').textContent = detail.task.name || '';
+  const wrap = $('#historyList');
+  wrap.innerHTML = '<div class="list-loading muted">加载中…</div>';
+  try {
+    const runs = await api(`/api/tasks/${detail.task.id}/runs/history`);
+    state.resultHistory = runs || [];
+    renderHistoryList(state.resultHistory);
+  } catch (e) {
+    wrap.innerHTML = `<div class="error-box">加载历史记录失败：${escapeHtml(e.message)}</div>`;
+  }
+}
+
+function selectHistoryRun(runId) {
+  closeModal('#historyModal');
+  loadResultRun(runId);
 }
 
 async function loadResultRun(runId) {
@@ -874,10 +943,10 @@ async function loadResultRun(runId) {
     state.questionSearch = '';
     const search = $('#questionSearch');
     if (search) search.value = '';
-    const sel = $('#resultRunSelect');
-    if (sel) sel.value = String(run.id);
+    ensureResultRunOption(run);
     const hint = $('#resultRunHint');
-    if (hint) hint.textContent = `当前显示 ${run.strategy_label || run.strategy} · ${fmtTime(run.started_at)} · ${run.total_pages} 页`;
+    const isLatest = (state.resultDetail?.runs || []).some(r => Number(r.id) === Number(run.id));
+    if (hint) hint.textContent = `当前显示${isLatest ? '' : '历史记录'} ${run.strategy_label || run.strategy} · ${fmtTime(run.started_at)} · ${run.total_pages} 页`;
     renderRunDetail();
   } catch (e) {
     toast(`加载解析结果失败: ${e.message}`, true);
@@ -1559,7 +1628,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (e.key === 'ArrowRight') { e.preventDefault(); stepPageGallery(1); return; }
     }
     if (e.key === 'Escape') {
-      ['#uploadModal', '#batchUploadModal', '#paperModal', '#parseModal', '#resultModal', '#confirmModal', '#pricingModal', '#collectionModal']
+      ['#uploadModal', '#batchUploadModal', '#paperModal', '#parseModal', '#historyModal', '#resultModal', '#confirmModal', '#pricingModal', '#collectionModal']
         .forEach(closeModal);
       $$('.image-lightbox').forEach(el => el.remove());
     }

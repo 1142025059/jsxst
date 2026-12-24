@@ -344,6 +344,17 @@ class SqliteTaskRepository:
                 raise NotFoundError("任务不存在")
             return [run_summary(r) for r in self._latest_runs_by_strategy(conn, task_id)]
 
+    def _list_task_run_history(self, task_id: int) -> list[dict[str, Any]]:
+        with db() as conn:
+            exists = conn.execute("SELECT id FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not exists:
+                raise NotFoundError("任务不存在")
+            rows = conn.execute(
+                "SELECT * FROM parsing_runs WHERE task_id=? ORDER BY id DESC LIMIT 500",
+                (task_id,),
+            ).fetchall()
+            return [run_summary(dict(r)) for r in rows]
+
     def _get_run(self, run_id: int) -> dict[str, Any]:
         with db() as conn:
             detail = get_run_detail(conn, run_id)
@@ -374,6 +385,7 @@ class SqliteTaskRepository:
     async def reorder_files(self, task_id: int, file_ids: list[int]): return await self._call(self._reorder_files, task_id, file_ids)
     async def delete_task(self, task_id: int): return await self._call(self._delete_task, task_id)
     async def list_task_runs(self, task_id: int): return await self._call(self._list_task_runs, task_id)
+    async def list_task_run_history(self, task_id: int): return await self._call(self._list_task_run_history, task_id)
     async def get_run(self, run_id: int): return await self._call(self._get_run, run_id)
     async def get_runs_batch(self, run_ids: list[int]): return await self._call(self._get_runs_batch, run_ids)
 

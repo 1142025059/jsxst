@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>jsxst 试卷切题工作台</title>
   <link rel="icon" href="/static/favicon.ico" />
-  <link rel="stylesheet" href="/static/style.css?v=20261224c" />
+  <link rel="stylesheet" href="/static/style.css?v=20261224d" />
 </head>
 <body>
   <aside class="sidebar">
@@ -236,9 +236,10 @@
         </div>
         <div class="result-header-actions">
           <label class="run-picker">
-            <span>解析记录</span>
+            <span>最新结果（每个方法 1 条）</span>
             <select id="resultRunSelect" onchange="loadResultRun(Number(this.value))"></select>
           </label>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="openResultHistory()" title="查看所有历史解析记录，按解析方法分组">历史结果</button>
           <button class="btn btn-ghost btn-sm result-close" onclick="closeModal('#resultModal')">✕</button>
         </div>
       </div>
@@ -279,6 +280,20 @@
     </div>
   </div>
 
+  <!-- 历史解析结果：按解析方法分组 -->
+  <div id="historyModal" class="modal modal-history-wrap hidden">
+    <div class="modal-card modal-history">
+      <div class="modal-head">
+        <div>
+          <h2>历史结果 · <span id="historyTaskName"></span></h2>
+          <p class="muted small history-note">按解析方法分组，组内按时间倒序；点击记录即可查看该次结果。</p>
+        </div>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('#historyModal')">✕</button>
+      </div>
+      <div id="historyList" class="history-list"></div>
+    </div>
+  </div>
+
   <!-- 计价说明 -->
   <div id="pricingModal" class="modal hidden">
     <div class="modal-card modal-pricing">
@@ -309,6 +324,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261224i"></script>
+  <script src="/static/app.js?v=20261224j"></script>
 </body>
 </html>

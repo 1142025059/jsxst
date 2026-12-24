@@ -255,6 +255,11 @@ async def list_task_runs(task_id: int):
     return await get_repository().list_task_runs(task_id)
 
 
+@app.get("/api/tasks/{task_id}/runs/history")
+async def list_task_run_history(task_id: int):
+    return await get_repository().list_task_run_history(task_id)
+
+
 @app.get("/api/runs/batch")
 async def get_runs_batch(ids: str = Query(..., description="逗号分隔的 run id")):
     try:
