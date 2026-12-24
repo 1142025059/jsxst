@@ -112,30 +112,58 @@ function setActiveNav(nav) {
   $$('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.nav === nav));
 }
 
+function setRoute(hash) {
+  const next = hash || '#/collections';
+  if (location.hash !== next) {
+    history.replaceState(null, '', location.pathname + location.search + next);
+  }
+}
+
 async function navigate(view) {
   state.view = view;
   if (view === 'collections') {
     state.currentCollection = null;
+    setRoute('#/collections');
     setActiveNav('collections');
     showView('collectionsView');
     await loadCollections();
   } else if (view === 'tasks') {
     if (!state.currentCollection) {
       state.view = 'collections';
+      setRoute('#/collections');
       setActiveNav('collections');
       showView('collectionsView');
       await loadCollections();
       return;
     }
+    setRoute(`#/collections/${state.currentCollection.id}`);
     setActiveNav('collections');
     showView('tasksView');
     renderTasksHeader();
     await loadTasks();
   } else if (view === 'strategies') {
+    setRoute('#/strategies');
     setActiveNav('strategies');
     showView('strategiesView');
     await loadStrategiesPage();
   }
+}
+
+async function restoreRoute() {
+  const hash = location.hash || '#/collections';
+  const match = hash.match(/^#\/collections\/(\d+)$/);
+  if (match) {
+    const collectionId = Number(match[1]);
+    await loadCollections();
+    if (state.collections.some(c => c.id === collectionId)) {
+      await enterCollection(collectionId);
+      return;
+    }
+  } else if (hash === '#/strategies') {
+    await navigate('strategies');
+    return;
+  }
+  await navigate('collections');
 }
 
 function openModal(selector) {
@@ -299,10 +327,12 @@ async function enterCollection(collectionId) {
   const c = state.collections.find(x => x.id === collectionId);
   if (!c) {
     await loadCollections();
+    await navigate('collections');
     return;
   }
   state.currentCollection = c;
   state.view = 'tasks';
+  setRoute(`#/collections/${collectionId}`);
   setActiveNav('collections');
   showView('tasksView');
   renderTasksHeader();
@@ -1388,5 +1418,5 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
   loadHealth();
-  navigate('collections');
+  restoreRoute();
 });
