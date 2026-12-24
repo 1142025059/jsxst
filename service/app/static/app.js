@@ -733,14 +733,14 @@ async function startParse() {
   state.parsing = true;
   state.parsingTaskId = taskId;
   updateParseControls();
+  closeModal('#parseModal');
   try {
     const queued = await api(`/api/tasks/${taskId}/runs`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ strategy, config: {} }),
     });
-    closeModal('#parseModal');
-    toast(`已提交后台解析：运行 #${queued.id}（${strategyName}）`);
+    toast(`解析任务已提交成功：运行 #${queued.id}（${strategyName}），后台处理中…`);
     if (state.view === 'tasks') await loadTasks();
   } catch (e) {
     toast(`解析请求失败: ${e.message}`, true);
@@ -779,6 +779,7 @@ async function startCollectionParse() {
   state.collectionProgressText = '';
   renderCollectionList();
   updateParseControls();
+  closeModal('#parseModal');
   let queuedCount = 0;
   let fail = 0;
   let lastErr = '';
@@ -807,7 +808,6 @@ async function startCollectionParse() {
     state.parsingCollectionId = null;
     state.collectionProgressText = '';
     updateParseControls();
-    closeModal('#parseModal');
     await loadCollections();
     if (state.currentCollection && state.currentCollection.id === cid) await loadTasks();
   }
