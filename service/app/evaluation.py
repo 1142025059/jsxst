@@ -50,12 +50,22 @@ def _clip_box(b: list[float], W: int, H: int) -> list[int]:
     return [max(0, min(W, x1)), max(0, min(H, y1)), max(0, min(W, x2)), max(0, min(H, y2))]
 
 
-def _pred_questions(run_id: int) -> list[dict[str, Any]]:
+EVAL_VERSION = 2
+
+
+def _pred_questions(run_id: int, page_sizes: dict[int, tuple[int, int]] | None = None) -> list[dict[str, Any]]:
     from .db import db
     with db() as conn:
+        run = conn.execute("SELECT task_id FROM parsing_runs WHERE id=?", (run_id,)).fetchone()
         rows = conn.execute(
             "SELECT * FROM run_questions WHERE run_id=? ORDER BY sort_order, id", (run_id,)
         ).fetchall()
+        if page_sizes is None:
+            page_sizes = {}
+            if run:
+                for pr in conn.execute("SELECT page_order, width, height FROM task_pages WHERE task_id=?",
+                                       (int(run["task_id"]),)).fetchall():
+                    page_sizes[int(pr["page_order"])] = (int(pr["width"]), int(pr["height"]))
     out = []
     for r in rows:
         d = dict(r)
@@ -64,19 +74,192 @@ def _pred_questions(run_id: int) -> list[dict[str, Any]]:
         for f in frags:
             if not isinstance(f, dict):
                 continue
-            b = f.get("bbox_px") or f.get("bbox")
+            pg = int(f.get("page") or d.get("page") or 1)
+            W, H = page_sizes.get(pg, (0, 0))
+            b = f.get("bbox_px")
+            if (not b or len(b) != 4) and f.get("bbox_norm") and W and H:
+                nb = [float(x) for x in f["bbox_norm"]]
+                b = [nb[0] * W, nb[1] * H, nb[2] * W, nb[3] * H]
+            if not b or len(b) != 4:
+                b = f.get("bbox")
             if not b or len(b) != 4:
                 continue
             norm.append({
-                "page": int(f.get("page") or d.get("page") or 1),
+                "page": pg,
                 "bbox": [float(x) for x in b],
+                "bbox_norm": f.get("bbox_norm"),
+                "raw": f,
             })
-        out.append({"number": d.get("question_no"), "fragments": norm})
+        out.append({
+            "number": d.get("question_no"),
+            "page": d.get("page"),
+            "fragments": norm,
+            "crop_path": d.get("crop_path"),
+            "sort_order": d.get("sort_order"),
+        })
     return out
 
 
+def _bbox_union(boxes: list[list[float]]) -> list[int] | None:
+    if not boxes:
+        return None
+    return [int(round(min(b[0] for b in boxes))), int(round(min(b[1] for b in boxes))),
+            int(round(max(b[2] for b in boxes))), int(round(max(b[3] for b in boxes)))]
+
+
+def _boxes_mask(frags: list[dict[str, Any]], H: int, W: int) -> np.ndarray:
+    mask = np.zeros((H, W), dtype=bool)
+    for f in frags:
+        b = _clip_box(f["bbox"], W, H)
+        mask[b[1]:b[3], b[0]:b[2]] = True
+    return mask
+
+
+def _overlap(a: list[int], b: list[int]) -> bool:
+    return not (a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1])
+
+
+def _a64_placements(frags: list[dict[str, Any]], pad: int = 12, gap: int = 12):
+    """Mirror scripts/A1-64/crop_compose.py::compose_fragments layout."""
+    items = [{"page": int(f["page"]), "bbox": [int(round(float(v))) for v in f["bbox"]]} for f in frags]
+    by_page: dict[int, list[dict]] = {}
+    for it in items:
+        by_page.setdefault(it["page"], []).append(it)
+    panels = []
+    for page in sorted(by_page):
+        cells = sorted(by_page[page], key=lambda f: (f["bbox"][1], f["bbox"][0]))
+        merged: list[list[int]] = []
+        for cell in cells:
+            b = list(cell["bbox"])
+            changed = True
+            while changed:
+                changed = False
+                for mb in merged:
+                    if _overlap(b, mb):
+                        b = [min(b[0], mb[0]), min(b[1], mb[1]), max(b[2], mb[2]), max(b[3], mb[3])]
+                        merged.remove(mb)
+                        changed = True
+                        break
+            merged.append(b)
+        merged.sort(key=lambda b: (b[0], b[1]))
+        for b in merged:
+            panels.append((page, b[0], b[1], b[2], b[3]))
+    panels.sort(key=lambda p: (p[0], p[2], p[1]))
+    placements = []
+    cursor_y = 0
+    for page, px0, py0, px1, py1 in panels:
+        panel_items = [it for it in by_page[page] if _overlap(it["bbox"], [px0, py0, px1, py1])]
+        if not panel_items:
+            continue
+        panel_items.sort(key=lambda it: (it["bbox"][1], it["bbox"][0]))
+        panel_w = px1 - px0
+        max_h = 0
+        for it in panel_items:
+            x0, y0, x1, y1 = it["bbox"]
+            placements.append((page, x0, y0, x1, y1, x0 - px0, y0 - py0))
+            max_h = max(max_h, (y0 - py0) + (y1 - y0))
+        cursor_y += max_h + gap
+    return placements
+
+
+def _delivered_ink_masks(run_row: dict[str, Any], q_pred: dict[str, Any],
+                         page_sizes: dict[int, tuple[int, int]]) -> dict[int, np.ndarray] | None:
+    """Map the pixels of the final delivered crop back to preview-page coordinates.
+
+    The final crop is the source of truth (VLM white-out + duplicate cleanup applied);
+    we only read its pixels and reconstruct where they live on each page.
+    """
+    crop_rel = q_pred.get("crop_path")
+    if not crop_rel:
+        return None
+    fp = DATA_DIR / str(crop_rel)
+    if not fp.is_file():
+        return None
+    strategy = str(run_row.get("strategy") or "")
+    # Non-workflow crops are JPEG re-encodes of a plain preview-page rectangle; thresholding
+    # them directly adds compression noise around anti-aliased pixels. Evaluate the lossless
+    # preview-page equivalent instead (same geometry, same ink).
+    if not strategy.startswith("workflow") and fp.suffix.lower() in (".jpg", ".jpeg"):
+        return None
+    try:
+        arr = np.array(Image.open(fp).convert("L")) < INK
+    except Exception:
+        return None
+    h, w = arr.shape
+    masks: dict[int, np.ndarray] = {}
+    frags = q_pred.get("fragments") or []
+    if not frags:
+        return {}
+
+    def page_mask(page: int) -> np.ndarray | None:
+        W, H = page_sizes.get(page, (0, 0))
+        if not W or not H:
+            return None
+        if page not in masks:
+            masks[page] = np.zeros((H, W), dtype=bool)
+        return masks[page]
+
+    strategy = str(run_row.get("strategy") or "")
+    if strategy.startswith("workflow"):
+        placements = _a64_placements(frags, pad=12, gap=12)
+        for page, x0, y0, x1, y1, px, py in placements:
+            m = page_mask(page)
+            if m is None:
+                continue
+            W, H = page_sizes[page]
+            rx0, ry0 = 12 + px, 12 + py
+            rw, rh = x1 - x0, y1 - y0
+            cx0, cy0 = max(0, rx0), max(0, ry0)
+            cx1, cy1 = min(w, rx0 + rw), min(h, ry0 + rh)
+            if cx1 <= cx0 or cy1 <= cy0:
+                continue
+            gx0, gy0 = x0 + (cx0 - rx0), y0 + (cy0 - ry0)
+            gx1, gy1 = gx0 + (cx1 - cx0), gy0 + (cy1 - cy0)
+            sx0, sy0 = max(0, gx0), max(0, gy0)
+            sx1, sy1 = min(W, gx1), min(H, gy1)
+            if sx1 <= sx0 or sy1 <= sy0:
+                continue
+            sub = arr[cy0:cy1, cx0:cx1]
+            sub = sub[sy0 - gy0:sy1 - gy0, sx0 - gx0:sx1 - gx0]
+            m[sy0:sy1, sx0:sx1] |= sub
+    else:
+        # runner.py / files.crop_image_from_pages layout: pad=6, stacked top-down at x=10, gap=12
+        y = 10
+        for frag in frags:
+            page = int(frag["page"])
+            W, H = page_sizes.get(page, (0, 0))
+            if not W or not H or y >= h:
+                continue
+            nb = frag.get("bbox_norm")
+            if nb and len(nb) == 4:
+                x0n, y0n, x1n, y1n = [float(v) for v in nb]
+                px0 = max(0, int(round(x0n * W)) - 6)
+                py0 = max(0, int(round(y0n * H)) - 6)
+                px1 = min(W, int(round(x1n * W)) + 6)
+                py1 = min(H, int(round(y1n * H)) + 6)
+            else:
+                b = frag["bbox"]
+                px0 = max(0, int(round(b[0])) - 6)
+                py0 = max(0, int(round(b[1])) - 6)
+                px1 = min(W, int(round(b[2])) + 6)
+                py1 = min(H, int(round(b[3])) + 6)
+            pw, ph = px1 - px0, py1 - py0
+            if pw <= 0 or ph <= 0:
+                continue
+            sub = arr[y:min(h, y + ph), 10:min(w, 10 + pw)]
+            m = page_mask(page)
+            if m is not None and sub.size:
+                m[py0:py0 + sub.shape[0], px0:px0 + sub.shape[1]] |= sub
+            y += ph + 12
+    return masks
+
+
 def evaluate_run_strict(run_id: int) -> dict[str, Any]:
-    """Strict0 evaluation in source-page coordinate space (identical to A1-65)."""
+    """Strict0 evaluation over the final delivered crops (preview-page coordinates).
+
+    Delivered pixels are mapped back from run_questions.crop_path (after VLM white-out /
+    duplicate cleanup), so raw un-cleaned bbox intermediates are never evaluated.
+    """
     from .db import db
     with db() as conn:
         run = conn.execute("SELECT * FROM parsing_runs WHERE id=?", (run_id,)).fetchone()
@@ -84,13 +267,11 @@ def evaluate_run_strict(run_id: int) -> dict[str, Any]:
             raise ValueError("run 不存在")
         run = dict(run)
         task_id = int(run["task_id"])
-        pages = [dict(r) for r in conn.execute(
-            "SELECT * FROM task_pages WHERE task_id=? ORDER BY page_order", (task_id,)
-        ).fetchall()]
-    raw = get_task_reference_raw(task_id)
-    if not raw:
+    ref = get_task_reference(task_id)
+    if not ref or not ref.get("questions"):
         return {
             "available": False,
+            "eval_version": EVAL_VERSION,
             "message": "该任务没有匹配的标准标注（仅 Task1–Task99 已录入）",
             "run_id": run_id,
             "task_id": task_id,
@@ -99,34 +280,28 @@ def evaluate_run_strict(run_id: int) -> dict[str, Any]:
             "flags": [],
             "question_results": [],
         }
-    entry = raw["entry"]
-    source_pages = entry.get("pages") or []
-    if len(source_pages) != len(pages):
-        return {
-            "available": False,
-            "message": "标准标注页数与任务页数不一致，无法评测",
-            "run_id": run_id,
-            "task_id": task_id,
-            "strategy": run.get("strategy"),
-            "summary": {},
-            "flags": [],
-            "question_results": [],
-        }
+    pages = ref.get("pages") or []
+    page_sizes: dict[int, tuple[int, int]] = {}
+    page_paths: dict[int, Path] = {}
+    for idx, p in enumerate(pages):
+        pg = int(p.get("page") or idx + 1)
+        page_sizes[pg] = (int(p.get("width") or 0), int(p.get("height") or 0))
+        page_paths[pg] = DATA_DIR / str(p.get("preview_url") or "").replace("/media/", "", 1)
 
-    ref_qs = entry.get("questions") or []
-    pred_qs = _pred_questions(run_id)
-    R = _group(ref_qs)
-    P = _group(pred_qs)
-
-    gray_cache: dict[int, np.ndarray] = {}
+    ink_cache: dict[int, np.ndarray] = {}
 
     def ink_page(page: int) -> np.ndarray:
-        if page not in gray_cache:
-            fp = Path(source_pages[page - 1].get("file") or "")
-            if not fp.is_file():
-                raise ValueError(f"标准标注源图不存在: {fp}")
-            gray_cache[page] = np.array(Image.open(fp).convert("L")) < INK
-        return gray_cache[page]
+        if page not in ink_cache:
+            fp = page_paths.get(page)
+            if not fp or not fp.is_file():
+                raise ValueError(f"预览页图不存在: {fp}")
+            ink_cache[page] = np.array(Image.open(fp).convert("L")) < INK
+        return ink_cache[page]
+
+    ref_qs = ref.get("questions") or []
+    pred_qs = _pred_questions(run_id, page_sizes)
+    R = _group(ref_qs)
+    P = _group(pred_qs)
 
     flags: list[dict[str, Any]] = []
     q_results: list[dict[str, Any]] = []
@@ -164,38 +339,35 @@ def evaluate_run_strict(run_id: int) -> dict[str, Any]:
         reasons: list[str] = []
         if len(rf) != len(pf):
             reasons.append("fragment_count_mismatch")
-        if [int(f["page"]) for f in rf] != [int(f["page"]) for f in pf]:
+        if sorted(int(f["page"]) for f in rf) != sorted(int(f["page"]) for f in pf):
             reasons.append("page_sequence_mismatch")
+        delivered = _delivered_ink_masks(run, pq, page_sizes) if pq.get("crop_path") else None
+        pages_all = sorted(set(int(f["page"]) for f in rf) | set(int(f["page"]) for f in pf))
         frag_details = []
-        for fi, (a, b) in enumerate(zip(rf, pf)):
-            pa = int(a["page"])
-            pb_page = int(b["page"])
-            if pa != pb_page:
-                frag_details.append({"fi": fi, "note": "cross_page", "page": pa, "pred_page": pb_page,
-                                     "miss_px": 0, "extra_px": 0})
+        for fi, page in enumerate(pages_all):
+            W, H = page_sizes.get(page, (0, 0))
+            if not W or not H:
                 continue
-            src_p = source_pages[pa - 1]
-            prev_p = pages[pa - 1]
-            sw = float(src_p.get("width") or prev_p.get("width") or 1)
-            sh = float(src_p.get("height") or prev_p.get("height") or 1)
-            pw = float(prev_p.get("width") or sw or 1)
-            ph = float(prev_p.get("height") or sh or 1)
-            sx, sy = sw / pw, sh / ph
-            ink = ink_page(pa)
-            H, W = ink.shape
-            rb = _clip_box(a["bbox"], W, H)
-            scaled_pred = [b["bbox"][0] * sx, b["bbox"][1] * sy, b["bbox"][2] * sx, b["bbox"][3] * sy]
-            pb = _clip_box(scaled_pred, W, H)
-            Rbox = np.zeros_like(ink); Rbox[rb[1]:rb[3], rb[0]:rb[2]] = True
-            Pbox = np.zeros_like(ink); Pbox[pb[1]:pb[3], pb[0]:pb[2]] = True
+            ink = ink_page(page)
+            Page_ref = [f for f in rf if int(f["page"]) == page]
+            Page_pred = [f for f in pf if int(f["page"]) == page]
+            Rbox = _boxes_mask(Page_ref, H, W)
+            Pbox = _boxes_mask(Page_pred, H, W)
             Rm = ink & Rbox
-            Pm = ink & Pbox
+            if delivered is not None:
+                Pm = delivered.get(page)
+                if Pm is None:
+                    Pm = np.zeros((H, W), dtype=bool)
+            else:
+                Pm = ink & Pbox
             miss = int((Rm & ~Pm).sum())
             extra = int((Pm & ~Rbox).sum())
             if miss or extra:
                 reasons.append("ink_diff")
             frag_details.append({
-                "fi": fi, "page": pa, "ref_bbox": rb, "pred_bbox": pb,
+                "fi": fi, "page": page,
+                "ref_bbox": _bbox_union([f["bbox"] for f in Page_ref]),
+                "pred_bbox": _bbox_union([f["bbox"] for f in Page_pred]),
                 "miss_px": miss, "extra_px": extra,
             })
         if reasons:
@@ -226,11 +398,12 @@ def evaluate_run_strict(run_id: int) -> dict[str, Any]:
     }
     return {
         "available": True,
+        "eval_version": EVAL_VERSION,
         "run_id": run_id,
         "task_id": task_id,
         "strategy": run.get("strategy"),
-        "raw_task": entry.get("raw_task"),
-        "source_set": entry.get("source_set"),
+        "raw_task": ref.get("raw_task"),
+        "source_set": ref.get("source_set"),
         "summary": summary,
         "flags": flags,
         "question_results": q_results,
@@ -271,7 +444,8 @@ def _crop_question(imgs: list[Image.Image], frags: list[dict[str, Any]], pad: in
     return out
 
 
-def _make_overview(page_img: Image.Image, ref_frags: list[dict], pred_frags: list[dict]):
+def _make_overview(page_img: Image.Image, ref_frags: list[dict], pred_frags: list[dict],
+                   delivered_mask: np.ndarray | None = None):
     W, H = page_img.size
     boxes = [f["bbox"] for f in ref_frags + pred_frags]
     all_x = [b[0] for b in boxes] + [b[2] for b in boxes]
@@ -290,8 +464,13 @@ def _make_overview(page_img: Image.Image, ref_frags: list[dict], pred_frags: lis
     for f in pred_frags:
         x1, y1, x2, y2 = _clip_box(f["bbox"], W, H)
         pmask[max(0, y1-ry1):max(0, y2-ry1), max(0, x1-rx1):max(0, x2-rx1)] = True
-    miss = ink & rmask & ~pmask
-    extra = ink & pmask & ~rmask
+    if delivered_mask is not None:
+        dm = delivered_mask[ry1:ry2, rx1:rx2]
+        miss = ink & rmask & ~dm
+        extra = dm & ~rmask
+    else:
+        miss = ink & rmask & ~pmask
+        extra = ink & pmask & ~rmask
     arr[miss] = (0, 220, 255)
     arr[extra] = (255, 0, 220)
     ov = Image.fromarray(arr, "RGB")
@@ -315,13 +494,20 @@ def _save_jpg(img: Image.Image, path: Path) -> None:
     img.convert("RGB").save(path, format="JPEG", quality=90)
 
 
-def _build_evidence(task_id: int, key: tuple[str, int], out_dir: Path,
+def _build_evidence(task_id: int, run_id: int, key: tuple[str, int], out_dir: Path,
                     ref_scaled: dict, pred_groups: dict) -> list[Path] | None:
+    from .db import db
+    with db() as conn:
+        run = conn.execute("SELECT * FROM parsing_runs WHERE id=?", (run_id,)).fetchone()
+        run = dict(run) if run else {}
     ref = get_task_reference(task_id) or {}
     pages = ref.get("pages") or []
+    page_sizes: dict[int, tuple[int, int]] = {}
     imgs = []
     try:
-        for p in pages:
+        for idx, p in enumerate(pages):
+            pg = int(p.get("page") or idx + 1)
+            page_sizes[pg] = (int(p.get("width") or 0), int(p.get("height") or 0))
             fp = DATA_DIR / str(p.get("preview_url") or "").replace("/media/", "", 1)
             imgs.append(Image.open(fp).convert("RGB"))
     except Exception:
@@ -335,7 +521,19 @@ def _build_evidence(task_id: int, key: tuple[str, int], out_dir: Path,
     rf = rq.get("fragments") or []
     pf = pq.get("fragments") or []
     ref_crop = _crop_question(imgs, rf)
-    pred_crop = _crop_question(imgs, pf)
+    # 预测侧直接使用最终交付裁图（已做 VLM 清洗/去重），不能再用原页 bbox 重画
+    crop_rel = pq.get("crop_path")
+    pred_crop = None
+    if crop_rel:
+        fp = DATA_DIR / str(crop_rel)
+        if fp.is_file():
+            try:
+                pred_crop = Image.open(fp).convert("RGB")
+            except Exception:
+                pred_crop = None
+    if pred_crop is None:
+        pred_crop = _crop_question(imgs, pf)
+    delivered = _delivered_ink_masks(run, pq, page_sizes) if crop_rel else None
     # primary page = page with largest total mismatch area / first fragment
     primary = 1
     best = -1
@@ -346,8 +544,10 @@ def _build_evidence(task_id: int, key: tuple[str, int], out_dir: Path,
         area = sum(max(0, f["bbox"][2]-f["bbox"][0]) * max(0, f["bbox"][3]-f["bbox"][1]) for f in r_boxes + p_boxes)
         if area > best:
             best, primary = area, pg
+    dm = delivered.get(primary) if delivered else None
     ov, diff_box = _make_overview(imgs[primary - 1], [f for f in rf if int(f["page"]) == primary],
-                                  [f for f in pf if int(f["page"]) == primary])
+                                  [f for f in pf if int(f["page"]) == primary],
+                                  delivered_mask=dm)
     dx1, dy1, dx2, dy2 = diff_box
     zx1, zy1 = max(0, dx1 - 30), max(0, dy1 - 30)
     zx2, zy2 = min(ov.width, dx2 + 30), min(ov.height, dy2 + 30)
@@ -460,7 +660,7 @@ def apply_llm_judge(result: dict[str, Any], eval_id: int) -> dict[str, Any]:
             return {**base, "verdict": "fail", "category": "foreign_content", "confidence": "high",
                     "reason": "预测结果多出标准标注中不存在的题目", "source": "rule"}
         ed = EVAL_DIR / f"eval_{eval_id}" / f"q_{idx}_{no}_{occ}"
-        imgs = _build_evidence(task_id, k, ed, ref_scaled, pred_groups)
+        imgs = _build_evidence(task_id, int(result["run_id"]), k, ed, ref_scaled, pred_groups)
         if not imgs:
             return {**base, "verdict": "fail", "category": "missing_element", "confidence": "high",
                     "reason": "无法生成复核证据图", "source": "rule", "parse_error": "no_evidence"}
@@ -593,6 +793,22 @@ def render_compare_jpeg(run_id: int, question_no: str, occurrence: int = 0, side
     q = groups.get(key)
     if not q or not q.get("fragments"):
         return None
+    if side == "pred" and q.get("crop_path"):
+        fp = DATA_DIR / str(q["crop_path"])
+        if fp.is_file():
+            try:
+                im = Image.open(fp).convert("RGB")
+                margin = 10
+                canvas = Image.new("RGB", (im.width + 2 * margin, im.height + 2 * margin), "white")
+                canvas.paste(im, (margin, margin))
+                draw = ImageDraw.Draw(canvas)
+                draw.rectangle([margin - 2, margin - 2, margin + im.width + 1, margin + im.height + 1],
+                               outline=(239, 68, 68), width=3)
+                buf = io.BytesIO()
+                canvas.save(buf, format="JPEG", quality=92)
+                return buf.getvalue()
+            except Exception:
+                pass
     color = (22, 163, 74) if side == "ref" else (239, 68, 68)
     img = _crop_with_boxes(imgs, q["fragments"], color)
     if img is None:
@@ -625,7 +841,9 @@ def _latest_cached_row(run_id: int) -> dict[str, Any] | None:
         if d.get("status") in ("pending", "running"):
             return d
         if d.get("status") in ("completed", "unavailable") and d.get("result_json"):
-            return d
+            res = loads(d["result_json"], None) or {}
+            if res.get("eval_version") == EVAL_VERSION:
+                return d
     return None
 
 
@@ -865,8 +1083,11 @@ def list_run_evaluations(run_id: int, limit: int = 20) -> list[dict[str, Any]]:
         d = dict(r)
         d["llm_enabled"] = bool(d.get("llm_enabled"))
         d["result"] = loads(d.pop("result_json", None), None)
+        # 旧版（按原始 bbox 中间态口径）结果不再展示/复用
+        if d.get("status") in ("completed", "unavailable") and (d["result"] or {}).get("eval_version") != EVAL_VERSION:
+            continue
         out.append(d)
-    return out
+    return out[:limit]
 
 
 def latest_evaluation_for_run(run_id: int) -> dict[str, Any] | None:

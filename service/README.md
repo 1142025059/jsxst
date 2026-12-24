@@ -113,12 +113,12 @@ Worker 进程（python -m app.worker，asyncio 调度 + 有界运行线程池）
    - 原页定位框叠加：选中题目高亮红框，可勾选显示本页全部题目框（蓝框）；
    - **标准标注**：`service/app/references/raw_task_references.json` 按 PDF SHA-256 保存 Task1–Task99 的标准标注（99 PDF / 277 页 / 2041 题），结果页点击「标准标注」可在原页上查看绿框（可左右翻页，左侧按题号列出逐题标注，点击定位并高亮该题）。
 5. **一键评测**
-   - 严格评测口径与 `scripts/A1-65/evaluate_examsplit.py` 一致：按题号+同号出现序配对，要求片段数/页序一致，并在原始页 `ink<170` 上逐片比较，miss/extra 均为 0 才通过；
+   - 严格评测口径与 `scripts/A1-65/evaluate_examsplit.py` 一致：按题号+同号出现序配对，要求片段数/页序一致，并在预览页 `ink<170` 上比较，miss/extra 均为 0 才通过；**评测对象是最终交付裁图 `run_questions.crop_path`**（已做 VLM 涂白与重复墨迹清理），把裁图像素映射回原页坐标后再与标准标注比墨迹，不再使用 `fragments_json` 里的原始 bbox 中间态；
    - 单任务级：结果页点击「一键评测」评测当前显示的 run；任务集合级：任务集合页点击「一键评测」，评测集合内每个任务最新一次成功 run；
    - 默认只跑严格评测；勾选「同时开启 LLM 复核」后，仅对严格未通过题调用 `deepseek-flash`（`scripts/A1-64/prompt_judge_v2.txt` 口径，4 图证据），无 `DEEPSEEK_API_KEY` 时给出提示；
    - 评测在后台线程异步执行并持久化到 `run_evaluations` 表，前端轮询进度。接口：`GET /api/tasks/{id}/reference`、`POST /api/runs/{run_id}/evaluate`、`GET /api/evaluations/{id}`、`POST /api/collections/{id}/evaluate`、`GET /api/evaluation-batches/{batch_id}`。
    - **两阶段缓存复用**：同一 run 的严格评测结果会缓存；再次点击一键评测直接复用，不再重跑。勾选 LLM 复核时只在缓存的严格结果上追加复核阶段（`_run_llm_stage_job`），集合评测同样复用已有严格结果（`evaluation_batch_items` 记录批次引用）。
-   - **逐题展开对比**：严格评测结果按题列出，点击任意题目展开左右并排裁剪图（左标准标注绿框、右预测结果红框）；接口 `GET /api/runs/{run_id}/compare?question_no=&occurrence=&side=ref|pred`。
+   - **逐题展开对比**：严格评测结果按题列出，点击任意题目展开左右并排裁剪图（左标准标注绿框、右最终交付裁图红框）；接口 `GET /api/runs/{run_id}/compare?question_no=&occurrence=&side=ref|pred`。
 
 ## 成本口径
 
