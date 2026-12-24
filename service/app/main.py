@@ -52,6 +52,21 @@ if (FRONTEND_DIR / "index.html").exists():
     app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
 
 
+@app.middleware("http")
+async def _no_cache_frontend(request, call_next):
+    """Always serve the latest frontend shell/assets.
+
+    A stale cached app.js may still expect the old synchronous POST /runs
+    response and wrongly report a queued run as failed while the worker later
+    finishes it successfully.
+    """
+    response = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store, max-age=0"
+    return response
+
+
 @app.exception_handler(NotFoundError)
 async def _not_found_handler(_request, exc: NotFoundError):
     return JSONResponse(status_code=404, content={"detail": str(exc)})
