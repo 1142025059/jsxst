@@ -960,7 +960,7 @@ function renderRunDetail() {
       </div>
       <div class="usage-table-scroll">
         <table class="usage-table">
-          <thead><tr><th>Provider</th><th>模型/接口</th><th>操作</th><th>调用次数</th><th>耗时</th><th>输入/输出 Token</th><th>成本</th><th>说明</th></tr></thead>
+          <thead><tr><th>Provider</th><th>模型/接口</th><th>操作</th><th>调用次数</th><th title="并行阶段展示单个并行调用的最大耗时；串行重试按单个并行任务累计">耗时（并行取最大）</th><th>输入/输出 Token</th><th>成本</th><th>说明</th></tr></thead>
           <tbody>
             ${usage.map(u => `
               <tr>

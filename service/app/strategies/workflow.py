@@ -120,6 +120,7 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
 
     q_prompt = q_completion = q_total = 0
     q_seconds = 0.0
+    q_call_seconds: list[float] = []
     ocr_errors: list[str] = []
     ocr_lines = 0
     for pi in range(1, total_pages + 1):
@@ -134,20 +135,26 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
         q_prompt += pt
         q_completion += ct
         q_total += tt
-        q_seconds += float(doc.get("seconds") or 0.0)
+        page_seconds = float(doc.get("seconds") or 0.0)
+        q_seconds += page_seconds
+        q_call_seconds.append(page_seconds)
         ocr_lines += len(doc.get("lines") or [])
     q_cost = qwen_cost_cny(q_prompt, q_completion)
+    q_max_seconds = max(q_call_seconds) if q_call_seconds else 0.0
     q_usage = make_usage(
         "dashscope",
         "qwen3.5-ocr",
         "page_line_ocr",
         calls=total_pages,
-        duration_ms=round(q_seconds * 1000),
+        duration_ms=round(q_max_seconds * 1000),
         prompt_tokens=q_prompt,
         completion_tokens=q_completion,
         total_tokens=q_total,
         cost_cny=q_cost,
         detail={"pages": total_pages, "ocr_lines": ocr_lines, "errors": ocr_errors,
+                "max_call_seconds": round(q_max_seconds, 3),
+                "sum_call_seconds": round(q_seconds, 3),
+                "stage_wall_ms": stage_timings_ms["ocr"],
                 "pricing_note": "按 qwen3.5-ocr 估算价 输入 ¥0.5/M、输出 ¥2/M token 统计。"},
     )
     usage_records.append(q_usage)
@@ -213,6 +220,7 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
         d_detail = {"attempts": len(attempts), "reported_models": d_reported_models,
                     "cache_hit_tokens": d_hit, "cache_miss_tokens": d_miss,
                     "thinking": True,
+                    "stage_wall_ms": stage_timings_ms.get("grouping", 0),
                     "pricing_note": "按 deepseek-flash 人民币高峰价估算：缓存命中 ¥0.04/M、未命中 ¥2/M、输出 ¥8/M；空闲时段 5 折。"}
     else:
         d_cny = 0.0
@@ -262,6 +270,8 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
     c_calls = c_prompt = c_completion = c_total = 0
     c_hit = c_miss = 0
     c_seconds = 0.0
+    c_max_call_seconds = 0.0
+    c_max_question_seconds = 0.0
     c_called_questions = 0
     c_removed_total = 0
     c_errors: list[str] = []
@@ -278,18 +288,27 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
                 continue
             c_called_questions += 1
             log = rec.get("retry_log") or []
+            q_seconds = 0.0
             if log:
                 for a in log:
                     c_calls += 1
                     _merge_usage(clean_usage_all, a.get("usage"))
-                    c_seconds += float(a.get("seconds") or 0.0)
+                    sec = float(a.get("seconds") or 0.0)
+                    c_seconds += sec
+                    q_seconds += sec
+                    c_max_call_seconds = max(c_max_call_seconds, sec)
             else:
                 resp = rec.get("response") or {}
                 c_calls += 1
                 _merge_usage(clean_usage_all, resp.get("usage"))
-                c_seconds += float(resp.get("seconds") or 0.0)
+                sec = float(resp.get("seconds") or 0.0)
+                c_seconds += sec
+                q_seconds += sec
+                c_max_call_seconds = max(c_max_call_seconds, sec)
                 if resp.get("reported_model"):
                     c_reported_models.append(str(resp["reported_model"]))
+            # One question's retries are sequential inside one parallel slot.
+            c_max_question_seconds = max(c_max_question_seconds, q_seconds)
             if rec.get("error"):
                 c_errors.append(f"{rec.get('case_id')}: {rec.get('error')}")
             c_removed_total += len(rec.get("removed") or [])
@@ -302,7 +321,7 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
         "deepseek-flash",
         "vlm_cleanup",
         calls=c_calls,
-        duration_ms=round(c_seconds * 1000),
+        duration_ms=round(c_max_question_seconds * 1000),
         prompt_tokens=c_prompt,
         completion_tokens=c_completion,
         total_tokens=c_total,
@@ -312,6 +331,10 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
                 "removed_blocks": c_removed_total,
                 "errors": c_errors,
                 "reported_models": sorted(set(c_reported_models)),
+                "max_call_seconds": round(c_max_call_seconds, 3),
+                "max_question_seconds": round(c_max_question_seconds, 3),
+                "sum_call_seconds": round(c_seconds, 3),
+                "stage_wall_ms": stage_timings_ms["clean"],
                 "cache_hit_tokens": c_hit, "cache_miss_tokens": c_miss,
                 "pricing_note": "按 deepseek-flash 人民币高峰价估算：缓存命中 ¥0.04/M、未命中 ¥2/M、输出 ¥8/M；空闲时段 5 折。"},
     )
