@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import io
 import json
 import re
 import threading
@@ -495,16 +496,135 @@ def apply_llm_judge(result: dict[str, Any], eval_id: int) -> dict[str, Any]:
     return result
 
 
+# ---------------- per-question comparison crops ----------------
+
+def _open_preview_pages(task_id: int) -> tuple[dict[str, Any] | None, list[Image.Image]]:
+    ref = get_task_reference(task_id)
+    if not ref:
+        return None, []
+    imgs: list[Image.Image] = []
+    for p in ref.get("pages") or []:
+        rel = str(p.get("preview_url") or "").replace("/media/", "", 1)
+        fp = DATA_DIR / rel
+        if not fp.is_file():
+            return ref, []
+        imgs.append(Image.open(fp).convert("RGB"))
+    return ref, imgs
+
+
+def _crop_with_boxes(imgs: list[Image.Image], frags: list[dict[str, Any]], color: tuple[int, int, int]) -> Image.Image | None:
+    chunks = []
+    for f in sorted(frags, key=lambda x: (int(x["page"]), x["bbox"][1], x["bbox"][0])):
+        idx = int(f["page"]) - 1
+        if idx < 0 or idx >= len(imgs):
+            continue
+        im = imgs[idx]
+        W, H = im.size
+        x1, y1, x2, y2 = _clip_box(f["bbox"], W, H)
+        pad = 8
+        cx1, cy1 = max(0, x1 - pad), max(0, y1 - pad)
+        cx2, cy2 = min(W, x2 + pad), min(H, y2 + pad)
+        if cx2 <= cx1 or cy2 <= cy1:
+            continue
+        crop = im.crop((cx1, cy1, cx2, cy2)).copy()
+        dr = ImageDraw.Draw(crop)
+        dr.rectangle([x1 - cx1, y1 - cy1, x2 - cx1 - 1, y2 - cy1 - 1], outline=color, width=3)
+        chunks.append(crop)
+    if not chunks:
+        return None
+    w = max(c.width for c in chunks)
+    h = sum(c.height for c in chunks) + 8 * (len(chunks) - 1)
+    out = Image.new("RGB", (w, h), "white")
+    y = 0
+    for c in chunks:
+        out.paste(c, (0, y))
+        y += c.height + 8
+    if out.width < 360:
+        k = min(2.0, 360 / max(1, out.width))
+        out = out.resize((int(out.width * k), int(out.height * k)), Image.Resampling.LANCZOS)
+    elif out.width > 1300:
+        k = 1300 / out.width
+        out = out.resize((int(out.width * k), int(out.height * k)), Image.Resampling.LANCZOS)
+    return out
+
+
+def render_compare_jpeg(run_id: int, question_no: str, occurrence: int = 0, side: str = "ref") -> bytes | None:
+    from .db import db
+    with db() as conn:
+        run = conn.execute("SELECT task_id FROM parsing_runs WHERE id=?", (run_id,)).fetchone()
+    if not run:
+        return None
+    task_id = int(run["task_id"])
+    ref, imgs = _open_preview_pages(task_id)
+    if not ref or not imgs:
+        return None
+    key = (_norm_no(question_no), int(occurrence or 0))
+    if side == "ref":
+        groups = _group(ref.get("questions") or [])
+    else:
+        groups = _group(_pred_questions(run_id))
+    q = groups.get(key)
+    if not q or not q.get("fragments"):
+        return None
+    color = (22, 163, 74) if side == "ref" else (239, 68, 68)
+    img = _crop_with_boxes(imgs, q["fragments"], color)
+    if img is None:
+        return None
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
 # ---------------- persistence + background jobs ----------------
 
-def _create_eval_row(task_id: int, run_id: int, llm_enabled: bool, batch_id: str | None) -> int:
+def _create_eval_row(task_id: int, run_id: int, llm_enabled: bool) -> int:
     from .db import db
     with db() as conn:
         cur = conn.execute(
             "INSERT INTO run_evaluations (batch_id, task_id, run_id, llm_enabled, status, created_at) VALUES (?,?,?,?,?,?)",
-            (batch_id, task_id, run_id, 1 if llm_enabled else 0, "pending", now_iso()),
+            (None, task_id, run_id, 1 if llm_enabled else 0, "pending", now_iso()),
         )
         return int(cur.lastrowid)
+
+
+def _latest_cached_row(run_id: int) -> dict[str, Any] | None:
+    from .db import db
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM run_evaluations WHERE run_id=? ORDER BY id DESC LIMIT 20", (run_id,)
+        ).fetchall()
+    for r in rows:
+        d = dict(r)
+        if d.get("status") in ("pending", "running"):
+            return d
+        if d.get("status") in ("completed", "unavailable") and d.get("result_json"):
+            return d
+    return None
+
+
+def _llm_done(res: dict[str, Any] | None) -> bool:
+    llm = (res or {}).get("llm") or {}
+    return bool(llm.get("enabled")) and not llm.get("error")
+
+
+def _update_llm_fields(conn, eval_id: int, res: dict[str, Any], duration_ms: int | None = None) -> None:
+    summ = res.get("summary") or {}
+    llm = res.get("llm") or {}
+    sets = ("UPDATE run_evaluations SET status=?, finished_at=?, llm_enabled=?, total_ref=?, passed=?, flagged=?, "
+            "llm_used=?, llm_pass=?, llm_fail=?, result_json=?, error=?")
+    params: list[Any] = [
+        "completed", now_iso(), 1 if llm.get("enabled") else 0,
+        int(summ.get("total_ref_questions") or 0), int(summ.get("passed") or 0),
+        int(summ.get("flagged") or 0) + int(summ.get("extra_pred_questions") or 0),
+        int(llm.get("used") or 0), int(llm.get("pass") or 0), int(llm.get("fail") or 0),
+        dumps(res), None,
+    ]
+    if duration_ms is not None:
+        sets += ", duration_ms=?"
+        params.append(duration_ms)
+    sets += " WHERE id=?"
+    params.append(eval_id)
+    conn.execute(sets, tuple(params))
 
 
 def _run_eval_job(eval_id: int) -> None:
@@ -543,6 +663,42 @@ def _run_eval_job(eval_id: int) -> None:
             _RUNNING_IDS.discard(eval_id)
 
 
+def _run_llm_stage_job(eval_id: int) -> None:
+    """Run only the LLM judge stage on an existing cached strict result."""
+    from .db import db
+    with _RUNNING_LOCK:
+        if eval_id in _RUNNING_IDS:
+            return
+        _RUNNING_IDS.add(eval_id)
+    t0 = time.perf_counter()
+    try:
+        with db() as conn:
+            row = dict(conn.execute("SELECT * FROM run_evaluations WHERE id=?", (eval_id,)).fetchone())
+            base_res = loads(row.get("result_json"), None)
+            prev_ms = int(row.get("duration_ms") or 0)
+            conn.execute("UPDATE run_evaluations SET status='running', llm_enabled=1 WHERE id=?", (eval_id,))
+        if not base_res or base_res.get("available") is False:
+            with db() as conn:
+                conn.execute("UPDATE run_evaluations SET status=? WHERE id=?",
+                             ("unavailable" if base_res else "failed", eval_id))
+            return
+        res = apply_llm_judge(dict(base_res), eval_id)
+        with db() as conn:
+            _update_llm_fields(conn, eval_id, res, prev_ms + int((time.perf_counter() - t0) * 1000))
+    except Exception as e:
+        with db() as conn:
+            row = dict(conn.execute("SELECT * FROM run_evaluations WHERE id=?", (eval_id,)).fetchone())
+            if loads(row.get("result_json"), None):
+                conn.execute("UPDATE run_evaluations SET status='completed', error=? WHERE id=?",
+                             (f"LLM stage {type(e).__name__}: {e}", eval_id))
+            else:
+                conn.execute("UPDATE run_evaluations SET status='failed', finished_at=?, error=? WHERE id=?",
+                             (now_iso(), f"LLM stage {type(e).__name__}: {e}", eval_id))
+    finally:
+        with _RUNNING_LOCK:
+            _RUNNING_IDS.discard(eval_id)
+
+
 def _launch_thread(target, *args) -> None:
     threading.Thread(target=target, args=args, daemon=True).start()
 
@@ -554,7 +710,19 @@ def start_single_evaluation(run_id: int, llm_enabled: bool = False) -> dict[str,
         if not run:
             raise ValueError("run 不存在")
         task_id = int(run["task_id"])
-    eval_id = _create_eval_row(task_id, run_id, llm_enabled, None)
+    cached = _latest_cached_row(run_id)
+    if cached:
+        eid = int(cached["id"])
+        if cached.get("status") in ("pending", "running") or not llm_enabled:
+            return get_evaluation(eid)
+        res = loads(cached.get("result_json"), None) or {}
+        if res.get("available") is False or _llm_done(res):
+            return get_evaluation(eid)
+        with db() as conn:
+            conn.execute("UPDATE run_evaluations SET status='running', llm_enabled=1 WHERE id=?", (eid,))
+        _launch_thread(_run_llm_stage_job, eid)
+        return get_evaluation(eid)
+    eval_id = _create_eval_row(task_id, run_id, llm_enabled)
     _launch_thread(_run_eval_job, eval_id)
     return get_evaluation(eval_id)
 
@@ -574,14 +742,43 @@ def start_collection_evaluation(collection_id: int, llm_enabled: bool = False) -
                 pairs.append((int(t["id"]), int(r["id"])))
     if not pairs:
         raise ValueError("集合内没有已完成解析的任务")
-    eval_ids = [_create_eval_row(tid, rid, llm_enabled, batch_id) for tid, rid in pairs]
+
+    plan: list[tuple[str, int]] = []
+    eval_ids: list[int] = []
+    for tid, rid in pairs:
+        cached = _latest_cached_row(rid)
+        if cached:
+            eid = int(cached["id"])
+            eval_ids.append(eid)
+            if cached.get("status") in ("pending", "running"):
+                plan.append(("none", eid))
+            elif llm_enabled:
+                res = loads(cached.get("result_json"), None) or {}
+                if res.get("available") is not False and not _llm_done(res):
+                    with db() as conn:
+                        conn.execute("UPDATE run_evaluations SET status='running', llm_enabled=1 WHERE id=?", (eid,))
+                    plan.append(("llm", eid))
+                else:
+                    plan.append(("none", eid))
+            else:
+                plan.append(("none", eid))
+        else:
+            eid = _create_eval_row(tid, rid, llm_enabled)
+            eval_ids.append(eid)
+            plan.append(("full", eid))
+    with db() as conn:
+        conn.executemany("INSERT OR IGNORE INTO evaluation_batch_items (batch_id, eval_id) VALUES (?, ?)",
+                         [(batch_id, eid) for eid in eval_ids])
 
     def job():
-        for eid in eval_ids:
-            _run_eval_job(eid)
+        for action, eid in plan:
+            if action == "full":
+                _run_eval_job(eid)
+            elif action == "llm":
+                _run_llm_stage_job(eid)
 
     _launch_thread(job)
-    return {"batch_id": batch_id, "count": len(eval_ids), "eval_ids": eval_ids}
+    return {"batch_id": batch_id, "count": len(eval_ids), "eval_ids": eval_ids, "reused": sum(1 for a, _ in plan if a == "none")}
 
 
 def get_evaluation(eval_id: int) -> dict[str, Any]:
@@ -601,9 +798,17 @@ def get_batch(batch_id: str) -> dict[str, Any]:
     with db() as conn:
         rows = conn.execute(
             "SELECT e.*, t.name AS task_name, r.strategy AS strategy, r.strategy_label AS strategy_label "
-            "FROM run_evaluations e LEFT JOIN tasks t ON t.id=e.task_id "
-            "LEFT JOIN parsing_runs r ON r.id=e.run_id WHERE e.batch_id=? ORDER BY e.id", (batch_id,)
+            "FROM evaluation_batch_items bi JOIN run_evaluations e ON e.id=bi.eval_id "
+            "LEFT JOIN tasks t ON t.id=e.task_id "
+            "LEFT JOIN parsing_runs r ON r.id=e.run_id WHERE bi.batch_id=? ORDER BY bi.rowid", (batch_id,)
         ).fetchall()
+        if not rows:
+            # backward compatibility for batches created before evaluation_batch_items
+            rows = conn.execute(
+                "SELECT e.*, t.name AS task_name, r.strategy AS strategy, r.strategy_label AS strategy_label "
+                "FROM run_evaluations e LEFT JOIN tasks t ON t.id=e.task_id "
+                "LEFT JOIN parsing_runs r ON r.id=e.run_id WHERE e.batch_id=? ORDER BY e.id", (batch_id,)
+            ).fetchall()
     if not rows:
         raise ValueError("评测批次不存在")
     out = []

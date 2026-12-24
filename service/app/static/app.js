@@ -1255,14 +1255,24 @@ async function openReferenceGallery() {
       toast((ref && ref.message) || '该任务没有标准标注', true);
       return;
     }
-    state.pageGallery = { pages, reference: ref, mode: 'reference', withBoxes: true, index: 0 };
+    state.pageGallery = { pages, reference: ref, mode: 'reference', withBoxes: true, index: 0, selectedKey: null };
     renderPageGallery();
   } catch (e) {
     toast(`加载标准标注失败: ${e.message}`, true);
   }
 }
 
-function referenceBoxHtml(frag, page, label) {
+function referenceQuestionKeys(refQuestions) {
+  const cnt = {};
+  return (refQuestions || []).map(q => {
+    const n = String(q.number);
+    const occ = cnt[n] || 0;
+    cnt[n] = occ + 1;
+    return { key: `${n}-${occ}`, number: n, occurrence: occ, question: q };
+  });
+}
+
+function referenceBoxHtml(frag, page, label, active = false, key = '') {
   const W = Number(page.width) || 0;
   const H = Number(page.height) || 0;
   if (!W || !H || !frag.bbox || frag.bbox.length !== 4) return '';
@@ -1271,9 +1281,28 @@ function referenceBoxHtml(frag, page, label) {
   const x1 = Math.max(0, Math.min(1, Number(frag.bbox[2]) / W));
   const y1 = Math.max(0, Math.min(1, Number(frag.bbox[3]) / H));
   if (x1 <= x0 || y1 <= y0) return '';
-  return `<div class="gallery-box ref-box" style="left:${x0 * 100}%;top:${y0 * 100}%;width:${(x1 - x0) * 100}%;height:${(y1 - y0) * 100}%">
+  return `<div class="gallery-box ref-box ${active ? 'selected' : ''}" data-qkey="${escapeHtml(key)}" style="left:${x0 * 100}%;top:${y0 * 100}%;width:${(x1 - x0) * 100}%;height:${(y1 - y0) * 100}%">
     <span class="gallery-box-label">${escapeHtml(label)}</span>
   </div>`;
+}
+
+function selectReferenceQuestion(key) {
+  const g = state.pageGallery;
+  if (!g || g.mode !== 'reference') return;
+  if (g.selectedKey === key) {
+    g.selectedKey = null;
+    renderPageGallery();
+    return;
+  }
+  g.selectedKey = key;
+  const refQs = (g.reference && g.reference.questions) || [];
+  const item = referenceQuestionKeys(refQs).find(x => x.key === key);
+  const firstFrag = item && (item.question.fragments || [])[0];
+  if (firstFrag) {
+    const idx = g.pages.findIndex(p => Number(p.page_order) === Number(firstFrag.page));
+    if (idx >= 0) g.index = idx;
+  }
+  renderPageGallery();
 }
 
 function closePageGallery() {
@@ -1300,14 +1329,33 @@ function renderPageGallery() {
   const pageNo = Number(page.page_order);
   let boxes = '';
   const isRef = g.mode === 'reference';
+  let refSide = '';
   if (isRef) {
-    const refQuestions = (g.reference && g.reference.questions) || [];
-    for (const q of refQuestions) {
-      for (const frag of (q.fragments || [])) {
+    const refQs = (g.reference && g.reference.questions) || [];
+    const refItems = referenceQuestionKeys(refQs);
+    let sideHtml = '';
+    for (const item of refItems) {
+      const q = item.question;
+      const frags = q.fragments || [];
+      const pagesText = [...new Set(frags.map(f => f.page))].join(', ');
+      const active = g.selectedKey === item.key;
+      sideHtml += `<button type="button" class="ref-question-item ${active ? 'active' : ''}" onclick="selectReferenceQuestion('${escapeHtml(item.key)}')">
+        <span class="ref-question-no">Q${escapeHtml(item.number)}${item.occurrence ? ` <small>#${item.occurrence + 1}</small>` : ''}</span>
+        <span class="ref-question-meta">${frags.length} 片 · 第 ${escapeHtml(pagesText)} 页</span>
+      </button>`;
+      for (const frag of frags) {
         if (Number(frag.page) !== pageNo) continue;
-        boxes += referenceBoxHtml(frag, page, `Q${q.number}`);
+        boxes += referenceBoxHtml(frag, page, `Q${item.number}`, active, item.key);
       }
     }
+    refSide = `<aside class="ref-question-side">
+      <div class="ref-question-side-head">
+        <span>逐题标准标注</span>
+        <span class="ref-question-count">${refItems.length} 题</span>
+      </div>
+      ${g.selectedKey ? '<button type="button" class="ref-clear-selected" onclick="selectReferenceQuestion(\'' + escapeHtml(g.selectedKey) + '\')">取消聚焦</button>' : ''}
+      <div class="ref-question-list">${sideHtml}</div>
+    </aside>`;
   } else if (g.withBoxes) {
     for (const q of (state.activeRun && state.activeRun.questions) || []) {
       for (const frag of (q.fragments || [])) {
@@ -1330,19 +1378,26 @@ function renderPageGallery() {
       </div>
       <button type="button" class="page-gallery-close" onclick="closePageGallery()" title="关闭">✕</button>
     </div>
-    <div class="page-gallery-stage">
-      <button type="button" class="page-gallery-nav" onclick="stepPageGallery(-1)" ${g.index <= 0 ? 'disabled' : ''} title="上一张">‹</button>
-      <div class="page-gallery-canvas">
-        <div class="page-gallery-overlay-wrap">
-          <img src="${escapeHtml(page.preview_url)}" alt="第 ${escapeHtml(pageNo)} 页原图" />
-          ${boxes}
+    <div class="page-gallery-main">
+      ${refSide}
+      <div class="page-gallery-stage">
+        <button type="button" class="page-gallery-nav" onclick="stepPageGallery(-1)" ${g.index <= 0 ? 'disabled' : ''} title="上一张">‹</button>
+        <div class="page-gallery-canvas">
+          <div class="page-gallery-overlay-wrap ${isRef && g.selectedKey ? 'has-selected' : ''}">
+            <img src="${escapeHtml(page.preview_url)}" alt="第 ${escapeHtml(pageNo)} 页原图" />
+            ${boxes}
+          </div>
         </div>
+        <button type="button" class="page-gallery-nav" onclick="stepPageGallery(1)" ${g.index >= g.pages.length - 1 ? 'disabled' : ''} title="下一张">›</button>
       </div>
-      <button type="button" class="page-gallery-nav" onclick="stepPageGallery(1)" ${g.index >= g.pages.length - 1 ? 'disabled' : ''} title="下一张">›</button>
     </div>
-    <div class="page-gallery-hint">← / → 切换图片 · Esc 关闭</div>`;
+    <div class="page-gallery-hint">← / → 切换图片 · Esc 关闭${isRef ? ' · 点击左侧题目定位并高亮该题标注' : ''}</div>`;
   root.onclick = (e) => { if (e.target === root) closePageGallery(); };
   document.body.appendChild(root);
+  if (isRef) {
+    const activeSide = root.querySelector('.ref-question-item.active');
+    if (activeSide) activeSide.scrollIntoView({ block: 'nearest' });
+  }
 }
 
 /* ---------- one-click strict evaluation (+ optional LLM judge) ---------- */
@@ -1386,6 +1441,71 @@ function renderEvalFlagsHtml(res) {
   }).join('')}</div>`;
 }
 
+function evalComparePane(runId, q, side) {
+  const occ = q.occurrence || 0;
+  const isRef = side === 'ref';
+  const label = isRef ? '标准标注' : '我们的结果';
+  const tag = isRef ? '<span class="compare-tag ref">标准</span>' : '<span class="compare-tag pred">预测</span>';
+  if (isRef && q.type === 'extra_pred') {
+    return `<figure class="eval-compare-pane"><figcaption>${tag}${label}</figcaption><div class="eval-compare-placeholder">标准标注中无此题</div></figure>`;
+  }
+  if (!isRef && q.type === 'missing_pred') {
+    return `<figure class="eval-compare-pane"><figcaption>${tag}${label}</figcaption><div class="eval-compare-placeholder">我们的结果中缺少该题</div></figure>`;
+  }
+  const url = `/api/runs/${runId}/compare?question_no=${encodeURIComponent(q.question_no)}&occurrence=${occ}&side=${side}`;
+  return `<figure class="eval-compare-pane">
+    <figcaption>${tag}${label}</figcaption>
+    <div class="eval-compare-body" data-src="${url}">
+      <span class="compare-loading">展开后加载…</span>
+    </div>
+  </figure>`;
+}
+
+function renderEvalQuestionList(res) {
+  const qs = (res && res.question_results) || [];
+  if (!qs.length) return '';
+  const llmRows = (res.llm && res.llm.judged) || [];
+  const llmMap = new Map();
+  for (const r of llmRows) llmMap.set(`${r.question_no}-${r.occurrence || 0}`, r);
+  const runId = res.run_id;
+  return `<div class="eval-question-list">${qs.map(q => {
+    const occ = q.occurrence || 0;
+    const rr = llmMap.get(`${q.question_no}-${occ}`);
+    const statusText = q.passed ? '<span class="eval-pill pass">严格通过</span>'
+      : `<span class="eval-pill fail">严格未通过</span><span class="eval-reasons">${escapeHtml(evalReasonText(q.reasons))}</span>`;
+    const diff = q.passed ? '' : `<span class="eval-mini-diff">miss ${fmtNum(q.miss_px || 0)} px · extra ${fmtNum(q.extra_px || 0)} px</span>`;
+    const llmLine = rr ? `<div class="eval-llm-row">LLM：${escapeHtml(rr.category || '—')} · ${escapeHtml(rr.confidence || '—')} · ${escapeHtml(rr.reason || rr.parse_error || '')}</div>` : '';
+    return `<details class="eval-question-row ${q.passed ? '' : 'flagged'}" ontoggle="loadEvalCompare(this)">
+      <summary class="eval-question-summary">
+        <span class="eval-qno">Q${escapeHtml(q.question_no)}${occ ? `（同号第 ${occ + 1} 个）` : ''}</span>
+        ${statusText}
+        ${diff}
+        ${rr ? evalVerdictPill(rr.verdict) : ''}
+        <span class="eval-expand-hint">展开对比</span>
+      </summary>
+      <div class="eval-question-body">
+        <div class="eval-compare-grid">
+          ${evalComparePane(runId, q, 'ref')}
+          ${evalComparePane(runId, q, 'pred')}
+        </div>
+        ${llmLine}
+      </div>
+    </details>`;
+  }).join('')}</div>`;
+}
+
+function loadEvalCompare(details) {
+  if (!details.open || details.dataset.loaded) return;
+  details.dataset.loaded = '1';
+  for (const body of details.querySelectorAll('.eval-compare-body[data-src]')) {
+    const img = new Image();
+    img.alt = '题目裁剪对比';
+    img.onload = () => { body.innerHTML = ''; body.appendChild(img); };
+    img.onerror = () => { body.innerHTML = '<div class="eval-compare-placeholder">没有可展示的裁剪图</div>'; };
+    img.src = body.dataset.src;
+  }
+}
+
 function renderEvalDetailHtml(res, meta) {
   if (!res) return '';
   if (res.available === false) {
@@ -1414,96 +1534,182 @@ function renderEvalDetailHtml(res, meta) {
       </div>
       ${llmCard}
     </div>
-    <div class="eval-section-title">未通过明细</div>
-    ${renderEvalFlagsHtml(res)}`;
+    <div class="eval-section-title">逐题结果 <span class="eval-section-sub">点击任意题目展开：左侧标准标注（绿框），右侧我们的结果（红框）</span></div>
+    ${renderEvalQuestionList(res)}`;
 }
-
-function renderSearchableFlags(res) { return res; }
 
 function evalMetaLine(meta) {
   if (!meta) return '';
   const parts = [];
   if (meta.strategy_label || meta.strategy) parts.push(meta.strategy_label || meta.strategy);
   if (meta.run_id) parts.push(`#${meta.run_id}`);
-  if (meta.status) parts.push(meta.status);
+  if (meta.status) parts.push(meta.status === 'completed' ? '完成' : meta.status);
   if (meta.duration_ms != null) parts.push(fmtMs(meta.duration_ms));
   return parts.join(' · ');
 }
 
-function openEvaluateModal(mode) {
+function updateEvalButtonState() {
+  const ctx = state.evaluation;
+  const btn = $('#evalStartBtn');
+  const toggle = $('#evalLlmToggle');
+  if (!ctx || !btn || !toggle) return;
+  const llm = !!toggle.checked;
+  if (ctx.running) {
+    btn.disabled = true;
+    btn.textContent = llm ? 'LLM 复核中…' : '评测中…';
+    return;
+  }
+  if (ctx.mode === 'collection') {
+    btn.disabled = false;
+    btn.textContent = llm ? '开始评测（复用缓存 + LLM 复核）' : '开始评测（复用缓存）';
+    return;
+  }
+  const res = ctx.cached && ctx.cached.result;
+  if (!res) {
+    btn.disabled = false;
+    btn.textContent = llm ? '开始评测（含 LLM 复核）' : '开始严格评测';
+    return;
+  }
+  if (res.available === false) {
+    btn.disabled = true;
+    btn.textContent = '无可评测的标准标注';
+    return;
+  }
+  const s = res.summary || {};
+  const llmRes = res.llm || {};
+  if (!llm) {
+    btn.disabled = true;
+    btn.textContent = '严格评测已完成（复用缓存）';
+    return;
+  }
+  if (llmRes.enabled && !llmRes.error) {
+    btn.disabled = true;
+    btn.textContent = 'LLM 复核已完成（复用缓存）';
+    return;
+  }
+  if ((s.flag_count || 0) === 0 && (s.extra_pred_questions || 0) === 0) {
+    btn.disabled = true;
+    btn.textContent = '严格已全部通过，无需 LLM 复核';
+    return;
+  }
+  btn.disabled = false;
+  btn.textContent = '对严格未通过项执行 LLM 复核';
+}
+
+function showEvaluationRecord(ev) {
+  const wrap = $('#evalResult');
+  const progress = $('#evalProgress');
+  if (!wrap || !ev) return;
+  if (ev.status === 'pending' || ev.status === 'running') {
+    progress.classList.remove('hidden');
+    progress.textContent = ev.llm_enabled ? 'LLM 复核进行中（仅复核严格未通过项，可能需要数十秒）…' : '严格评测进行中…';
+    if (ev.result) wrap.innerHTML = `<div class="eval-meta-line">${escapeHtml(evalMetaLine(ev))}</div>${renderEvalDetailHtml(ev.result, ev)}`;
+    return;
+  }
+  progress.classList.add('hidden');
+  wrap.innerHTML = `<div class="eval-meta-line">${escapeHtml(evalMetaLine(ev))} · ${escapeHtml(fmtTime(ev.finished_at || ev.created_at))}</div>`
+    + (ev.status === 'failed' ? `<div class="error-box">${escapeHtml(ev.error || '评测失败')}</div>` : renderEvalDetailHtml(ev.result, ev));
+}
+
+async function openEvaluateModal(mode) {
   if (mode === 'collection') {
     const c = state.currentCollection;
     if (!c) { toast('请先进入任务集合', true); return; }
-    state.evaluation = { mode: 'collection', collectionId: c.id, token: Date.now() };
+    state.evaluation = { mode: 'collection', collectionId: c.id, token: Date.now(), running: false };
     $('#evalModalTitle').textContent = `一键评测 · ${c.name}`;
-    $('#evalTitleHint').textContent = '对集合内每个任务的最新一次成功解析结果进行评测（仅 Task1–Task99 有标准标注）';
-    $('#evalTargetHint').textContent = '评测支持任务集合级别：逐任务输出严格通过数；LLM 默认关闭，可勾选开启。';
-    $('#evalStartBtn').textContent = '开始严格评测';
+    $('#evalTitleHint').textContent = '对集合内每个任务的最新一次成功解析结果进行评测（仅 Task1–Task99 有标准标注；已有严格评测会复用缓存）';
+    $('#evalTargetHint').textContent = '评测支持任务集合级别：逐任务输出严格通过数；LLM 默认关闭，可勾选开启（仅对缓存中尚未复核的严格未通过题调用）。';
   } else {
     const run = state.activeRun;
     const detail = state.resultDetail;
     if (!run || !detail || !detail.task) { toast('请先打开一个解析结果', true); return; }
     if (run.status !== 'success') { toast('当前结果尚未解析成功，无法评测', true); return; }
-    state.evaluation = { mode: 'run', runId: run.id, taskId: detail.task.id, token: Date.now() };
+    state.evaluation = { mode: 'run', runId: run.id, taskId: detail.task.id, token: Date.now(), running: false, cached: null };
     $('#evalModalTitle').textContent = `一键评测 · ${detail.task.name || ''}`;
-    $('#evalTitleHint').textContent = '对当前显示的单次解析结果进行严格评测';
+    $('#evalTitleHint').textContent = '严格评测与 LLM 复核分为两个阶段：严格评测结果会缓存复用，需要时可在同一份结果上继续 LLM 复核';
     $('#evalTargetHint').textContent = `当前结果：${currentRunSummary(run)}`;
-    $('#evalStartBtn').textContent = '开始严格评测';
   }
   const toggle = $('#evalLlmToggle');
   toggle.checked = false;
-  toggle.onchange = () => {
-    $('#evalStartBtn').textContent = toggle.checked ? '开始评测（含 LLM 复核）' : '开始严格评测';
-  };
+  toggle.onchange = updateEvalButtonState;
   $('#evalProgress').classList.add('hidden');
   $('#evalProgress').textContent = '';
   $('#evalResult').innerHTML = '';
-  $('#evalStartBtn').disabled = false;
+  updateEvalButtonState();
   openModal('#evalModal');
+  if (mode !== 'run') return;
+  const ctx = state.evaluation;
+  try {
+    const evs = await api(`/api/runs/${ctx.runId}/evaluations`);
+    if (state.evaluation !== ctx) return;
+    const cached = (evs || []).find(e => e.status === 'pending' || e.status === 'running')
+      || (evs || []).find(e => e.status === 'completed' && e.result && e.result.available !== false)
+      || (evs || []).find(e => e.result);
+    if (cached) {
+      ctx.cached = cached;
+      showEvaluationRecord(cached);
+      if (cached.status === 'pending' || cached.status === 'running') {
+        ctx.running = true;
+        updateEvalButtonState();
+        pollEvaluation(cached.id, ctx, !!cached.llm_enabled);
+      } else {
+        updateEvalButtonState();
+      }
+    } else {
+      updateEvalButtonState();
+    }
+  } catch (e) {
+    updateEvalButtonState();
+  }
 }
 
 async function startEvaluation() {
   const ctx = state.evaluation;
   if (!ctx) return;
-  const btn = $('#evalStartBtn');
   const llm = !!$('#evalLlmToggle').checked;
-  btn.disabled = true;
   const progress = $('#evalProgress');
   progress.classList.remove('hidden');
   progress.textContent = '正在提交评测任务…';
+  ctx.running = true;
+  updateEvalButtonState();
   try {
     if (ctx.mode === 'collection') {
       const batch = await api(`/api/collections/${ctx.collectionId}/evaluate`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ llm }),
       });
-      progress.textContent = `已提交 ${batch.count} 个任务的评测，等待结果…`;
+      progress.textContent = `已提交 ${batch.count} 个任务的评测（复用缓存 ${batch.reused || 0} 个）…`;
       await pollEvaluationBatch(batch.batch_id, ctx, llm);
     } else {
       const ev = await api(`/api/runs/${ctx.runId}/evaluate`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ llm }),
       });
-      await pollEvaluation(ev.id, ctx, llm);
+      ctx.cached = ev;
+      if (ev.status === 'pending' || ev.status === 'running') {
+        await pollEvaluation(ev.id, ctx, llm);
+      } else {
+        ctx.running = false;
+        showEvaluationRecord(ev);
+        updateEvalButtonState();
+      }
     }
   } catch (e) {
+    ctx.running = false;
     progress.textContent = `评测失败：${e.message}`;
-    btn.disabled = false;
+    updateEvalButtonState();
   }
 }
 
 async function pollEvaluation(evalId, ctx, llm) {
-  const wrap = $('#evalResult');
-  const progress = $('#evalProgress');
   while (state.evaluation === ctx) {
     const ev = await api(`/api/evaluations/${evalId}`);
+    ctx.cached = ev;
+    showEvaluationRecord(ev);
     if (ev.status === 'pending' || ev.status === 'running') {
-      progress.textContent = llm ? '评测进行中（LLM 复核可能需要数十秒）…' : '严格评测进行中…';
       await sleep(800);
       continue;
     }
-    progress.classList.add('hidden');
-    wrap.innerHTML = `<div class="eval-meta-line">${escapeHtml(evalMetaLine(ev))} · ${escapeHtml(fmtTime(ev.finished_at || ev.created_at))}</div>`
-      + (ev.status === 'failed' ? `<div class="error-box">${escapeHtml(ev.error || '评测失败')}</div>` : renderEvalDetailHtml(ev.result, ev));
-    $('#evalStartBtn').disabled = false;
+    ctx.running = false;
+    updateEvalButtonState();
     return;
   }
 }
@@ -1513,7 +1719,6 @@ function renderBatchEvalHtml(batch) {
   return `<div class="eval-batch-list">${rows.map(it => {
     const s = it.result && it.result.summary || {};
     const llm = it.result && it.result.llm || {};
-    const terminal = ['completed', 'unavailable', 'failed'].includes(it.status);
     const statusText = it.status === 'pending' ? '排队中' : it.status === 'running' ? '评测中…' : it.status === 'completed' ? '完成' : it.status === 'unavailable' ? '无标准标注' : '失败';
     const head = `<div class="eval-batch-row">
       <span class="eval-batch-task">${escapeHtml(it.task_name || `任务 #${it.task_id}`)}</span>
@@ -1522,8 +1727,8 @@ function renderBatchEvalHtml(batch) {
       <span class="eval-batch-score">${it.status === 'completed' ? `严格 ${fmtNum(s.passed)}/${fmtNum(s.total_ref_questions)} (${Number(s.pass_rate || 0).toFixed(1)}%)` : (it.error || '')}</span>
       <span class="eval-batch-llm">${llm.enabled && it.status === 'completed' && !llm.error ? `LLM ${fmtNum(llm.pass)} pass / ${fmtNum(llm.fail)} fail` : (llm.error || '')}</span>
     </div>`;
-    if (it.status === 'completed' && it.result && (it.result.flags || []).length) {
-      return `<div class="eval-batch-item">${head}<details class="eval-batch-details"><summary>查看未通过明细（${it.result.flags.length} 项）</summary>${renderEvalFlagsHtml(it.result)}</details></div>`;
+    if (it.status === 'completed' && it.result && (it.result.question_results || []).length) {
+      return `<div class="eval-batch-item">${head}<details class="eval-batch-details"><summary>逐题结果（点击题目展开对比）</summary>${renderEvalQuestionList(it.result)}</details></div>`;
     }
     return `<div class="eval-batch-item">${head}</div>`;
   }).join('')}</div>`;
@@ -1543,7 +1748,8 @@ async function pollEvaluationBatch(batchId, ctx, llm) {
       : `评测中 ${batch.done}/${batch.total}${llm ? '（LLM 复核进行中）' : ''}…`;
     if (batch.finished) {
       wrap.insertAdjacentHTML('afterbegin', `<div class="eval-batch-total">合计：${doneItems.length} 个任务可评测 · 严格通过 ${sumPass}/${sumTotal}（${sumTotal ? (sumPass / sumTotal * 100).toFixed(2) : '0.00'}%）</div>`);
-      $('#evalStartBtn').disabled = false;
+      ctx.running = false;
+      updateEvalButtonState();
       return;
     }
     await sleep(1000);

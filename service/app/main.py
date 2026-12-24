@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -299,6 +299,16 @@ async def evaluate_run_api(run_id: int, body: RunEvalBody):
         return await asyncio.to_thread(start_single_evaluation, run_id, bool(body.llm))
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.get("/api/runs/{run_id}/compare")
+async def compare_question_api(run_id: int, question_no: str = Query(...), occurrence: int = 0,
+                               side: str = Query("ref", pattern="^(ref|pred)$")):
+    from .evaluation import render_compare_jpeg
+    data = await asyncio.to_thread(render_compare_jpeg, run_id, question_no, occurrence, side)
+    if not data:
+        raise HTTPException(status_code=404, detail="没有可展示的题目裁剪图")
+    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
 
 @app.get("/api/runs/{run_id}/evaluations")
