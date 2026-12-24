@@ -298,7 +298,7 @@ async def get_reference_crop_api(task_id: int, question_no: str = Query(...), oc
     data = await asyncio.to_thread(render_reference_crop_jpeg, task_id, question_no, occurrence)
     if not data:
         raise HTTPException(status_code=404, detail="没有可展示的标准标注裁剪图")
-    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/runs/{run_id}/evaluate", status_code=202)
@@ -317,7 +317,7 @@ async def compare_question_api(run_id: int, question_no: str = Query(...), occur
     data = await asyncio.to_thread(render_compare_jpeg, run_id, question_no, occurrence, side)
     if not data:
         raise HTTPException(status_code=404, detail="没有可展示的题目裁剪图")
-    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/runs/{run_id}/evaluations")

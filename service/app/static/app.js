@@ -1371,7 +1371,7 @@ function renderPageGallery() {
   const boxLabel = isRef ? '标准标注框' : '识别框';
   const zoomMode = isRef && selectedItem;
   const zoomUrl = zoomMode
-    ? `/api/tasks/${g.reference.task_id}/reference/crop?question_no=${encodeURIComponent(selectedItem.number)}&occurrence=${selectedItem.occurrence || 0}`
+    ? `/api/tasks/${g.reference.task_id}/reference/crop?question_no=${encodeURIComponent(selectedItem.number)}&occurrence=${selectedItem.occurrence || 0}&v=20261225a`
     : '';
   root = document.createElement('div');
   root.id = 'pageGallery';
@@ -1468,7 +1468,7 @@ function evalComparePane(runId, q, side) {
   if (!isRef && q.type === 'missing_pred') {
     return `<figure class="eval-compare-pane"><figcaption>${tag}${label}</figcaption><div class="eval-compare-placeholder">我们的结果中缺少该题</div></figure>`;
   }
-  const url = `/api/runs/${runId}/compare?question_no=${encodeURIComponent(q.question_no)}&occurrence=${occ}&side=${side}`;
+  const url = `/api/runs/${runId}/compare?question_no=${encodeURIComponent(q.question_no)}&occurrence=${occ}&side=${side}&v=20261225a`;
   return `<figure class="eval-compare-pane">
     <figcaption>${tag}${label}</figcaption>
     <div class="eval-compare-body" data-src="${url}">
