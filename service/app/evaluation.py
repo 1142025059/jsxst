@@ -512,7 +512,8 @@ def _open_preview_pages(task_id: int) -> tuple[dict[str, Any] | None, list[Image
     return ref, imgs
 
 
-def _crop_with_boxes(imgs: list[Image.Image], frags: list[dict[str, Any]], color: tuple[int, int, int]) -> Image.Image | None:
+def _crop_with_boxes(imgs: list[Image.Image], frags: list[dict[str, Any]], color: tuple[int, int, int],
+                    upscale_to: int | None = None) -> Image.Image | None:
     chunks = []
     for f in sorted(frags, key=lambda x: (int(x["page"]), x["bbox"][1], x["bbox"][0])):
         idx = int(f["page"]) - 1
@@ -539,13 +540,34 @@ def _crop_with_boxes(imgs: list[Image.Image], frags: list[dict[str, Any]], color
     for c in chunks:
         out.paste(c, (0, y))
         y += c.height + 8
-    if out.width < 360:
+    max_w = max(upscale_to or 0, 1300)
+    if out.width > max_w:
+        k = max_w / out.width
+        out = out.resize((int(out.width * k), int(out.height * k)), Image.Resampling.LANCZOS)
+    elif upscale_to and out.width < upscale_to:
+        k = min(3.0, upscale_to / max(1, out.width))
+        out = out.resize((int(out.width * k), int(out.height * k)), Image.Resampling.LANCZOS)
+    elif out.width < 360:
         k = min(2.0, 360 / max(1, out.width))
         out = out.resize((int(out.width * k), int(out.height * k)), Image.Resampling.LANCZOS)
-    elif out.width > 1300:
-        k = 1300 / out.width
-        out = out.resize((int(out.width * k), int(out.height * k)), Image.Resampling.LANCZOS)
     return out
+
+
+def render_reference_crop_jpeg(task_id: int, question_no: str, occurrence: int = 0) -> bytes | None:
+    """Enlarged crop of one standard-annotation question (green box)."""
+    ref, imgs = _open_preview_pages(task_id)
+    if not ref or not imgs:
+        return None
+    groups = _group(ref.get("questions") or [])
+    q = groups.get((_norm_no(question_no), int(occurrence or 0)))
+    if not q or not q.get("fragments"):
+        return None
+    img = _crop_with_boxes(imgs, q["fragments"], (22, 163, 74), upscale_to=1500)
+    if img is None:
+        return None
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=93)
+    return buf.getvalue()
 
 
 def render_compare_jpeg(run_id: int, question_no: str, occurrence: int = 0, side: str = "ref") -> bytes | None:

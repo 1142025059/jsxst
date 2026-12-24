@@ -292,6 +292,15 @@ async def get_task_reference_api(task_id: int):
     return ref or {"available": False, "task_id": task_id, "message": "该任务没有匹配的标准标注（仅 Task1–Task99 已录入）"}
 
 
+@app.get("/api/tasks/{task_id}/reference/crop")
+async def get_reference_crop_api(task_id: int, question_no: str = Query(...), occurrence: int = 0):
+    from .evaluation import render_reference_crop_jpeg
+    data = await asyncio.to_thread(render_reference_crop_jpeg, task_id, question_no, occurrence)
+    if not data:
+        raise HTTPException(status_code=404, detail="没有可展示的标准标注裁剪图")
+    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+
+
 @app.post("/api/runs/{run_id}/evaluate", status_code=202)
 async def evaluate_run_api(run_id: int, body: RunEvalBody):
     from .evaluation import start_single_evaluation

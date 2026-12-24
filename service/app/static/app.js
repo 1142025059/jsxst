@@ -1330,6 +1330,7 @@ function renderPageGallery() {
   let boxes = '';
   const isRef = g.mode === 'reference';
   let refSide = '';
+  let selectedItem = null;
   if (isRef) {
     const refQs = (g.reference && g.reference.questions) || [];
     const refItems = referenceQuestionKeys(refQs);
@@ -1339,13 +1340,14 @@ function renderPageGallery() {
       const frags = q.fragments || [];
       const pagesText = [...new Set(frags.map(f => f.page))].join(', ');
       const active = g.selectedKey === item.key;
+      if (active) selectedItem = { ...item, pagesText };
       sideHtml += `<button type="button" class="ref-question-item ${active ? 'active' : ''}" onclick="selectReferenceQuestion('${escapeHtml(item.key)}')">
         <span class="ref-question-no">Q${escapeHtml(item.number)}${item.occurrence ? ` <small>#${item.occurrence + 1}</small>` : ''}</span>
         <span class="ref-question-meta">${frags.length} 片 · 第 ${escapeHtml(pagesText)} 页</span>
       </button>`;
       for (const frag of frags) {
         if (Number(frag.page) !== pageNo) continue;
-        boxes += referenceBoxHtml(frag, page, `Q${item.number}`, active, item.key);
+        boxes += referenceBoxHtml(frag, page, `Q${item.number}`, false, item.key);
       }
     }
     refSide = `<aside class="ref-question-side">
@@ -1353,7 +1355,7 @@ function renderPageGallery() {
         <span>逐题标准标注</span>
         <span class="ref-question-count">${refItems.length} 题</span>
       </div>
-      ${g.selectedKey ? '<button type="button" class="ref-clear-selected" onclick="selectReferenceQuestion(\'' + escapeHtml(g.selectedKey) + '\')">取消聚焦</button>' : ''}
+      ${g.selectedKey ? '<button type="button" class="ref-clear-selected" onclick="selectReferenceQuestion(\'' + escapeHtml(g.selectedKey) + '\')">返回整页</button>' : ''}
       <div class="ref-question-list">${sideHtml}</div>
     </aside>`;
   } else if (g.withBoxes) {
@@ -1367,31 +1369,45 @@ function renderPageGallery() {
   const boxCount = (boxes.match(/class="gallery-box/g) || []).length;
   const modeTitle = isRef ? '标准标注（绿框）' : (g.withBoxes ? '识别结果标注（红框）' : '原图');
   const boxLabel = isRef ? '标准标注框' : '识别框';
+  const zoomMode = isRef && selectedItem;
+  const zoomUrl = zoomMode
+    ? `/api/tasks/${g.reference.task_id}/reference/crop?question_no=${encodeURIComponent(selectedItem.number)}&occurrence=${selectedItem.occurrence || 0}`
+    : '';
   root = document.createElement('div');
   root.id = 'pageGallery';
   root.className = 'page-gallery';
   root.innerHTML = `
     <div class="page-gallery-bar">
       <div class="page-gallery-title">
-        ${modeTitle}
-        <span class="page-gallery-meta">第 ${escapeHtml(pageNo)} 页 · ${g.index + 1} / ${g.pages.length}${g.withBoxes ? ` · 本页 ${boxCount} 个${boxLabel}` : ''}${isRef && g.reference.raw_task ? ` · ${escapeHtml(g.reference.raw_task)}` : ''}</span>
+        ${zoomMode ? `Q${escapeHtml(selectedItem.number)} 标准标注放大图` : modeTitle}
+        <span class="page-gallery-meta">${zoomMode
+          ? `第 ${escapeHtml(selectedItem.pagesText)} 页 · ${selectedItem.question.fragments.length} 片${g.reference.raw_task ? ` · ${escapeHtml(g.reference.raw_task)}` : ''}`
+          : `第 ${escapeHtml(pageNo)} 页 · ${g.index + 1} / ${g.pages.length}${g.withBoxes ? ` · 本页 ${boxCount} 个${boxLabel}` : ''}${isRef && g.reference.raw_task ? ` · ${escapeHtml(g.reference.raw_task)}` : ''}`}
+        </span>
       </div>
       <button type="button" class="page-gallery-close" onclick="closePageGallery()" title="关闭">✕</button>
     </div>
     <div class="page-gallery-main">
       ${refSide}
+      ${zoomMode ? `
+      <div class="page-gallery-stage">
+        <div class="page-gallery-canvas ref-zoom-canvas">
+          <div class="ref-zoom-title">Q${escapeHtml(selectedItem.number)} <span>标准标注绿框 · 放大展示</span></div>
+          <img class="ref-zoom-img" src="${escapeHtml(zoomUrl)}" alt="Q${escapeHtml(selectedItem.number)} 标准标注放大图" />
+        </div>
+      </div>` : `
       <div class="page-gallery-stage">
         <button type="button" class="page-gallery-nav" onclick="stepPageGallery(-1)" ${g.index <= 0 ? 'disabled' : ''} title="上一张">‹</button>
         <div class="page-gallery-canvas">
-          <div class="page-gallery-overlay-wrap ${isRef && g.selectedKey ? 'has-selected' : ''}">
+          <div class="page-gallery-overlay-wrap">
             <img src="${escapeHtml(page.preview_url)}" alt="第 ${escapeHtml(pageNo)} 页原图" />
             ${boxes}
           </div>
         </div>
         <button type="button" class="page-gallery-nav" onclick="stepPageGallery(1)" ${g.index >= g.pages.length - 1 ? 'disabled' : ''} title="下一张">›</button>
-      </div>
+      </div>`}
     </div>
-    <div class="page-gallery-hint">← / → 切换图片 · Esc 关闭${isRef ? ' · 点击左侧题目定位并高亮该题标注' : ''}</div>`;
+    <div class="page-gallery-hint">${zoomMode ? '点击左侧其他题目切换放大图 · 点击“返回整页”查看整页标注' : `← / → 切换图片 · Esc 关闭${isRef ? ' · 点击左侧题目放大查看该题标准标注' : ''}`}</div>`;
   root.onclick = (e) => { if (e.target === root) closePageGallery(); };
   document.body.appendChild(root);
   if (isRef) {
