@@ -523,11 +523,16 @@ def _crop_with_boxes(imgs: list[Image.Image], frags: list[dict[str, Any]], color
         W, H = im.size
         x1, y1, x2, y2 = _clip_box(f["bbox"], W, H)
         pad = 8
-        cx1, cy1 = max(0, x1 - pad), max(0, y1 - pad)
-        cx2, cy2 = min(W, x2 + pad), min(H, y2 + pad)
-        if cx2 <= cx1 or cy2 <= cy1:
-            continue
-        crop = im.crop((cx1, cy1, cx2, cy2)).copy()
+        # Expand by pad even when the box touches the page edge: areas outside
+        # the page become white canvas so the annotation border never touches
+        # the crop edge (and never gets rounded by UI border-radius).
+        cx1, cy1 = x1 - pad, y1 - pad
+        cx2, cy2 = x2 + pad, y2 + pad
+        crop = Image.new("RGB", (cx2 - cx1, cy2 - cy1), "white")
+        sx1, sy1 = max(0, cx1), max(0, cy1)
+        sx2, sy2 = min(W, cx2), min(H, cy2)
+        if sx2 > sx1 and sy2 > sy1:
+            crop.paste(im.crop((sx1, sy1, sx2, sy2)), (sx1 - cx1, sy1 - cy1))
         dr = ImageDraw.Draw(crop)
         dr.rectangle([x1 - cx1, y1 - cy1, x2 - cx1 - 1, y2 - cy1 - 1], outline=color, width=3)
         chunks.append(crop)

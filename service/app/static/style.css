@@ -977,6 +977,6 @@ button, input, textarea { font: inherit; }
 .ref-zoom-title span { color: #94a3b8; font-weight: 400; font-size: 12px; margin-left: 8px; }
 .ref-zoom-img {
   max-width: 100%; max-height: calc(100vh - 190px); width: auto; height: auto;
-  object-fit: contain; border-radius: 10px; background: #fff;
+  object-fit: contain; border-radius: 0; background: #fff;
   box-shadow: 0 16px 42px rgba(0,0,0,.45);
 }
