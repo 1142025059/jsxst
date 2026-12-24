@@ -1,10 +1,11 @@
-"""A1-64 workflow strategy (best judge-v2 version across the five eval sets).
+"""Synced workflow strategy: A1-67 no-column pipeline + A1-68 duplicate-ink cleanup.
 
-Stages (implementation from scripts/A1-64/):
+Stages:
   1. extract_qwen35_ocr.py       qwen3.5-ocr line-level OCR (parallel DashScope calls)
-  2. build_candidates_nomerge.py local candidate blocks + candidate_filter pseudo-figure filter
-  3. run_grouping_v32.py         deepseek-flash thinking semantic grouping (external calls)
-  4. run_clean.py                rule postprocess + deepseek-flash all-block VLM cleanup
+  2. no-column candidate blocks  whole-page OCR lines + residual figure blocks (A1-67)
+  3. run_grouping_v32.py         deepseek-flash thinking semantic grouping (no column table)
+  4. no-column spatial clean     spatial fragment clustering + deepseek-flash all-block VLM cleanup
+  5. global duplicate check      conservative cross-question duplicate-ink erase (A1-68, no reference)
 
 Each run gets its own workspace under service/data/runs/run_<id>/workflow so runs cannot
 overwrite each other's predictions/freeze files.
@@ -22,6 +23,12 @@ from pathlib import Path
 from typing import Any
 
 from ..config import DATA_DIR, PROJECT_ROOT, ensure_runtime_env, get_env
+from .workflow_pipeline import (
+    apply_global_duplicate_cleanup,
+    build_candidates_no_columns,
+    build_prompt_no_columns,
+    run_clean_no_columns,
+)
 from .common import (
     StrategyError,
     StrategyResult,
@@ -155,23 +162,11 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
     if ocr_errors:
         raise StrategyError("工作流 OCR 阶段存在失败页面: " + "; ".join(ocr_errors[:4]), usage_records)
 
-    # ---------- Stage 2: candidate blocks + pseudo-figure filter (local) ----------
+    # ---------- Stage 2: no-column whole-page candidates + pseudo-figure filter (A1-67) ----------
     t0 = time.perf_counter()
     try:
-        m_cand = _load_module(SCRIPTS / "build_candidates_nomerge.py", f"{run_tag}_cand")
-        m_cand.INPUT = input_dir
-        m_cand.OUTBASE = work
-        m_cand.TASKS = tasks
-        _run_main(m_cand, ["build_candidates", "--engine", "qwen3.5-ocr", "--tag", "candidates"])
-
-        blocks_path = work / "candidates" / "t1" / "blocks.json"
-        raw_doc = json.loads(blocks_path.read_text(encoding="utf-8"))
-        raw_blocks = raw_doc.get("blocks") or []
-        (work / "candidates" / "t1" / "blocks_raw.json").write_text(
-            json.dumps(raw_doc, ensure_ascii=False, indent=2), encoding="utf-8")
-        m_filter = _load_module(SCRIPTS / "candidate_filter.py", f"{run_tag}_filter")
-        filtered_doc, dropped_pseudo = m_filter.filter_blocks_doc(raw_doc, input_dir, names)
-        blocks_path.write_text(json.dumps(filtered_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        filtered_doc, dropped_pseudo, raw_count = build_candidates_no_columns(
+            work, input_dir, names, task_id=1)
     except Exception as exc:
         raise StrategyError(f"工作流候选块阶段异常: {type(exc).__name__}: {exc}", usage_records) from exc
     stage_timings_ms["candidates"] = round((time.perf_counter() - t0) * 1000)
@@ -179,10 +174,8 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
     blocks = filtered_doc.get("blocks") or []
     blocks_by_id = {b["id"]: b for b in blocks}
 
-    # A1-64 expects a stage directory <proj>/data/A1-64/<tag> holding group_think / rule_post / clean.
-    a1root = work / "a1_64"
-    stage_dir = a1root / "data" / "A1-64" / "service"
-    group_out = stage_dir / "group_think"
+    # Synced pipeline keeps research-stage paths directly under the isolated run workspace.
+    group_out = work / "group_think"
 
     # ---------- Stage 3: deepseek-flash thinking semantic grouping ----------
     t0 = time.perf_counter()
@@ -198,6 +191,9 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
         m_group.TASKS = tasks
         m_group.PARAMS = {"thinking": {"type": "enabled"}}
         m_group.MAX_TOKENS = 8192
+        # A1-67 direct blocks prompt: no column number in the candidate table.
+        m_group.build_prompt = lambda ti, blks, imgs, _m=m_group: build_prompt_no_columns(
+            _m.PROMPT_FILE, _m.SCHEMA_FILE, blks, imgs)
         _run_main(m_group, ["group", "--live"])
     except Exception as exc:
         group_error = f"{type(exc).__name__}: {exc}"
@@ -248,25 +244,27 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
         msg = d_error_from_pred or group_error or "未生成分组结果"
         raise StrategyError(f"工作流分组阶段失败: {msg}", usage_records)
 
-    # ---------- Stage 4: rule postprocess + VLM all-block clean (A1-64) ----------
+    # ---------- Stage 4: spatial fragments + VLM all-block clean (A1-67, no column key) ----------
     t0 = time.perf_counter()
     try:
-        m_clean = _load_module(SCRIPTS / "run_clean.py", f"{run_tag}_clean")
-        m_clean.PROJ = a1root
-        # run_clean uses PROJ/data/A1-64/<tag> for its stage outputs; --base test maps to D36.
-        m_clean.D36 = work
-        m_clean.D57 = work
-        m_clean.D61 = work
-        m_clean.D61B = work
-        _run_main(m_clean, ["clean", "--base", "test", "--tag", "service", "--workers", str(workers)])
+        run_clean_no_columns(work, input_dir, names, task_id=1, workers=workers,
+                             key=get_env("DEEPSEEK_API_KEY"), group_mod=m_group)
     except Exception as exc:
         raise StrategyError(f"工作流清洗阶段异常: {type(exc).__name__}: {exc}", usage_records) from exc
     stage_timings_ms["clean"] = round((time.perf_counter() - t0) * 1000)
 
-    clean_dir = stage_dir / "clean"
+    clean_dir = work / "clean"
     clean_pred_path = clean_dir / "predictions.json"
     if not clean_pred_path.exists():
         raise StrategyError("工作流清洗阶段未生成 predictions.json", usage_records)
+
+    # ---------- Stage 5: conservative global duplicate-ink cleanup (A1-68) ----------
+    t0 = time.perf_counter()
+    try:
+        dup_stats = apply_global_duplicate_cleanup(work, input_dir, names, task_id=1)
+    except Exception as exc:
+        raise StrategyError(f"全局重复墨迹校验阶段异常: {type(exc).__name__}: {exc}", usage_records) from exc
+    stage_timings_ms["dup_check"] = round((time.perf_counter() - t0) * 1000)
 
     # Aggregate VLM cleanup usage (one JSON per called question, retry_log keeps every attempt).
     c_calls = c_prompt = c_completion = c_total = 0
@@ -410,13 +408,14 @@ def _run_workflow_locked(page_rows: list[dict], run_dir: Path) -> StrategyResult
             "ocr_pages": total_pages,
             "ocr_lines": ocr_lines,
             "candidate_blocks": len(blocks),
-            "candidate_blocks_raw": len(raw_blocks),
+            "candidate_blocks_raw": raw_count,
             "filtered_pseudo_figures": len(dropped_pseudo),
             "group_attempts": d_calls,
             "reported_models": d_reported_models,
             "clean_calls": c_calls,
             "clean_questions": c_called_questions,
             "clean_errors": c_errors,
-            "strategy_note": "切题工作流（A1-64）：qwen3.5-ocr 行定位 → 候选块+伪图示过滤 → deepseek-flash thinking 分组 → 规则扩框 + deepseek-flash 全块清洗。",
+            "dup_check": dup_stats,
+            "strategy_note": "切题工作流（A1-67 + A1-68）：qwen3.5-ocr 全页行定位 → 不分栏候选块 + 伪图示过滤 → deepseek-flash thinking 分组（不含栏号）→ 空间聚类片段 + 全块 VLM 清洗 → 全局重复墨迹校验与擦除。",
         },
     )

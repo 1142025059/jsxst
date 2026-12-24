@@ -171,7 +171,31 @@ def crop_image_from_pages(page_previews: dict[int, Path], fragments: list[dict],
         py1 = min(H, int(round(y1 * H)) + pad)
         if px1 <= px0 or py1 <= py0:
             continue
-        parts.append(im.crop((px0, py0, px1, py1)))
+        part = im.crop((px0, py0, px1, py1))
+        # Strict block masking: if this fragment was built from several selected
+        # blocks, keep only pixels inside those selected block rects; everything
+        # else inside the expanded/merged bbox stays white.
+        mask_rects = frag.get("mask_rects") or []
+        if not mask_rects and frag.get("mask_rects_norm"):
+            mask_rects = [
+                [r[0] * W, r[1] * H, r[2] * W, r[3] * H]
+                for r in frag.get("mask_rects_norm") or []
+                if isinstance(r, (list, tuple)) and len(r) == 4
+            ]
+        if mask_rects:
+            masked = Image.new("RGB", part.size, "white")
+            for r in mask_rects:
+                try:
+                    rx0, ry0, rx1, ry1 = [int(round(float(v))) for v in r]
+                except Exception:
+                    continue
+                ix0, iy0 = max(px0, rx0), max(py0, ry0)
+                ix1, iy1 = min(px1, rx1), min(py1, ry1)
+                if ix1 <= ix0 or iy1 <= iy0:
+                    continue
+                masked.paste(im.crop((ix0, iy0, ix1, iy1)), (ix0 - px0, iy0 - py0))
+            part = masked
+        parts.append(part)
     if not parts:
         return
     width = max(p.width for p in parts) + 20

@@ -60,14 +60,8 @@ STRATEGIES = {
     "workflow_7bad": {
         "id": "workflow_7bad",
         "name": "切题工作流",
-        "description": "",
-        "cost_hint": "",
-    },
-    "agent_vision": {
-        "id": "agent_vision",
-        "name": "Agent 视觉提取",
-        "description": "",
-        "cost_hint": "",
+        "description": "A1-67 + A1-68：qwen3.5-ocr 全页行级 OCR → 不分栏候选块与伪图示过滤 → deepseek-flash thinking 语义分组 → 空间聚类片段与全块 VLM 清洗 → 全局重复墨迹校验与擦除。",
+        "cost_hint": "按页计费：qwen3.5-ocr 按 token 估算（输入 ¥0.5/M、输出 ¥2/M）；deepseek-flash 分组与清洗按 token 估算。",
     },
 }
 
@@ -129,9 +123,6 @@ def missing_credentials(strategy: str) -> list[str]:
     elif strategy == "workflow_7bad":
         if not get_env("DASHSCOPE_API_KEY", "QWEN_API_KEY"):
             missing.append("DASHSCOPE_API_KEY")
-        if not get_env("DEEPSEEK_API_KEY"):
-            missing.append("DEEPSEEK_API_KEY")
-    elif strategy == "agent_vision":
         if not get_env("DEEPSEEK_API_KEY"):
             missing.append("DEEPSEEK_API_KEY")
     return missing

@@ -45,12 +45,9 @@
      - 将任务的有序页面合成为一个多页 PDF 提交；
      - **只做一条轻量规则**：同一个 `ResultList` 中的多个 `Coord` 按其 `CoordPageIndex` 合并为同一道题的多个片段（覆盖跨栏/跨页）；不做扩框、空白涂白、孤儿合并等额外后处理；空文本整题条目原样保留。
      - 提交接口不自动重试，避免重复计费；同一 `JobId` 轮询查询不计费。
-   - `workflow_7bad`：`scripts/A1-64` 切题工作流（judge v2 五套评估集综合通过率 99.66%，当前工作流最好版本）。
-     - `qwen3.5-ocr` 行级 OCR → 本地候选块与伪图示过滤 → `deepseek-flash` thinking 语义分组 → 规则扩框 + `deepseek-flash` 全块 VLM 清洗；
-     - 每次运行使用独立工作目录 `service/data/runs/run_<id>/workflow`，不会覆盖历史结果。
-   - `agent_vision`：Agent 视觉提取（纯图片 + 本地墨迹投影带工具，不调用 OCR/不读参考标注）。
-     - 本地 Python 计算每页墨迹投影带并画出带编号的标注原图 → `deepseek-flash` 逐页视觉 Agent 分类题目/大题标题/续片/页眉页脚，选择墨迹带范围 → 本地按 Agent 选择转 bbox 并跨页合并续片；
-     - 页级请求并行，仅在题号不连续/重复时追加一次 Agent 自检修正调用；不做规则涂白或删减。
+   - `workflow_7bad`：A1-67 + A1-68 切题工作流（当前同步版本）。
+     - `qwen3.5-ocr` 全页行级 OCR → 不分栏候选块与伪图示过滤 → `deepseek-flash` thinking 语义分组（候选表不含栏号）→ 空间聚类片段 + 规则扩框 + `deepseek-flash` 全块 VLM 清洗 → 全局重复墨迹校验与擦除（A1-68，保守保护，无参考标注）；
+     - 每次运行使用独立工作目录 `service/data/runs/run_<id>/workflow`，不会覆盖历史结果；重复墨迹清理后的裁图写入 `clean/crops/predicted_dup/`，并保留 `clean/crops/predicted/` 原图与 `clean/dup_check/decisions.json`。
 3. **统计与成本**
    - 记录每次解析的开始/结束时间、总耗时（`duration_ms`）；
    - 统计外部调用次数：`api_calls`（提交+轮询或 LLM 调用总次数）、`llm_calls`、`other_calls`；
@@ -77,7 +74,7 @@
 - `POST /api/tasks/batch`（multipart：`collection_id`、`files` 多个 PDF）
 - `GET /api/tasks/{id}`、`DELETE /api/tasks/{id}`
 - `PUT /api/tasks/{id}/files/order`（`{"file_ids": [...]}` 调整文件顺序）
-- `POST /api/tasks/{id}/runs`（`{"strategy": "tencent_async" | "workflow_7bad" | "agent_vision", "config": {...}}`，同步返回解析结果）
+- `POST /api/tasks/{id}/runs`（`{"strategy": "tencent_async" | "workflow_7bad", "config": {...}}`，同步返回解析结果）
 - `GET /api/tasks/{id}/runs`、`GET /api/runs/{run_id}`
 - `/media/...`：预览页、裁剪图与原文件静态访问
 
@@ -94,8 +91,8 @@ service/
 │   ├── strategies/
 │   │   ├── common.py    # StrategyResult / 成本计算
 │   │   ├── tencent.py   # 腾讯云异步试卷切题
-│   │   ├── workflow.py  # A1-64 工作流封装
-│   │   └── agent.py     # Agent 视觉提取（墨迹带辅助 + deepseek-flash）
+│   │   ├── workflow.py  # A1-67 + A1-68 工作流封装
+│   │   └── workflow_pipeline.py  # 不分栏候选/空间聚类清洗/全局重复墨迹校验
 │   └── static/          # 前端 index.html / app.js / style.css
 ├── requirements.txt
 └── README.md
