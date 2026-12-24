@@ -388,7 +388,7 @@ function taskStatusHtml(t) {
     </div>`;
   }
   return `<div class="task-status">
-    <button class="task-result-btn" onclick="openResultModal(${t.id})" title="查看最新解析结果">
+    <button class="task-result-btn" onclick="openResultModal(${t.id})" title="查看各解析方案的最新结果">
       ${statusPill(last.status)}
       <span class="task-result-label">查看解析结果</span>
     </button>
@@ -818,7 +818,7 @@ async function startCollectionParse() {
   }
 }
 
-/* ---------- result modal: latest run by default, history switchable ---------- */
+/* ---------- result modal: latest run per strategy ---------- */
 async function openResultModal(taskId) {
   state.activeRunId = null;
   state.activeRun = null;
@@ -859,8 +859,8 @@ function renderResultHistory() {
   const d = state.resultDetail;
   const sel = $('#resultRunSelect');
   if (!d || !d.runs) { sel.innerHTML = ''; return; }
-  sel.innerHTML = d.runs.map((r, idx) => `
-    <option value="${r.id}">${idx === 0 ? '最新 · ' : ''}#${r.id} · ${escapeHtml(fmtTime(r.started_at || r.queued_at))} · ${escapeHtml(r.strategy_label || r.strategy)} · ${escapeHtml(statusLabel(r.status))} · ${r.question_count} 题</option>`).join('');
+  sel.innerHTML = d.runs.map(r => `
+    <option value="${r.id}">${escapeHtml(r.strategy_label || r.strategy)} · #${r.id} · ${escapeHtml(fmtTime(r.started_at || r.queued_at))} · ${escapeHtml(statusLabel(r.status))} · ${r.question_count} 题</option>`).join('');
   if (state.activeRunId) sel.value = String(state.activeRunId);
 }
 
