@@ -847,3 +847,47 @@ button, input, textarea { font: inherit; }
   .sidebar { width: 100%; height: auto; border-right: none; border-bottom: 1px solid var(--border); }
   .main { height: auto; padding: 18px 14px 50px; overflow: visible; }
 }
+/* ---------- standard reference boxes (green) ---------- */
+.gallery-box.ref-box { border-color: #16a34a; background: rgba(22, 163, 74, .12); }
+.gallery-box.ref-box .gallery-box-label { background: #16a34a; }
+
+/* ---------- one-click evaluation modal ---------- */
+.modal-card.modal-eval { width: min(940px, 96vw); max-height: 90vh; overflow-y: auto; }
+.eval-note { margin: 4px 0 0; }
+.eval-setup { padding: 4px 0 2px; }
+.eval-target { background: #f8fafc; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font-size: 13px; margin-bottom: 12px; }
+.eval-llm-toggle { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; line-height: 1.5; margin-bottom: 12px; }
+.eval-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.eval-progress { margin: 10px 0; padding: 9px 12px; border-radius: 9px; background: var(--primary-soft); color: var(--primary-dark); font-size: 13px; }
+.eval-meta-line { color: var(--muted); font-size: 12px; margin: 6px 0 10px; }
+.eval-summary-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin: 8px 0 14px; }
+.eval-card { border: 1px solid var(--border); border-radius: 11px; padding: 10px 12px; background: #fcfdff; }
+.eval-card.pass { border-color: #bbf7d0; background: var(--ok-soft); }
+.eval-card.flag { border-color: #fecaca; background: var(--danger-soft); }
+.eval-card-label { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+.eval-card-value { font-size: 19px; font-weight: 800; margin: 3px 0 2px; }
+.eval-card-sub { font-size: 11px; color: var(--muted); }
+.eval-section-title { font-weight: 700; font-size: 13.5px; margin: 12px 0 8px; }
+.eval-empty { padding: 14px; border: 1px dashed var(--border); border-radius: 10px; color: var(--muted); text-align: center; font-size: 13px; background: #fafbfe; }
+.eval-flag-list { display: flex; flex-direction: column; gap: 8px; }
+.eval-flag-card { border: 1px solid var(--border); border-radius: 10px; padding: 9px 11px; background: #fff; }
+.eval-flag-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.eval-qno { font-weight: 700; color: var(--text); }
+.eval-reasons { color: var(--danger); font-size: 12.5px; font-weight: 600; }
+.eval-pill { font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px; }
+.eval-pill.pass { background: var(--ok-soft); color: var(--ok); border: 1px solid #bbf7d0; }
+.eval-pill.fail { background: var(--danger-soft); color: var(--danger); border: 1px solid #fecaca; }
+.eval-pill.pending { background: #f1f5f9; color: var(--muted); }
+.eval-frag-list { margin: 6px 0 0 18px; padding: 0; font-size: 12px; color: var(--muted); }
+.eval-llm-row { margin-top: 6px; font-size: 12.5px; color: #334155; background: #f8fafc; border-radius: 7px; padding: 6px 8px; }
+.eval-batch-total { font-weight: 700; font-size: 13px; margin: 8px 0 10px; }
+.eval-batch-list { display: flex; flex-direction: column; gap: 6px; }
+.eval-batch-item { border: 1px solid var(--border); border-radius: 9px; background: #fff; overflow: hidden; }
+.eval-batch-row { display: grid; grid-template-columns: 1.5fr 1.4fr .8fr 1.3fr 1.4fr; gap: 8px; padding: 9px 10px; font-size: 12.5px; align-items: center; }
+.eval-batch-task { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.eval-batch-method { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.eval-batch-status { color: var(--primary); font-weight: 600; }
+.eval-batch-score { font-variant-numeric: tabular-nums; }
+.eval-batch-llm { color: var(--muted); font-size: 12px; }
+.eval-batch-details { border-top: 1px solid var(--border); padding: 7px 10px 10px; font-size: 12.5px; }
+.eval-batch-details summary { cursor: pointer; color: var(--primary); margin-bottom: 6px; }

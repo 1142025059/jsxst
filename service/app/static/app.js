@@ -27,6 +27,7 @@ const state = {
   questionSearch: '',
   showAllBoxes: false,
   pageGallery: null,
+  evaluation: null,
   uploadFiles: [],
   batchFiles: [],
   pendingDeleteTaskId: null,
@@ -1237,8 +1238,42 @@ function openPageGallery(withBoxes) {
   const pages = ((detail && detail.pages) || []).slice()
     .sort((a, b) => Number(a.page_order) - Number(b.page_order));
   if (!pages.length) { toast('当前任务没有可查看的原页图片', true); return; }
-  state.pageGallery = { pages, withBoxes: !!withBoxes, index: 0 };
+  state.pageGallery = { pages, withBoxes: !!withBoxes, mode: withBoxes ? 'pred' : 'origin', index: 0 };
   renderPageGallery();
+}
+
+async function openReferenceGallery() {
+  const detail = state.resultDetail;
+  const task = detail && detail.task;
+  if (!task) return;
+  const pages = ((detail && detail.pages) || []).slice()
+    .sort((a, b) => Number(a.page_order) - Number(b.page_order));
+  if (!pages.length) { toast('当前任务没有可查看的原页图片', true); return; }
+  try {
+    const ref = await api(`/api/tasks/${task.id}/reference`);
+    if (!ref || !ref.available) {
+      toast((ref && ref.message) || '该任务没有标准标注', true);
+      return;
+    }
+    state.pageGallery = { pages, reference: ref, mode: 'reference', withBoxes: true, index: 0 };
+    renderPageGallery();
+  } catch (e) {
+    toast(`加载标准标注失败: ${e.message}`, true);
+  }
+}
+
+function referenceBoxHtml(frag, page, label) {
+  const W = Number(page.width) || 0;
+  const H = Number(page.height) || 0;
+  if (!W || !H || !frag.bbox || frag.bbox.length !== 4) return '';
+  const x0 = Math.max(0, Math.min(1, Number(frag.bbox[0]) / W));
+  const y0 = Math.max(0, Math.min(1, Number(frag.bbox[1]) / H));
+  const x1 = Math.max(0, Math.min(1, Number(frag.bbox[2]) / W));
+  const y1 = Math.max(0, Math.min(1, Number(frag.bbox[3]) / H));
+  if (x1 <= x0 || y1 <= y0) return '';
+  return `<div class="gallery-box ref-box" style="left:${x0 * 100}%;top:${y0 * 100}%;width:${(x1 - x0) * 100}%;height:${(y1 - y0) * 100}%">
+    <span class="gallery-box-label">${escapeHtml(label)}</span>
+  </div>`;
 }
 
 function closePageGallery() {
@@ -1264,7 +1299,16 @@ function renderPageGallery() {
   const page = g.pages[g.index];
   const pageNo = Number(page.page_order);
   let boxes = '';
-  if (g.withBoxes) {
+  const isRef = g.mode === 'reference';
+  if (isRef) {
+    const refQuestions = (g.reference && g.reference.questions) || [];
+    for (const q of refQuestions) {
+      for (const frag of (q.fragments || [])) {
+        if (Number(frag.page) !== pageNo) continue;
+        boxes += referenceBoxHtml(frag, page, `Q${q.number}`);
+      }
+    }
+  } else if (g.withBoxes) {
     for (const q of (state.activeRun && state.activeRun.questions) || []) {
       for (const frag of (q.fragments || [])) {
         if (Number(frag.page) !== pageNo) continue;
@@ -1272,15 +1316,17 @@ function renderPageGallery() {
       }
     }
   }
-  const boxCount = (boxes.match(/class="gallery-box"/g) || []).length;
+  const boxCount = (boxes.match(/class="gallery-box/g) || []).length;
+  const modeTitle = isRef ? '标准标注（绿框）' : (g.withBoxes ? '识别结果标注（红框）' : '原图');
+  const boxLabel = isRef ? '标准标注框' : '识别框';
   root = document.createElement('div');
   root.id = 'pageGallery';
   root.className = 'page-gallery';
   root.innerHTML = `
     <div class="page-gallery-bar">
       <div class="page-gallery-title">
-        ${g.withBoxes ? '识别结果标注' : '原图'}
-        <span class="page-gallery-meta">第 ${escapeHtml(pageNo)} 页 · ${g.index + 1} / ${g.pages.length}${g.withBoxes ? ` · 本页 ${boxCount} 个识别框` : ''}</span>
+        ${modeTitle}
+        <span class="page-gallery-meta">第 ${escapeHtml(pageNo)} 页 · ${g.index + 1} / ${g.pages.length}${g.withBoxes ? ` · 本页 ${boxCount} 个${boxLabel}` : ''}${isRef && g.reference.raw_task ? ` · ${escapeHtml(g.reference.raw_task)}` : ''}</span>
       </div>
       <button type="button" class="page-gallery-close" onclick="closePageGallery()" title="关闭">✕</button>
     </div>
@@ -1297,6 +1343,211 @@ function renderPageGallery() {
     <div class="page-gallery-hint">← / → 切换图片 · Esc 关闭</div>`;
   root.onclick = (e) => { if (e.target === root) closePageGallery(); };
   document.body.appendChild(root);
+}
+
+/* ---------- one-click strict evaluation (+ optional LLM judge) ---------- */
+const EVAL_REASON_LABELS = {
+  missing_pred_question: '预测缺失该题',
+  extra_pred_question: '预测多出该题',
+  fragment_count_mismatch: '片段数不一致',
+  page_sequence_mismatch: '页序不一致',
+  ink_diff: '墨迹差异',
+};
+
+function evalReasonText(reasons) {
+  return (reasons || []).map(r => EVAL_REASON_LABELS[r] || r).join('、');
+}
+
+function evalVerdictPill(v) {
+  if (v === 'pass') return '<span class="eval-pill pass">LLM pass</span>';
+  if (v === 'fail') return '<span class="eval-pill fail">LLM fail</span>';
+  return '<span class="eval-pill pending">未判定</span>';
+}
+
+function renderEvalFlagsHtml(res) {
+  const flags = (res && res.flags) || [];
+  if (!flags.length) return '<div class="eval-empty">严格评测全部通过，无未通过项</div>';
+  const llmRows = (res.llm && res.llm.judged) || [];
+  const llmMap = new Map();
+  for (const r of llmRows) llmMap.set(`${r.question_no}-${r.occurrence || 0}`, r);
+  return `<div class="eval-flag-list">${flags.map(fl => {
+    const rr = llmMap.get(`${fl.question_no}-${fl.occurrence || 0}`);
+    const fragRows = (fl.fragments || []).filter(f => f.miss_px != null).map(f =>
+      `<li>第 ${escapeHtml(f.page)} 页 · miss ${fmtNum(f.miss_px)} px · extra ${fmtNum(f.extra_px)} px</li>`).join('');
+    return `<div class="eval-flag-card">
+      <div class="eval-flag-head">
+        <span class="eval-qno">Q${escapeHtml(fl.question_no)}${fl.occurrence ? `（同号第 ${fl.occurrence + 1} 个）` : ''}</span>
+        <span class="eval-reasons">${escapeHtml(evalReasonText(fl.reasons))}</span>
+        ${rr ? evalVerdictPill(rr.verdict) : ''}
+      </div>
+      ${fragRows ? `<ul class="eval-frag-list">${fragRows}</ul>` : ''}
+      ${rr ? `<div class="eval-llm-row">LLM：${escapeHtml(rr.category || '—')} · 置信度 ${escapeHtml(rr.confidence || '—')} · ${escapeHtml(rr.reason || rr.parse_error || '')}${rr.source === 'rule' ? '（规则直接判 fail，未调用 LLM）' : ''}</div>` : ''}
+    </div>`;
+  }).join('')}</div>`;
+}
+
+function renderEvalDetailHtml(res, meta) {
+  if (!res) return '';
+  if (res.available === false) {
+    return `<div class="eval-empty">${escapeHtml(res.message || meta?.error || '评测不可用')}</div>`;
+  }
+  const s = res.summary || {};
+  const llm = res.llm || {};
+  const llmCard = llm.enabled ? `
+    <div class="eval-card"><div class="eval-card-label">LLM 复核</div>
+      <div class="eval-card-value">${llm.error ? escapeHtml(llm.error) : `${fmtNum(llm.pass)} pass / ${fmtNum(llm.fail)} fail${llm.errors ? ` / ${fmtNum(llm.errors)} 失败` : ''}`}</div>
+      <div class="eval-card-sub">${llm.used != null ? `调用 ${fmtNum(llm.used)} 次 · ${escapeHtml(llm.model || 'deepseek-flash')}` : ''}</div>
+    </div>` : '';
+  return `
+    <div class="eval-summary-strip">
+      <div class="eval-card ${s.fully_passed ? 'pass' : 'flag'}"><div class="eval-card-label">严格通过</div>
+        <div class="eval-card-value">${fmtNum(s.passed)} / ${fmtNum(s.total_ref_questions)}</div>
+        <div class="eval-card-sub">题目完全匹配（0 容差）</div>
+      </div>
+      <div class="eval-card"><div class="eval-card-label">严格通过率</div>
+        <div class="eval-card-value">${Number(s.pass_rate || 0).toFixed(2)}%</div>
+        <div class="eval-card-sub">预测共 ${fmtNum(s.pred_questions)} 题</div>
+      </div>
+      <div class="eval-card ${s.flagged ? 'flag' : 'pass'}"><div class="eval-card-label">严格未通过</div>
+        <div class="eval-card-value">${fmtNum(s.flagged)}</div>
+        <div class="eval-card-sub">缺失 ${fmtNum(s.missing_pred_questions)} · 多出 ${fmtNum(s.extra_pred_questions)}</div>
+      </div>
+      ${llmCard}
+    </div>
+    <div class="eval-section-title">未通过明细</div>
+    ${renderEvalFlagsHtml(res)}`;
+}
+
+function renderSearchableFlags(res) { return res; }
+
+function evalMetaLine(meta) {
+  if (!meta) return '';
+  const parts = [];
+  if (meta.strategy_label || meta.strategy) parts.push(meta.strategy_label || meta.strategy);
+  if (meta.run_id) parts.push(`#${meta.run_id}`);
+  if (meta.status) parts.push(meta.status);
+  if (meta.duration_ms != null) parts.push(fmtMs(meta.duration_ms));
+  return parts.join(' · ');
+}
+
+function openEvaluateModal(mode) {
+  if (mode === 'collection') {
+    const c = state.currentCollection;
+    if (!c) { toast('请先进入任务集合', true); return; }
+    state.evaluation = { mode: 'collection', collectionId: c.id, token: Date.now() };
+    $('#evalModalTitle').textContent = `一键评测 · ${c.name}`;
+    $('#evalTitleHint').textContent = '对集合内每个任务的最新一次成功解析结果进行评测（仅 Task1–Task99 有标准标注）';
+    $('#evalTargetHint').textContent = '评测支持任务集合级别：逐任务输出严格通过数；LLM 默认关闭，可勾选开启。';
+    $('#evalStartBtn').textContent = '开始严格评测';
+  } else {
+    const run = state.activeRun;
+    const detail = state.resultDetail;
+    if (!run || !detail || !detail.task) { toast('请先打开一个解析结果', true); return; }
+    if (run.status !== 'success') { toast('当前结果尚未解析成功，无法评测', true); return; }
+    state.evaluation = { mode: 'run', runId: run.id, taskId: detail.task.id, token: Date.now() };
+    $('#evalModalTitle').textContent = `一键评测 · ${detail.task.name || ''}`;
+    $('#evalTitleHint').textContent = '对当前显示的单次解析结果进行严格评测';
+    $('#evalTargetHint').textContent = `当前结果：${currentRunSummary(run)}`;
+    $('#evalStartBtn').textContent = '开始严格评测';
+  }
+  const toggle = $('#evalLlmToggle');
+  toggle.checked = false;
+  toggle.onchange = () => {
+    $('#evalStartBtn').textContent = toggle.checked ? '开始评测（含 LLM 复核）' : '开始严格评测';
+  };
+  $('#evalProgress').classList.add('hidden');
+  $('#evalProgress').textContent = '';
+  $('#evalResult').innerHTML = '';
+  $('#evalStartBtn').disabled = false;
+  openModal('#evalModal');
+}
+
+async function startEvaluation() {
+  const ctx = state.evaluation;
+  if (!ctx) return;
+  const btn = $('#evalStartBtn');
+  const llm = !!$('#evalLlmToggle').checked;
+  btn.disabled = true;
+  const progress = $('#evalProgress');
+  progress.classList.remove('hidden');
+  progress.textContent = '正在提交评测任务…';
+  try {
+    if (ctx.mode === 'collection') {
+      const batch = await api(`/api/collections/${ctx.collectionId}/evaluate`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ llm }),
+      });
+      progress.textContent = `已提交 ${batch.count} 个任务的评测，等待结果…`;
+      await pollEvaluationBatch(batch.batch_id, ctx, llm);
+    } else {
+      const ev = await api(`/api/runs/${ctx.runId}/evaluate`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ llm }),
+      });
+      await pollEvaluation(ev.id, ctx, llm);
+    }
+  } catch (e) {
+    progress.textContent = `评测失败：${e.message}`;
+    btn.disabled = false;
+  }
+}
+
+async function pollEvaluation(evalId, ctx, llm) {
+  const wrap = $('#evalResult');
+  const progress = $('#evalProgress');
+  while (state.evaluation === ctx) {
+    const ev = await api(`/api/evaluations/${evalId}`);
+    if (ev.status === 'pending' || ev.status === 'running') {
+      progress.textContent = llm ? '评测进行中（LLM 复核可能需要数十秒）…' : '严格评测进行中…';
+      await sleep(800);
+      continue;
+    }
+    progress.classList.add('hidden');
+    wrap.innerHTML = `<div class="eval-meta-line">${escapeHtml(evalMetaLine(ev))} · ${escapeHtml(fmtTime(ev.finished_at || ev.created_at))}</div>`
+      + (ev.status === 'failed' ? `<div class="error-box">${escapeHtml(ev.error || '评测失败')}</div>` : renderEvalDetailHtml(ev.result, ev));
+    $('#evalStartBtn').disabled = false;
+    return;
+  }
+}
+
+function renderBatchEvalHtml(batch) {
+  const rows = batch.items || [];
+  return `<div class="eval-batch-list">${rows.map(it => {
+    const s = it.result && it.result.summary || {};
+    const llm = it.result && it.result.llm || {};
+    const terminal = ['completed', 'unavailable', 'failed'].includes(it.status);
+    const statusText = it.status === 'pending' ? '排队中' : it.status === 'running' ? '评测中…' : it.status === 'completed' ? '完成' : it.status === 'unavailable' ? '无标准标注' : '失败';
+    const head = `<div class="eval-batch-row">
+      <span class="eval-batch-task">${escapeHtml(it.task_name || `任务 #${it.task_id}`)}</span>
+      <span class="eval-batch-method">${escapeHtml(it.strategy_label || it.strategy || `run #${it.run_id}`)}</span>
+      <span class="eval-batch-status">${statusText}</span>
+      <span class="eval-batch-score">${it.status === 'completed' ? `严格 ${fmtNum(s.passed)}/${fmtNum(s.total_ref_questions)} (${Number(s.pass_rate || 0).toFixed(1)}%)` : (it.error || '')}</span>
+      <span class="eval-batch-llm">${llm.enabled && it.status === 'completed' && !llm.error ? `LLM ${fmtNum(llm.pass)} pass / ${fmtNum(llm.fail)} fail` : (llm.error || '')}</span>
+    </div>`;
+    if (it.status === 'completed' && it.result && (it.result.flags || []).length) {
+      return `<div class="eval-batch-item">${head}<details class="eval-batch-details"><summary>查看未通过明细（${it.result.flags.length} 项）</summary>${renderEvalFlagsHtml(it.result)}</details></div>`;
+    }
+    return `<div class="eval-batch-item">${head}</div>`;
+  }).join('')}</div>`;
+}
+
+async function pollEvaluationBatch(batchId, ctx, llm) {
+  const wrap = $('#evalResult');
+  const progress = $('#evalProgress');
+  while (state.evaluation === ctx) {
+    const batch = await api(`/api/evaluation-batches/${batchId}`);
+    wrap.innerHTML = renderBatchEvalHtml(batch);
+    const doneItems = (batch.items || []).filter(it => it.status === 'completed');
+    const sumPass = doneItems.reduce((a, it) => a + Number(it.result?.summary?.passed || 0), 0);
+    const sumTotal = doneItems.reduce((a, it) => a + Number(it.result?.summary?.total_ref_questions || 0), 0);
+    progress.textContent = batch.finished
+      ? `评测完成：${batch.total} 个任务，已完成 ${doneItems.length} 个，合计严格通过 ${sumPass}/${sumTotal}`
+      : `评测中 ${batch.done}/${batch.total}${llm ? '（LLM 复核进行中）' : ''}…`;
+    if (batch.finished) {
+      wrap.insertAdjacentHTML('afterbegin', `<div class="eval-batch-total">合计：${doneItems.length} 个任务可评测 · 严格通过 ${sumPass}/${sumTotal}（${sumTotal ? (sumPass / sumTotal * 100).toFixed(2) : '0.00'}%）</div>`);
+      $('#evalStartBtn').disabled = false;
+      return;
+    }
+    await sleep(1000);
+  }
 }
 
 /* ---------- upload (one task: multiple ordered files) ---------- */

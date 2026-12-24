@@ -67,6 +67,7 @@
         </div>
         <div class="page-actions">
           <button class="btn btn-ghost-blue" onclick="openBatchUpload()">＋ 批量上传 PDF</button>
+          <button class="btn btn-ghost-blue" id="evalCollectionBtn" onclick="openEvaluateModal('collection')">一键评测</button>
           <button class="btn btn-primary" onclick="openUpload()">＋ 上传任务</button>
         </div>
       </div>
@@ -239,6 +240,8 @@
             <span class="current-result-label">当前显示</span>
             <span id="resultCurrentText" class="current-result-text">—</span>
           </div>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="openReferenceGallery()" title="在原页上查看标准标注绿框">标准标注</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="singleEvalBtn" onclick="openEvaluateModal('run')" title="对当前显示的结果进行严格评测">一键评测</button>
           <button type="button" class="btn btn-ghost btn-sm" onclick="openResultHistory()" title="查看所有历史解析记录，按解析方法分组">历史结果</button>
           <button class="btn btn-ghost btn-sm result-close" onclick="closeModal('#resultModal')">✕</button>
         </div>
@@ -291,6 +294,31 @@
         <button class="btn btn-ghost btn-sm" onclick="closeModal('#historyModal')">✕</button>
       </div>
       <div id="historyList" class="history-list"></div>
+    </div>
+  </div>
+
+  <!-- 一键评测 -->
+  <div id="evalModal" class="modal modal-eval-wrap hidden">
+    <div class="modal-card modal-eval">
+      <div class="modal-head">
+        <div>
+          <h2 id="evalModalTitle">一键评测</h2>
+          <p id="evalTitleHint" class="muted small eval-note"></p>
+        </div>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('#evalModal')">✕</button>
+      </div>
+      <div id="evalSetup" class="eval-setup">
+        <div id="evalTargetHint" class="eval-target"></div>
+        <label class="checkbox-label eval-llm-toggle">
+          <input type="checkbox" id="evalLlmToggle" />
+          同时开启 LLM 复核（deepseek-flash，仅复核严格未通过题，会产生调用费用）
+        </label>
+        <div class="modal-actions eval-actions">
+          <button id="evalStartBtn" type="button" class="btn btn-primary" onclick="startEvaluation()">开始严格评测</button>
+        </div>
+      </div>
+      <div id="evalProgress" class="eval-progress hidden"></div>
+      <div id="evalResult" class="eval-result"></div>
     </div>
   </div>
 

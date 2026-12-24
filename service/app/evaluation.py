@@ -1,0 +1,642 @@
+"""Strict evaluation (+ optional deepseek-flash judge) for service parsing runs."""
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import re
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+from .config import DATA_DIR, SERVICE_DIR, get_env
+from .db import dumps, loads, now_iso
+from .references import get_task_reference, get_task_reference_raw
+
+INK = 170
+JUDGE_HOST = "api.deepseek.com"
+JUDGE_PATH = "/chat/completions"
+JUDGE_MODEL = "deepseek-flash"
+JUDGE_PROMPT = SERVICE_DIR.parent / "scripts" / "A1-64" / "prompt_judge_v2.txt"
+EVAL_DIR = DATA_DIR / "evaluations"
+_RUNNING_LOCK = threading.Lock()
+_RUNNING_IDS: set[int] = set()
+
+
+def _norm_no(v: Any) -> str:
+    return str(v if v is not None else "").strip().rstrip(".．")
+
+
+def _group(qs: list[dict[str, Any]], number_key: str = "number") -> dict[tuple[str, int], dict[str, Any]]:
+    out: dict[tuple[str, int], dict[str, Any]] = {}
+    cnt: dict[str, int] = {}
+    for q in qs:
+        n = _norm_no(q.get(number_key))
+        c = cnt.get(n, 0)
+        cnt[n] = c + 1
+        out[(n, c)] = q
+    return out
+
+
+def _clip_box(b: list[float], W: int, H: int) -> list[int]:
+    x1, y1, x2, y2 = [int(round(float(v))) for v in b]
+    return [max(0, min(W, x1)), max(0, min(H, y1)), max(0, min(W, x2)), max(0, min(H, y2))]
+
+
+def _pred_questions(run_id: int) -> list[dict[str, Any]]:
+    from .db import db
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM run_questions WHERE run_id=? ORDER BY sort_order, id", (run_id,)
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        frags = loads(d.get("fragments_json"), []) or []
+        norm = []
+        for f in frags:
+            if not isinstance(f, dict):
+                continue
+            b = f.get("bbox_px") or f.get("bbox")
+            if not b or len(b) != 4:
+                continue
+            norm.append({
+                "page": int(f.get("page") or d.get("page") or 1),
+                "bbox": [float(x) for x in b],
+            })
+        out.append({"number": d.get("question_no"), "fragments": norm})
+    return out
+
+
+def evaluate_run_strict(run_id: int) -> dict[str, Any]:
+    """Strict0 evaluation in source-page coordinate space (identical to A1-65)."""
+    from .db import db
+    with db() as conn:
+        run = conn.execute("SELECT * FROM parsing_runs WHERE id=?", (run_id,)).fetchone()
+        if not run:
+            raise ValueError("run 不存在")
+        run = dict(run)
+        task_id = int(run["task_id"])
+        pages = [dict(r) for r in conn.execute(
+            "SELECT * FROM task_pages WHERE task_id=? ORDER BY page_order", (task_id,)
+        ).fetchall()]
+    raw = get_task_reference_raw(task_id)
+    if not raw:
+        return {
+            "available": False,
+            "message": "该任务没有匹配的标准标注（仅 Task1–Task99 已录入）",
+            "run_id": run_id,
+            "task_id": task_id,
+            "strategy": run.get("strategy"),
+            "summary": {},
+            "flags": [],
+            "question_results": [],
+        }
+    entry = raw["entry"]
+    source_pages = entry.get("pages") or []
+    if len(source_pages) != len(pages):
+        return {
+            "available": False,
+            "message": "标准标注页数与任务页数不一致，无法评测",
+            "run_id": run_id,
+            "task_id": task_id,
+            "strategy": run.get("strategy"),
+            "summary": {},
+            "flags": [],
+            "question_results": [],
+        }
+
+    ref_qs = entry.get("questions") or []
+    pred_qs = _pred_questions(run_id)
+    R = _group(ref_qs)
+    P = _group(pred_qs)
+
+    gray_cache: dict[int, np.ndarray] = {}
+
+    def ink_page(page: int) -> np.ndarray:
+        if page not in gray_cache:
+            fp = Path(source_pages[page - 1].get("file") or "")
+            if not fp.is_file():
+                raise ValueError(f"标准标注源图不存在: {fp}")
+            gray_cache[page] = np.array(Image.open(fp).convert("L")) < INK
+        return gray_cache[page]
+
+    flags: list[dict[str, Any]] = []
+    q_results: list[dict[str, Any]] = []
+    missing_ref = 0
+    extra_pred = 0
+    passed_ref = 0
+
+    for key in list(dict.fromkeys(list(R.keys()) + list(P.keys()))):
+        number, occ = key
+        rq = R.get(key)
+        pq = P.get(key)
+        if rq is not None and pq is None:
+            missing_ref += 1
+            fl = {
+                "question_no": number, "occurrence": occ, "type": "missing_pred",
+                "reasons": ["missing_pred_question"], "miss_px": 0, "extra_px": 0,
+                "fragments": [],
+            }
+            flags.append(fl)
+            q_results.append({"question_no": number, "occurrence": occ, "passed": False, **fl})
+            continue
+        if rq is None and pq is not None:
+            extra_pred += 1
+            fl = {
+                "question_no": number, "occurrence": occ, "type": "extra_pred",
+                "reasons": ["extra_pred_question"], "miss_px": 0, "extra_px": 0,
+                "fragments": [],
+            }
+            flags.append(fl)
+            q_results.append({"question_no": number, "occurrence": occ, "passed": False, **fl})
+            continue
+
+        rf = rq.get("fragments") or []
+        pf = pq.get("fragments") or []
+        reasons: list[str] = []
+        if len(rf) != len(pf):
+            reasons.append("fragment_count_mismatch")
+        if [int(f["page"]) for f in rf] != [int(f["page"]) for f in pf]:
+            reasons.append("page_sequence_mismatch")
+        frag_details = []
+        for fi, (a, b) in enumerate(zip(rf, pf)):
+            pa = int(a["page"])
+            pb_page = int(b["page"])
+            if pa != pb_page:
+                frag_details.append({"fi": fi, "note": "cross_page", "page": pa, "pred_page": pb_page,
+                                     "miss_px": 0, "extra_px": 0})
+                continue
+            src_p = source_pages[pa - 1]
+            prev_p = pages[pa - 1]
+            sw = float(src_p.get("width") or prev_p.get("width") or 1)
+            sh = float(src_p.get("height") or prev_p.get("height") or 1)
+            pw = float(prev_p.get("width") or sw or 1)
+            ph = float(prev_p.get("height") or sh or 1)
+            sx, sy = sw / pw, sh / ph
+            ink = ink_page(pa)
+            H, W = ink.shape
+            rb = _clip_box(a["bbox"], W, H)
+            scaled_pred = [b["bbox"][0] * sx, b["bbox"][1] * sy, b["bbox"][2] * sx, b["bbox"][3] * sy]
+            pb = _clip_box(scaled_pred, W, H)
+            Rbox = np.zeros_like(ink); Rbox[rb[1]:rb[3], rb[0]:rb[2]] = True
+            Pbox = np.zeros_like(ink); Pbox[pb[1]:pb[3], pb[0]:pb[2]] = True
+            Rm = ink & Rbox
+            Pm = ink & Pbox
+            miss = int((Rm & ~Pm).sum())
+            extra = int((Pm & ~Rbox).sum())
+            if miss or extra:
+                reasons.append("ink_diff")
+            frag_details.append({
+                "fi": fi, "page": pa, "ref_bbox": rb, "pred_bbox": pb,
+                "miss_px": miss, "extra_px": extra,
+            })
+        if reasons:
+            fl = {
+                "question_no": number, "occurrence": occ, "type": "mismatch",
+                "reasons": list(dict.fromkeys(reasons)),
+                "miss_px": sum(x.get("miss_px", 0) for x in frag_details),
+                "extra_px": sum(x.get("extra_px", 0) for x in frag_details),
+                "fragments": frag_details,
+            }
+            flags.append(fl)
+            q_results.append({"question_no": number, "occurrence": occ, "passed": False, **fl})
+        else:
+            passed_ref += 1
+            q_results.append({"question_no": number, "occurrence": occ, "passed": True})
+
+    total_ref = len(R)
+    summary = {
+        "total_ref_questions": total_ref,
+        "pred_questions": len(pred_qs),
+        "passed": passed_ref,
+        "flagged": total_ref - passed_ref,
+        "missing_pred_questions": missing_ref,
+        "extra_pred_questions": extra_pred,
+        "pass_rate": round(passed_ref / total_ref * 100, 2) if total_ref else 0.0,
+        "fully_passed": (total_ref - passed_ref) == 0 and extra_pred == 0,
+        "flag_count": len(flags),
+    }
+    return {
+        "available": True,
+        "run_id": run_id,
+        "task_id": task_id,
+        "strategy": run.get("strategy"),
+        "raw_task": entry.get("raw_task"),
+        "source_set": entry.get("source_set"),
+        "summary": summary,
+        "flags": flags,
+        "question_results": q_results,
+    }
+
+
+# ---------------- optional LLM judge (deepseek-flash) ----------------
+
+def _normalize_preview_groups(task_id: int, pred_qs: list[dict[str, Any]]) -> tuple[dict, dict]:
+    ref = get_task_reference(task_id) or {}
+    ref_scaled = _group(ref.get("questions") or [])
+    pred_groups = _group(pred_qs)
+    return ref_scaled, pred_groups
+
+
+def _crop_question(imgs: list[Image.Image], frags: list[dict[str, Any]], pad: int = 4) -> Image.Image:
+    chunks = []
+    for f in sorted(frags, key=lambda x: (int(x["page"]), x["bbox"][1], x["bbox"][0])):
+        idx = int(f["page"]) - 1
+        if idx < 0 or idx >= len(imgs):
+            continue
+        im = imgs[idx]
+        W, H = im.size
+        x1, y1, x2, y2 = _clip_box(f["bbox"], W, H)
+        x1, y1 = max(0, x1 - pad), max(0, y1 - pad)
+        x2, y2 = min(W, x2 + pad), min(H, y2 + pad)
+        if x2 > x1 and y2 > y1:
+            chunks.append(im.crop((x1, y1, x2, y2)).convert("RGB"))
+    if not chunks:
+        return Image.new("RGB", (120, 40), "white")
+    w = max(c.width for c in chunks)
+    h = sum(c.height for c in chunks) + 6 * (len(chunks) - 1)
+    out = Image.new("RGB", (w, h), "white")
+    y = 0
+    for c in chunks:
+        out.paste(c, (0, y))
+        y += c.height + 6
+    return out
+
+
+def _make_overview(page_img: Image.Image, ref_frags: list[dict], pred_frags: list[dict]):
+    W, H = page_img.size
+    boxes = [f["bbox"] for f in ref_frags + pred_frags]
+    all_x = [b[0] for b in boxes] + [b[2] for b in boxes]
+    all_y = [b[1] for b in boxes] + [b[3] for b in boxes]
+    rx1, ry1, rx2, ry2 = max(0, int(min(all_x) - 60)), max(0, int(min(all_y) - 60)), \
+        min(W, int(max(all_x) + 60)), min(H, int(max(all_y) + 60))
+    if rx2 <= rx1 or ry2 <= ry1:
+        rx1, ry1, rx2, ry2 = 0, 0, W, H
+    gray = np.array(page_img.convert("L"))
+    arr = np.repeat(gray[ry1:ry2, rx1:rx2, None], 3, axis=2).astype(np.uint8)
+    ink = gray[ry1:ry2, rx1:rx2] < INK
+    rmask = np.zeros_like(ink); pmask = np.zeros_like(ink)
+    for f in ref_frags:
+        x1, y1, x2, y2 = _clip_box(f["bbox"], W, H)
+        rmask[max(0, y1-ry1):max(0, y2-ry1), max(0, x1-rx1):max(0, x2-rx1)] = True
+    for f in pred_frags:
+        x1, y1, x2, y2 = _clip_box(f["bbox"], W, H)
+        pmask[max(0, y1-ry1):max(0, y2-ry1), max(0, x1-rx1):max(0, x2-rx1)] = True
+    miss = ink & rmask & ~pmask
+    extra = ink & pmask & ~rmask
+    arr[miss] = (0, 220, 255)
+    arr[extra] = (255, 0, 220)
+    ov = Image.fromarray(arr, "RGB")
+    draw = ImageDraw.Draw(ov)
+    for f in ref_frags:
+        x1, y1, x2, y2 = _clip_box(f["bbox"], W, H)
+        draw.rectangle([x1 - rx1, y1 - ry1, x2 - rx1, y2 - ry1], outline=(0, 200, 0), width=3)
+    for f in pred_frags:
+        x1, y1, x2, y2 = _clip_box(f["bbox"], W, H)
+        draw.rectangle([x1 - rx1, y1 - ry1, x2 - rx1, y2 - ry1], outline=(255, 0, 0), width=3)
+    ys, xs = np.where(miss | extra)
+    if len(xs):
+        dx1, dy1, dx2, dy2 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+    else:
+        dx1, dy1, dx2, dy2 = 0, 0, ov.width, ov.height
+    return ov, (dx1, dy1, dx2, dy2)
+
+
+def _save_jpg(img: Image.Image, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img.convert("RGB").save(path, format="JPEG", quality=90)
+
+
+def _build_evidence(task_id: int, key: tuple[str, int], out_dir: Path,
+                    ref_scaled: dict, pred_groups: dict) -> list[Path] | None:
+    ref = get_task_reference(task_id) or {}
+    pages = ref.get("pages") or []
+    imgs = []
+    try:
+        for p in pages:
+            fp = DATA_DIR / str(p.get("preview_url") or "").replace("/media/", "", 1)
+            imgs.append(Image.open(fp).convert("RGB"))
+    except Exception:
+        return None
+    if not imgs:
+        return None
+    rq = ref_scaled.get(key)
+    pq = pred_groups.get(key)
+    if not rq or not pq:
+        return None
+    rf = rq.get("fragments") or []
+    pf = pq.get("fragments") or []
+    ref_crop = _crop_question(imgs, rf)
+    pred_crop = _crop_question(imgs, pf)
+    # primary page = page with largest total mismatch area / first fragment
+    primary = 1
+    best = -1
+    for i in range(len(pages)):
+        pg = i + 1
+        r_boxes = [f for f in rf if int(f["page"]) == pg]
+        p_boxes = [f for f in pf if int(f["page"]) == pg]
+        area = sum(max(0, f["bbox"][2]-f["bbox"][0]) * max(0, f["bbox"][3]-f["bbox"][1]) for f in r_boxes + p_boxes)
+        if area > best:
+            best, primary = area, pg
+    ov, diff_box = _make_overview(imgs[primary - 1], [f for f in rf if int(f["page"]) == primary],
+                                  [f for f in pf if int(f["page"]) == primary])
+    dx1, dy1, dx2, dy2 = diff_box
+    zx1, zy1 = max(0, dx1 - 30), max(0, dy1 - 30)
+    zx2, zy2 = min(ov.width, dx2 + 30), min(ov.height, dy2 + 30)
+    zoom = ov.crop((zx1, zy1, zx2, zy2))
+    if zoom.width < 10 or zoom.height < 10:
+        zoom = ov
+    scale = max(1, min(4, int(800 / max(1, max(zoom.width, zoom.height)))))
+    if scale > 1:
+        zoom = zoom.resize((zoom.width * scale, zoom.height * scale), Image.Resampling.NEAREST)
+    paths = [out_dir / "1_ref.jpg", out_dir / "2_pred.jpg", out_dir / "3_overview.jpg", out_dir / "4_zoom.jpg"]
+    for img, p in zip([ref_crop, pred_crop, ov, zoom], paths):
+        _save_jpg(img, p)
+    return paths
+
+
+def _call_judge(prompt: str, images: list[Path], key: str) -> tuple[dict | None, str | None, dict]:
+    content = [dict(type="text", text=prompt)]
+    for p in images:
+        url = "data:image/jpeg;base64," + base64.b64encode(p.read_bytes()).decode("ascii")
+        content.append(dict(type="image_url", image_url=dict(url=url)))
+    body = dict(model=JUDGE_MODEL, messages=[dict(role="user", content=content)],
+                temperature=0, max_tokens=700, stream=False,
+                response_format={"type": "json_object"}, thinking={"type": "disabled"})
+    conn = http.client.HTTPSConnection(JUDGE_HOST, timeout=180)
+    t0 = time.perf_counter()
+    res_meta: dict[str, Any] = {}
+    try:
+        conn.request("POST", JUDGE_PATH, json.dumps(body, ensure_ascii=False).encode("utf8"),
+                     {"Content-Type": "application/json", "Authorization": "Bearer " + key})
+        r = conn.getresponse()
+        raw = r.read().decode("utf8", "replace")
+        res_meta["status"] = r.status
+        res_meta["seconds"] = round(time.perf_counter() - t0, 2)
+        if r.status != 200:
+            return None, f"http_{r.status}", res_meta
+        data = json.loads(raw)
+        res_meta["usage"] = data.get("usage") or {}
+        text = data["choices"][0]["message"]["content"]
+        obj, err = _parse_verdict(text)
+        return obj, err, res_meta
+    except Exception as e:
+        res_meta["seconds"] = round(time.perf_counter() - t0, 2)
+        return None, type(e).__name__, res_meta
+    finally:
+        conn.close()
+
+
+def _parse_verdict(content: str | None):
+    t = (content or "").strip()
+    t = re.sub(r"^```(?:json)?\s*", "", t)
+    t = re.sub(r"\s*```$", "", t)
+    try:
+        obj = json.loads(t)
+    except Exception:
+        i, j = t.find("{"), t.rfind("}")
+        if i < 0 or j <= i:
+            return None, "not_json"
+        try:
+            obj = json.loads(t[i:j + 1])
+        except Exception as e:
+            return None, f"json_err:{str(e)[:60]}"
+    if not isinstance(obj, dict):
+        return None, "not_object"
+    need = {"verdict", "category", "confidence", "reason"}
+    if set(obj.keys()) != need:
+        if set(obj.keys()) == need - {"confidence"}:
+            obj["confidence"] = "medium"
+        else:
+            return None, f"keys_mismatch:{sorted(obj.keys())}"
+    if obj["verdict"] not in ("pass", "fail"):
+        return None, "bad_verdict"
+    if obj["category"] not in ("truncation", "foreign_content", "missing_element", "antialias", "extra_margin_or_noise", "other"):
+        return None, "bad_category"
+    if obj["confidence"] not in ("high", "medium", "low"):
+        return None, "bad_confidence"
+    if not isinstance(obj["reason"], str) or len(obj["reason"]) > 120:
+        return None, "bad_reason"
+    return obj, None
+
+
+def apply_llm_judge(result: dict[str, Any], eval_id: int) -> dict[str, Any]:
+    """Judge only strict-flagged questions; missing prediction is fail without API."""
+    key = (get_env("DEEPSEEK_API_KEY") or "").strip()
+    flags = [f for f in result.get("flags") or []]
+    if not flags:
+        result["llm"] = {"enabled": True, "used": 0, "pass": 0, "fail": 0, "errors": 0, "judged": []}
+        return result
+    if not key:
+        result["llm"] = {"enabled": True, "error": "缺少 DEEPSEEK_API_KEY，无法调用 deepseek-flash"}
+        return result
+    prompt = JUDGE_PROMPT.read_text(encoding="utf-8") if JUDGE_PROMPT.exists() else ""
+    if not prompt:
+        result["llm"] = {"enabled": True, "error": "缺少 judge prompt"}
+        return result
+    task_id = int(result["task_id"])
+    ref_scaled, pred_groups = _normalize_preview_groups(task_id, _pred_questions(result["run_id"]))
+    out = []
+    used = 0
+    counters = {"pass": 0, "fail": 0, "errors": 0}
+
+    def judge_one(fl: dict[str, Any], idx: int) -> dict[str, Any]:
+        no, occ = _norm_no(fl.get("question_no")), int(fl.get("occurrence") or 0)
+        k = (no, occ)
+        base = {"question_no": no, "occurrence": occ, "raw_type": fl.get("type"),
+                "reasons": fl.get("reasons"), "miss_px": fl.get("miss_px"), "extra_px": fl.get("extra_px")}
+        if fl.get("type") == "missing_pred":
+            return {**base, "verdict": "fail", "category": "missing_element", "confidence": "high",
+                    "reason": "预测结果中缺少该题号", "source": "rule"}
+        if fl.get("type") == "extra_pred":
+            return {**base, "verdict": "fail", "category": "foreign_content", "confidence": "high",
+                    "reason": "预测结果多出标准标注中不存在的题目", "source": "rule"}
+        ed = EVAL_DIR / f"eval_{eval_id}" / f"q_{idx}_{no}_{occ}"
+        imgs = _build_evidence(task_id, k, ed, ref_scaled, pred_groups)
+        if not imgs:
+            return {**base, "verdict": "fail", "category": "missing_element", "confidence": "high",
+                    "reason": "无法生成复核证据图", "source": "rule", "parse_error": "no_evidence"}
+        obj, err, meta = _call_judge(prompt, imgs, key)
+        return {**base, "verdict": (obj or {}).get("verdict"), "category": (obj or {}).get("category"),
+                "confidence": (obj or {}).get("confidence"), "reason": (obj or {}).get("reason"),
+                "source": "llm", "parse_error": err, "seconds": meta.get("seconds"),
+                "usage": meta.get("usage") or {}}
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = {ex.submit(judge_one, fl, i): i for i, fl in enumerate(flags)}
+        rows = [None] * len(flags)
+        for fu in as_completed(futs):
+            i = futs[fu]
+            try:
+                row = fu.result()
+            except Exception as e:
+                row = {"question_no": flags[i].get("question_no"), "verdict": None,
+                       "parse_error": type(e).__name__, "reason": "judge 异常", "source": "llm"}
+            rows[i] = row
+    for row in rows:
+        v = row.get("verdict")
+        if v == "pass":
+            counters["pass"] += 1
+        elif v == "fail":
+            counters["fail"] += 1
+        else:
+            counters["errors"] += 1
+        if row.get("source") == "llm":
+            used += 1
+        out.append(row)
+    result["llm"] = {"enabled": True, "used": used, **counters, "judged": out, "model": JUDGE_MODEL}
+    return result
+
+
+# ---------------- persistence + background jobs ----------------
+
+def _create_eval_row(task_id: int, run_id: int, llm_enabled: bool, batch_id: str | None) -> int:
+    from .db import db
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO run_evaluations (batch_id, task_id, run_id, llm_enabled, status, created_at) VALUES (?,?,?,?,?,?)",
+            (batch_id, task_id, run_id, 1 if llm_enabled else 0, "pending", now_iso()),
+        )
+        return int(cur.lastrowid)
+
+
+def _run_eval_job(eval_id: int) -> None:
+    from .db import db
+    with _RUNNING_LOCK:
+        if eval_id in _RUNNING_IDS:
+            return
+        _RUNNING_IDS.add(eval_id)
+    t0 = time.perf_counter()
+    try:
+        with db() as conn:
+            row = dict(conn.execute("SELECT * FROM run_evaluations WHERE id=?", (eval_id,)).fetchone())
+            conn.execute("UPDATE run_evaluations SET status='running' WHERE id=?", (eval_id,))
+        res = evaluate_run_strict(int(row["run_id"]))
+        if bool(row.get("llm_enabled")) and res.get("available"):
+            res = apply_llm_judge(res, eval_id)
+        summ = res.get("summary") or {}
+        llm = res.get("llm") or {}
+        status = "completed" if res.get("available") else "unavailable"
+        with db() as conn:
+            conn.execute(
+                "UPDATE run_evaluations SET status=?, finished_at=?, duration_ms=?, total_ref=?, passed=?, flagged=?, "
+                "llm_used=?, llm_pass=?, llm_fail=?, result_json=?, error=? WHERE id=?",
+                (status, now_iso(), int((time.perf_counter() - t0) * 1000),
+                 int(summ.get("total_ref_questions") or 0), int(summ.get("passed") or 0),
+                 int(summ.get("flagged") or 0) + int(summ.get("extra_pred_questions") or 0),
+                 int(llm.get("used") or 0), int(llm.get("pass") or 0), int(llm.get("fail") or 0),
+                 dumps(res), res.get("message") if not res.get("available") else None, eval_id),
+            )
+    except Exception as e:
+        with db() as conn:
+            conn.execute("UPDATE run_evaluations SET status='failed', finished_at=?, error=? WHERE id=?",
+                         (now_iso(), f"{type(e).__name__}: {e}", eval_id))
+    finally:
+        with _RUNNING_LOCK:
+            _RUNNING_IDS.discard(eval_id)
+
+
+def _launch_thread(target, *args) -> None:
+    threading.Thread(target=target, args=args, daemon=True).start()
+
+
+def start_single_evaluation(run_id: int, llm_enabled: bool = False) -> dict[str, Any]:
+    from .db import db
+    with db() as conn:
+        run = conn.execute("SELECT * FROM parsing_runs WHERE id=?", (run_id,)).fetchone()
+        if not run:
+            raise ValueError("run 不存在")
+        task_id = int(run["task_id"])
+    eval_id = _create_eval_row(task_id, run_id, llm_enabled, None)
+    _launch_thread(_run_eval_job, eval_id)
+    return get_evaluation(eval_id)
+
+
+def start_collection_evaluation(collection_id: int, llm_enabled: bool = False) -> dict[str, Any]:
+    from .db import db
+    batch_id = uuid.uuid4().hex[:12]
+    with db() as conn:
+        tasks = conn.execute("SELECT id FROM tasks WHERE collection_id=? ORDER BY id", (collection_id,)).fetchall()
+        pairs = []
+        for t in tasks:
+            r = conn.execute(
+                "SELECT id FROM parsing_runs WHERE task_id=? AND status='success' ORDER BY id DESC LIMIT 1",
+                (int(t["id"]),),
+            ).fetchone()
+            if r:
+                pairs.append((int(t["id"]), int(r["id"])))
+    if not pairs:
+        raise ValueError("集合内没有已完成解析的任务")
+    eval_ids = [_create_eval_row(tid, rid, llm_enabled, batch_id) for tid, rid in pairs]
+
+    def job():
+        for eid in eval_ids:
+            _run_eval_job(eid)
+
+    _launch_thread(job)
+    return {"batch_id": batch_id, "count": len(eval_ids), "eval_ids": eval_ids}
+
+
+def get_evaluation(eval_id: int) -> dict[str, Any]:
+    from .db import db
+    with db() as conn:
+        row = conn.execute("SELECT * FROM run_evaluations WHERE id=?", (eval_id,)).fetchone()
+        if not row:
+            raise ValueError("评测记录不存在")
+        d = dict(row)
+    d["llm_enabled"] = bool(d.get("llm_enabled"))
+    d["result"] = loads(d.pop("result_json", None), None)
+    return d
+
+
+def get_batch(batch_id: str) -> dict[str, Any]:
+    from .db import db
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT e.*, t.name AS task_name, r.strategy AS strategy, r.strategy_label AS strategy_label "
+            "FROM run_evaluations e LEFT JOIN tasks t ON t.id=e.task_id "
+            "LEFT JOIN parsing_runs r ON r.id=e.run_id WHERE e.batch_id=? ORDER BY e.id", (batch_id,)
+        ).fetchall()
+    if not rows:
+        raise ValueError("评测批次不存在")
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["llm_enabled"] = bool(d.get("llm_enabled"))
+        d["result"] = loads(d.pop("result_json", None), None)
+        out.append(d)
+    done = sum(1 for x in out if x["status"] in ("completed", "unavailable", "failed"))
+    return {
+        "batch_id": batch_id,
+        "total": len(out),
+        "done": done,
+        "finished": done == len(out),
+        "items": out,
+    }
+
+
+def list_run_evaluations(run_id: int, limit: int = 20) -> list[dict[str, Any]]:
+    from .db import db
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM run_evaluations WHERE run_id=? ORDER BY id DESC LIMIT ?", (run_id, limit)
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["llm_enabled"] = bool(d.get("llm_enabled"))
+        d["result"] = loads(d.pop("result_json", None), None)
+        out.append(d)
+    return out
+
+
+def latest_evaluation_for_run(run_id: int) -> dict[str, Any] | None:
+    rows = list_run_evaluations(run_id, 1)
+    return rows[0] if rows else None

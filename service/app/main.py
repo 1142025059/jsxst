@@ -86,6 +86,14 @@ class CollectionBody(BaseModel):
     description: str = ""
 
 
+class RunEvalBody(BaseModel):
+    llm: bool = False
+
+
+class CollectionEvalBody(BaseModel):
+    llm: bool = False
+
+
 # ---------- static media via blob storage ----------
 @app.get("/media/{path:path}")
 def media(path: str):
@@ -274,6 +282,56 @@ async def get_runs_batch(ids: str = Query(..., description="逗号分隔的 run 
 @app.get("/api/runs/{run_id}")
 async def get_run(run_id: int):
     return await get_repository().get_run(run_id)
+
+
+# ---------- standard annotations + one-click evaluation ----------
+@app.get("/api/tasks/{task_id}/reference")
+async def get_task_reference_api(task_id: int):
+    from .references import get_task_reference
+    ref = await asyncio.to_thread(get_task_reference, task_id)
+    return ref or {"available": False, "task_id": task_id, "message": "该任务没有匹配的标准标注（仅 Task1–Task99 已录入）"}
+
+
+@app.post("/api/runs/{run_id}/evaluate", status_code=202)
+async def evaluate_run_api(run_id: int, body: RunEvalBody):
+    from .evaluation import start_single_evaluation
+    try:
+        return await asyncio.to_thread(start_single_evaluation, run_id, bool(body.llm))
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.get("/api/runs/{run_id}/evaluations")
+async def list_run_evaluations_api(run_id: int):
+    from .evaluation import list_run_evaluations
+    return await asyncio.to_thread(list_run_evaluations, run_id)
+
+
+@app.get("/api/evaluations/{eval_id}")
+async def get_evaluation_api(eval_id: int):
+    from .evaluation import get_evaluation
+    try:
+        return await asyncio.to_thread(get_evaluation, eval_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/collections/{collection_id}/evaluate", status_code=202)
+async def evaluate_collection_api(collection_id: int, body: CollectionEvalBody):
+    from .evaluation import start_collection_evaluation
+    try:
+        return await asyncio.to_thread(start_collection_evaluation, collection_id, bool(body.llm))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/evaluation-batches/{batch_id}")
+async def get_evaluation_batch_api(batch_id: str):
+    from .evaluation import get_batch
+    try:
+        return await asyncio.to_thread(get_batch, batch_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
 
 
 @app.get("/")

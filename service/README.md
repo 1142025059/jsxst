@@ -110,7 +110,13 @@ Worker 进程（python -m app.worker，asyncio 调度 + 有界运行线程池）
 4. **结果展示**
    - 解析历史表（耗时、API/LLM 调用、Token、成本、排队/运行状态）；
    - 按题目显示裁剪图、文本、片段数；
-   - 原页定位框叠加：选中题目高亮红框，可勾选显示本页全部题目框（蓝框）。
+   - 原页定位框叠加：选中题目高亮红框，可勾选显示本页全部题目框（蓝框）；
+   - **标准标注**：`service/app/references/raw_task_references.json` 按 PDF SHA-256 保存 Task1–Task99 的标准标注（99 PDF / 277 页 / 2041 题），结果页点击「标准标注」可在原页上查看绿框（可左右翻页）。
+5. **一键评测**
+   - 严格评测口径与 `scripts/A1-65/evaluate_examsplit.py` 一致：按题号+同号出现序配对，要求片段数/页序一致，并在原始页 `ink<170` 上逐片比较，miss/extra 均为 0 才通过；
+   - 单任务级：结果页点击「一键评测」评测当前显示的 run；任务集合级：任务集合页点击「一键评测」，评测集合内每个任务最新一次成功 run；
+   - 默认只跑严格评测；勾选「同时开启 LLM 复核」后，仅对严格未通过题调用 `deepseek-flash`（`scripts/A1-64/prompt_judge_v2.txt` 口径，4 图证据），无 `DEEPSEEK_API_KEY` 时给出提示；
+   - 评测在后台线程异步执行并持久化到 `run_evaluations` 表，前端轮询进度。接口：`GET /api/tasks/{id}/reference`、`POST /api/runs/{run_id}/evaluate`、`GET /api/evaluations/{id}`、`POST /api/collections/{id}/evaluate`、`GET /api/evaluation-batches/{batch_id}`。
 
 ## 成本口径
 

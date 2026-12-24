@@ -90,7 +90,29 @@ CREATE TABLE IF NOT EXISTS run_questions (
     crop_path TEXT,
     raw_json TEXT
 );
+CREATE TABLE IF NOT EXISTS run_evaluations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id TEXT,
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    run_id INTEGER NOT NULL REFERENCES parsing_runs(id) ON DELETE CASCADE,
+    llm_enabled INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    finished_at TEXT,
+    duration_ms INTEGER,
+    total_ref INTEGER NOT NULL DEFAULT 0,
+    passed INTEGER NOT NULL DEFAULT 0,
+    flagged INTEGER NOT NULL DEFAULT 0,
+    llm_used INTEGER NOT NULL DEFAULT 0,
+    llm_pass INTEGER NOT NULL DEFAULT 0,
+    llm_fail INTEGER NOT NULL DEFAULT 0,
+    result_json TEXT,
+    error TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_task_files_task ON task_files(task_id, sort_order);
+CREATE INDEX IF NOT EXISTS idx_runs_eval_task ON run_evaluations(task_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_eval_batch ON run_evaluations(batch_id, id);
+CREATE INDEX IF NOT EXISTS idx_runs_eval_run ON run_evaluations(run_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_task_pages_task ON task_pages(task_id, page_order);
 CREATE INDEX IF NOT EXISTS idx_runs_task ON parsing_runs(task_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_status ON parsing_runs(status, id);
