@@ -893,7 +893,8 @@ button, input, textarea { font: inherit; }
 .eval-batch-details summary { cursor: pointer; color: var(--primary); margin-bottom: 6px; }
 
 /* ---------- eval modal polish: sticky header + expandable question comparison ---------- */
-.modal-card.modal-eval { padding: 0; overflow-y: auto; }
+.modal-card.modal-eval { padding: 0; overflow: hidden; display: flex; flex-direction: column; }
+.modal-eval-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
 .modal-card.modal-eval .modal-head {
   position: sticky; top: 0; z-index: 20; margin-bottom: 0;
   padding: 18px 22px 12px; background: #fff; border-bottom: 1px solid var(--border);
