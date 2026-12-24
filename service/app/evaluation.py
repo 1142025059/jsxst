@@ -712,7 +712,7 @@ def _open_preview_pages(task_id: int) -> tuple[dict[str, Any] | None, list[Image
     return ref, imgs
 
 
-def _crop_with_boxes(imgs: list[Image.Image], frags: list[dict[str, Any]], color: tuple[int, int, int],
+def _crop_with_boxes(imgs: list[Image.Image], frags: list[dict[str, Any]], color: tuple[int, int, int] | None = None,
                     upscale_to: int | None = None) -> Image.Image | None:
     chunks = []
     for f in sorted(frags, key=lambda x: (int(x["page"]), x["bbox"][1], x["bbox"][0])):
@@ -724,8 +724,7 @@ def _crop_with_boxes(imgs: list[Image.Image], frags: list[dict[str, Any]], color
         x1, y1, x2, y2 = _clip_box(f["bbox"], W, H)
         pad = 8
         # Expand by pad even when the box touches the page edge: areas outside
-        # the page become white canvas so the annotation border never touches
-        # the crop edge (and never gets rounded by UI border-radius).
+        # the page become white canvas so the crop never touches the image edge.
         cx1, cy1 = x1 - pad, y1 - pad
         cx2, cy2 = x2 + pad, y2 + pad
         crop = Image.new("RGB", (cx2 - cx1, cy2 - cy1), "white")
@@ -733,8 +732,9 @@ def _crop_with_boxes(imgs: list[Image.Image], frags: list[dict[str, Any]], color
         sx2, sy2 = min(W, cx2), min(H, cy2)
         if sx2 > sx1 and sy2 > sy1:
             crop.paste(im.crop((sx1, sy1, sx2, sy2)), (sx1 - cx1, sy1 - cy1))
-        dr = ImageDraw.Draw(crop)
-        dr.rectangle([x1 - cx1, y1 - cy1, x2 - cx1 - 1, y2 - cy1 - 1], outline=color, width=3)
+        if color is not None:
+            dr = ImageDraw.Draw(crop)
+            dr.rectangle([x1 - cx1, y1 - cy1, x2 - cx1 - 1, y2 - cy1 - 1], outline=color, width=3)
         chunks.append(crop)
     if not chunks:
         return None
@@ -759,7 +759,7 @@ def _crop_with_boxes(imgs: list[Image.Image], frags: list[dict[str, Any]], color
 
 
 def render_reference_crop_jpeg(task_id: int, question_no: str, occurrence: int = 0) -> bytes | None:
-    """Enlarged crop of one standard-annotation question (green box)."""
+    """Enlarged crop of one standard-annotation question (plain crop, no border)."""
     ref, imgs = _open_preview_pages(task_id)
     if not ref or not imgs:
         return None
@@ -767,7 +767,7 @@ def render_reference_crop_jpeg(task_id: int, question_no: str, occurrence: int =
     q = groups.get((_norm_no(question_no), int(occurrence or 0)))
     if not q or not q.get("fragments"):
         return None
-    img = _crop_with_boxes(imgs, q["fragments"], (22, 163, 74), upscale_to=1500)
+    img = _crop_with_boxes(imgs, q["fragments"], None, upscale_to=1500)
     if img is None:
         return None
     buf = io.BytesIO()
@@ -809,7 +809,7 @@ def render_compare_jpeg(run_id: int, question_no: str, occurrence: int = 0, side
                 return buf.getvalue()
             except Exception:
                 pass
-    color = (22, 163, 74) if side == "ref" else (239, 68, 68)
+    color = None if side == "ref" else (239, 68, 68)
     img = _crop_with_boxes(imgs, q["fragments"], color)
     if img is None:
         return None
