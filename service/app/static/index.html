@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>jsxst 试卷切题工作台</title>
   <link rel="icon" href="/static/favicon.ico" />
-  <link rel="stylesheet" href="/static/style.css?v=20261224a" />
+  <link rel="stylesheet" href="/static/style.css?v=20261224c" />
 </head>
 <body>
   <aside class="sidebar">
@@ -228,30 +228,43 @@
   <!-- 解析结果：默认最新，可切换历史 -->
   <div id="resultModal" class="modal hidden">
     <div class="modal-card modal-result">
-      <div class="modal-head">
-        <h2>解析结果 · <span id="resultTaskName"></span></h2>
-        <button class="btn btn-ghost btn-sm" onclick="closeModal('#resultModal')">✕</button>
-      </div>
-      <div class="result-toolbar">
-        <label>解析记录（各策略最新）：
-          <select id="resultRunSelect" onchange="loadResultRun(Number(this.value))"></select>
-        </label>
-        <span id="resultRunHint" class="muted small"></span>
-      </div>
-      <div id="runDetailPanel" class="panel run-detail-panel hidden">
-        <div class="section-head">
-          <h2>解析详情 <span id="detailRunBadge" class="badge"></span></h2>
+      <div class="result-header">
+        <div class="result-title-block">
+          <div class="result-eyebrow">解析结果</div>
+          <h2><span id="resultTaskName"></span><span id="detailRunBadge" class="badge"></span></h2>
+          <div id="resultRunHint" class="result-subline"></div>
         </div>
-        <div id="runSummaryCards" class="stat-grid"></div>
+        <div class="result-header-actions">
+          <label class="run-picker">
+            <span>解析记录</span>
+            <select id="resultRunSelect" onchange="loadResultRun(Number(this.value))"></select>
+          </label>
+          <button class="btn btn-ghost btn-sm result-close" onclick="closeModal('#resultModal')">✕</button>
+        </div>
+      </div>
+      <div id="runDetailPanel" class="run-detail-panel hidden">
+        <div id="runSummaryCards" class="summary-strip"></div>
         <div id="runErrorBox" class="error-box hidden"></div>
-        <div id="usageTableWrap"></div>
+        <details id="runDetailsFold" class="result-details">
+          <summary>
+            <span>调用与运行明细</span>
+            <span id="runDetailsSummary" class="details-summary muted small"></span>
+          </summary>
+          <div id="usageTableWrap" class="details-body"></div>
+        </details>
         <div id="questionSection" class="question-section hidden">
-          <div class="section-head sub">
-            <h3>题目列表与定位</h3>
-            <label class="checkbox-label">
-              <input type="checkbox" id="showAllBoxes" />
-              显示本页全部题目框
-            </label>
+          <div class="question-toolbar">
+            <div class="question-toolbar-title">
+              <h3>题目列表</h3>
+              <span id="questionCountBadge" class="badge"></span>
+            </div>
+            <div class="question-toolbar-actions">
+              <input id="questionSearch" class="question-search" type="search" placeholder="搜索题号或题干…" oninput="filterQuestions(this.value)" />
+              <label class="checkbox-label">
+                <input type="checkbox" id="showAllBoxes" />
+                显示本页全部题目框
+              </label>
+            </div>
           </div>
           <div class="question-layout">
             <div id="questionList" class="question-list"></div>
@@ -294,6 +307,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261224b"></script>
+  <script src="/static/app.js?v=20261224c"></script>
 </body>
 </html>

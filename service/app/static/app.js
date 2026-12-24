@@ -23,6 +23,7 @@ const state = {
   activeRun: null,
   resultDetail: null,
   selectedQuestionId: null,
+  questionSearch: '',
   showAllBoxes: false,
   uploadFiles: [],
   batchFiles: [],
@@ -846,12 +847,18 @@ async function openResultModal(taskId) {
   state.activeRun = null;
   state.resultDetail = null;
   state.selectedQuestionId = null;
+  state.questionSearch = '';
   openModal('#resultModal');
   $('#resultTaskName').textContent = '加载中…';
+  $('#detailRunBadge').textContent = '';
   $('#resultRunSelect').innerHTML = '';
   $('#resultRunHint').textContent = '';
   $('#runDetailPanel').classList.add('hidden');
   $('#runErrorBox').classList.add('hidden');
+  const fold = $('#runDetailsFold');
+  if (fold) fold.open = false;
+  const search = $('#questionSearch');
+  if (search) search.value = '';
   try {
     const detail = await api(`/api/tasks/${taskId}`);
     state.resultDetail = detail;
@@ -886,10 +893,13 @@ async function loadResultRun(runId) {
     state.activeRunId = run.id;
     state.activeRun = run;
     state.selectedQuestionId = (run.questions && run.questions.length) ? run.questions[0].id : null;
+    state.questionSearch = '';
+    const search = $('#questionSearch');
+    if (search) search.value = '';
     const sel = $('#resultRunSelect');
     if (sel) sel.value = String(run.id);
     const hint = $('#resultRunHint');
-    if (hint) hint.textContent = `当前显示 ${run.strategy_label || run.strategy} · ${fmtTime(run.started_at)}`;
+    if (hint) hint.textContent = `当前显示 ${run.strategy_label || run.strategy} · ${fmtTime(run.started_at)} · ${run.total_pages} 页`;
     renderRunDetail();
   } catch (e) {
     toast(`加载解析结果失败: ${e.message}`, true);
@@ -934,23 +944,21 @@ function renderRunDetail() {
   const panel = $('#runDetailPanel');
   if (!run) { panel.classList.add('hidden'); return; }
   panel.classList.remove('hidden');
+  const qs = run.questions || [];
   $('#detailRunBadge').textContent = `#${run.id} · ${run.strategy_label || run.strategy}`;
-  const cards = [
-    ['状态', statusPill(run.status)],
+
+  const metrics = [
+    ['状态', statusPill(run.status), 'metric-status', true],
+    ['题目', `${run.question_count ?? qs.length} 题`],
     ['总耗时', fmtMs(run.duration_ms)],
-    ['题目数', run.question_count],
-    ['总页数', run.total_pages],
-    ['API 调用次数', run.api_calls],
-    ['LLM 调用次数', run.llm_calls],
-    ['其他 API 调用', run.other_calls],
-    ['总 Token', fmtNum(run.total_tokens)],
-    ['输入 / 输出 Token', `${fmtNum(run.prompt_tokens)} / ${fmtNum(run.completion_tokens)}`],
-    ['预估成本', fmtCost(run.cost_cny), 'cost'],
+    ['预估成本', fmtCost(run.cost_cny), 'metric-cost'],
+    ['外部调用', `${run.api_calls ?? 0} 次`],
+    ['Token', fmtNum(run.total_tokens)],
   ];
-  $('#runSummaryCards').innerHTML = cards.map(([label, value, cls]) => `
-    <div class="stat-card">
-      <div class="stat-label">${label}</div>
-      <div class="stat-value ${cls || ''}">${typeof value === 'string' && value.startsWith('<span') ? value : escapeHtml(value)}</div>
+  $('#runSummaryCards').innerHTML = metrics.map(([label, value, cls, isHtml]) => `
+    <div class="metric-card ${cls || ''}">
+      <div class="metric-label">${label}</div>
+      <div class="metric-value">${isHtml ? value : escapeHtml(value)}</div>
     </div>`).join('');
 
   const errBox = $('#runErrorBox');
@@ -962,33 +970,38 @@ function renderRunDetail() {
   }
 
   const usage = run.usage || [];
+  const detailsSummary = $('#runDetailsSummary');
+  if (detailsSummary) {
+    detailsSummary.textContent = `${usage.length} 类调用 · LLM ${run.llm_calls ?? 0} 次 · 总 Token ${fmtNum(run.total_tokens)}`;
+  }
   const usageHtml = usage.length ? `
     <div class="usage-box">
       <div class="usage-box-head">
         <h4>外部调用与成本明细</h4>
         <button class="btn btn-ghost-blue btn-sm" onclick="openPricingModal()">计价说明</button>
       </div>
-      <table class="usage-table">
-        <thead><tr><th>Provider</th><th>模型/接口</th><th>操作</th><th>调用次数</th><th>耗时</th><th>输入/输出 Token</th><th>成本</th><th>说明</th></tr></thead>
-        <tbody>
-          ${usage.map(u => `
-            <tr>
-              <td>${escapeHtml(u.provider || '')}</td>
-              <td>${escapeHtml(u.model || '')}</td>
-              <td>${escapeHtml(u.operation || '')}</td>
-              <td>${u.calls ?? 0}</td>
-              <td>${fmtMs(u.duration_ms)}</td>
-              <td>${fmtNum(u.prompt_tokens)} / ${fmtNum(u.completion_tokens)}</td>
-              <td>${fmtCost(u.cost_cny)}</td>
-              <td>${escapeHtml(usageNotes(u))}</td>
-            </tr>`).join('')}
-        </tbody>
-      </table>
+      <div class="usage-table-scroll">
+        <table class="usage-table">
+          <thead><tr><th>Provider</th><th>模型/接口</th><th>操作</th><th>调用次数</th><th>耗时</th><th>输入/输出 Token</th><th>成本</th><th>说明</th></tr></thead>
+          <tbody>
+            ${usage.map(u => `
+              <tr>
+                <td>${escapeHtml(u.provider || '')}</td>
+                <td>${escapeHtml(u.model || '')}</td>
+                <td>${escapeHtml(u.operation || '')}</td>
+                <td>${u.calls ?? 0}</td>
+                <td>${fmtMs(u.duration_ms)}</td>
+                <td>${fmtNum(u.prompt_tokens)} / ${fmtNum(u.completion_tokens)}</td>
+                <td>${fmtCost(u.cost_cny)}</td>
+                <td>${escapeHtml(usageNotes(u))}</td>
+              </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
     </div>` : '';
   const metaText = metaNotes(run.meta);
   $('#usageTableWrap').innerHTML = usageHtml + (metaText ? `<div class="usage-box"><h4>本次运行信息</h4><div class="usage-note">${escapeHtml(metaText)}</div></div>` : '');
 
-  const qs = run.questions || [];
   const qSection = $('#questionSection');
   if (!qs.length) {
     qSection.classList.add('hidden');
@@ -996,29 +1009,67 @@ function renderRunDetail() {
   }
   qSection.classList.remove('hidden');
   $('#showAllBoxes').checked = state.showAllBoxes;
+  const search = $('#questionSearch');
+  if (search) search.value = state.questionSearch || '';
   renderQuestionList();
   renderViewer();
+}
+
+function visibleQuestions() {
+  const run = state.activeRun;
+  const qs = (run && run.questions) || [];
+  const kw = (state.questionSearch || '').trim().toLowerCase();
+  if (!kw) return qs;
+  return qs.filter(q => {
+    const no = q.question_no || q.sort_order;
+    const pages = (q.fragments || []).map(f => `第${f.page}页`).join(' ');
+    return `q${no} 第${no}题 ${pages} ${q.text || ''}`.toLowerCase().includes(kw);
+  });
+}
+
+function filterQuestions(value) {
+  state.questionSearch = value || '';
+  const qs = visibleQuestions();
+  if (qs.length && !qs.some(q => q.id === state.selectedQuestionId)) {
+    state.selectedQuestionId = qs[0].id;
+  }
+  renderQuestionList();
+  renderViewer();
+}
+
+function stepQuestion(delta) {
+  const qs = visibleQuestions();
+  const idx = qs.findIndex(q => q.id === state.selectedQuestionId);
+  const next = qs[idx + delta];
+  if (next) selectQuestion(next.id);
 }
 
 function renderQuestionList() {
   const run = state.activeRun;
   const el = $('#questionList');
-  const qs = run.questions || [];
+  const all = (run && run.questions) || [];
+  const qs = visibleQuestions();
+  const badge = $('#questionCountBadge');
+  if (badge) badge.textContent = `${qs.length} / ${all.length} 题`;
+  if (!qs.length) {
+    el.innerHTML = '<div class="question-empty">没有匹配的题目</div>';
+    return;
+  }
   el.innerHTML = qs.map(q => {
     const selected = q.id === state.selectedQuestionId;
-    const pageLabels = [...new Set((q.fragments || []).map(f => f.page))].join(',');
+    const pageLabels = [...new Set((q.fragments || []).map(f => f.page))].join(', ');
     const multi = (q.fragments || []).length > 1;
     const crop = q.crop_url
-      ? `<img class="question-crop" src="${escapeHtml(q.crop_url)}" loading="lazy" onclick="event.stopPropagation(); openLightbox('${escapeHtml(q.crop_url)}')" />`
+      ? `<img class="question-crop" src="${escapeHtml(q.crop_url)}" loading="lazy" alt="Q${escapeHtml(q.question_no || q.sort_order)} 裁剪图" onclick="event.stopPropagation(); openLightbox('${escapeHtml(q.crop_url)}')" />`
       : `<div class="question-crop-placeholder">无裁剪</div>`;
-    const snippet = (q.text || '').replace(/\s+/g, ' ').slice(0, 160);
+    const snippet = (q.text || '').replace(/\s+/g, ' ').slice(0, 140);
     return `
       <div class="question-card ${selected ? 'selected' : ''}" onclick="selectQuestion(${q.id})">
         ${crop}
         <div class="question-info">
           <div class="question-title">
             <span class="q-no">Q${escapeHtml(q.question_no || q.sort_order)}</span>
-            <span class="q-tags">第 ${escapeHtml(pageLabels)} 页${multi ? ` · ${(q.fragments || []).length} 个片段` : ''}</span>
+            <span class="q-tags">第 ${escapeHtml(pageLabels)} 页${multi ? ` · ${(q.fragments || []).length} 片段` : ''}</span>
           </div>
           <div class="question-text">${escapeHtml(snippet || '（无文字文本）')}</div>
         </div>
@@ -1050,11 +1101,13 @@ function renderViewer() {
   const run = state.activeRun;
   const detail = state.resultDetail;
   const viewer = $('#viewer');
-  const q = (run.questions || []).find(x => x.id === state.selectedQuestionId);
+  const qsVisible = visibleQuestions();
+  const q = qsVisible.find(x => x.id === state.selectedQuestionId) || qsVisible[0];
   if (!q || !detail) {
     viewer.innerHTML = '<div class="viewer-empty muted">选择左侧题目查看定位与裁剪图</div>';
     return;
   }
+  const qIndex = qsVisible.findIndex(x => x.id === q.id);
   const pagesMeta = new Map((detail.pages || []).map(p => [Number(p.page_order), p]));
   const fragPages = [...new Set((q.fragments || []).map(f => Number(f.page)))].sort((a, b) => a - b);
   const allQs = run.questions || [];
@@ -1080,19 +1133,46 @@ function renderViewer() {
       <div class="viewer-page-block">
         <div class="viewer-page-label">第 ${pageNo} 页（全局页序）${fragPages.length > 1 ? ' · 多片段定位' : ''}</div>
         <div class="page-overlay-wrap">
-          <img src="${escapeHtml(pm.preview_url)}" />
+          <img src="${escapeHtml(pm.preview_url)}" alt="第 ${pageNo} 页原图" />
           ${boxes}
         </div>
       </div>`;
   }).join('');
 
   const cropBox = q.crop_url ? `
-    <div class="viewer-crop-box">
-      <h4>题目裁剪图（Q${escapeHtml(q.question_no || q.sort_order)}）</h4>
-      <img class="viewer-crop" src="${escapeHtml(q.crop_url)}" onclick="openLightbox('${escapeHtml(q.crop_url)}')" />
+    <div class="viewer-card viewer-crop-card">
+      <div class="viewer-card-head">
+        <h4>题目裁剪图 · Q${escapeHtml(q.question_no || q.sort_order)}</h4>
+        <button class="btn btn-ghost btn-sm" onclick="openLightbox('${escapeHtml(q.crop_url)}')">查看大图</button>
+      </div>
+      <img class="viewer-crop" src="${escapeHtml(q.crop_url)}" alt="Q${escapeHtml(q.question_no || q.sort_order)} 裁剪图" onclick="openLightbox('${escapeHtml(q.crop_url)}')" />
     </div>` : '';
 
-  viewer.innerHTML = `${cropBox}<div class="viewer-pages-box"><h4>原页定位框</h4>${pageBlocks || '<div class="muted">无坐标片段</div>'}</div>`;
+  const pagesBox = `
+    <div class="viewer-card">
+      <div class="viewer-card-head">
+        <h4>原页定位</h4>
+        <span class="muted small">第 ${escapeHtml(fragPages.join(', '))} 页 · ${(q.fragments || []).length} 个片段</span>
+      </div>
+      ${pageBlocks || '<div class="muted">无坐标片段</div>'}
+    </div>`;
+
+  viewer.innerHTML = `
+    <div class="viewer-toolbar">
+      <div class="viewer-current">
+        <span class="viewer-q-no">Q${escapeHtml(q.question_no || q.sort_order)}</span>
+        <span class="muted small">第 ${escapeHtml(fragPages.join(', '))} 页</span>
+      </div>
+      <div class="viewer-nav">
+        <button class="btn btn-ghost btn-sm" onclick="stepQuestion(-1)" ${qIndex <= 0 ? 'disabled' : ''}>← 上一题</button>
+        <span class="viewer-index">${qIndex + 1} / ${qsVisible.length}</span>
+        <button class="btn btn-ghost btn-sm" onclick="stepQuestion(1)" ${qIndex >= qsVisible.length - 1 ? 'disabled' : ''}>下一题 →</button>
+      </div>
+    </div>
+    <div class="viewer-body">
+      ${cropBox}
+      ${pagesBox}
+    </div>`;
 }
 
 /* ---------- upload (one task: multiple ordered files) ---------- */
