@@ -125,23 +125,13 @@ class SqliteTaskRepository:
             row = conn.execute("SELECT id FROM task_collections WHERE id=?", (collection_id,)).fetchone()
             if not row:
                 raise NotFoundError("任务集合不存在")
-            task_ids = [int(r["id"]) for r in conn.execute(
-                "SELECT id FROM tasks WHERE collection_id=?", (collection_id,)
-            ).fetchall()]
-            run_ids: list[int] = []
-            if task_ids:
-                marks = ",".join("?" for _ in task_ids)
-                run_ids = [int(r["id"]) for r in conn.execute(
-                    f"SELECT id FROM parsing_runs WHERE task_id IN ({marks})", task_ids
-                ).fetchall()]
-                conn.execute(f"DELETE FROM tasks WHERE id IN ({marks})", task_ids)
+            task_count = int(conn.execute(
+                "SELECT COUNT(*) AS n FROM tasks WHERE collection_id=?", (collection_id,)
+            ).fetchone()["n"])
+            if task_count > 0:
+                raise ValueError(f"集合内仍有 {task_count} 个任务，请先清空后再删除集合")
             conn.execute("DELETE FROM task_collections WHERE id=?", (collection_id,))
-        store = get_blob_storage()
-        for tid in task_ids:
-            store.delete_prefix(f"uploads/task_{tid}")
-        for rid in run_ids:
-            store.delete_prefix(f"runs/run_{rid}")
-        return {"ok": True, "deleted_tasks": len(task_ids)}
+        return {"ok": True, "deleted_tasks": 0}
 
     # ---------- tasks ----------
     @staticmethod
@@ -246,7 +236,8 @@ class SqliteTaskRepository:
                 "SELECT COUNT(*) AS n FROM task_pages WHERE task_id=?", (r["id"],)
             ).fetchone()["n"]
             last = conn.execute(
-                "SELECT id, strategy, strategy_label, status, duration_ms, api_calls, cost_cny, question_count "
+                "SELECT id, strategy, strategy_label, status, queued_at, started_at, finished_at, duration_ms, "
+                "api_calls, cost_cny, question_count "
                 "FROM parsing_runs WHERE task_id=? ORDER BY id DESC LIMIT 1", (r["id"],)
             ).fetchone()
             d["last_run"] = dict(last) if last else None

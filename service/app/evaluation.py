@@ -25,6 +25,7 @@ JUDGE_HOST = "api.deepseek.com"
 JUDGE_PATH = "/chat/completions"
 JUDGE_MODEL = "deepseek-flash"
 JUDGE_PROMPT = SERVICE_DIR.parent / "scripts" / "A1-64" / "prompt_judge_v2.txt"
+JUDGE_VERSION = 2  # 2: 题号不检查/题号残缺按 pass
 EVAL_DIR = DATA_DIR / "evaluations"
 _RUNNING_LOCK = threading.Lock()
 _RUNNING_IDS: set[int] = set()
@@ -45,12 +46,31 @@ def _group(qs: list[dict[str, Any]], number_key: str = "number") -> dict[tuple[s
     return out
 
 
+def _ordered_items(qs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize question order and keep per-number occurrence for display keys."""
+    out: list[dict[str, Any]] = []
+    cnt: dict[str, int] = {}
+    for idx, q in enumerate(qs):
+        n = _norm_no(q.get("number"))
+        c = cnt.get(n, 0)
+        cnt[n] = c + 1
+        out.append({"index": idx, "number": n, "occurrence": c, "question": q})
+    return out
+
+
+def _find_order_index(qs: list[dict[str, Any]], key: tuple[str, int]) -> int | None:
+    for item in _ordered_items(qs):
+        if (item["number"], item["occurrence"]) == key:
+            return int(item["index"])
+    return None
+
+
 def _clip_box(b: list[float], W: int, H: int) -> list[int]:
     x1, y1, x2, y2 = [int(round(float(v))) for v in b]
     return [max(0, min(W, x1)), max(0, min(H, y1)), max(0, min(W, x2)), max(0, min(H, y2))]
 
 
-EVAL_VERSION = 2
+EVAL_VERSION = 3
 
 
 def _pred_questions(run_id: int, page_sizes: dict[int, tuple[int, int]] | None = None) -> list[dict[str, Any]]:
@@ -300,8 +320,8 @@ def evaluate_run_strict(run_id: int) -> dict[str, Any]:
 
     ref_qs = ref.get("questions") or []
     pred_qs = _pred_questions(run_id, page_sizes)
-    R = _group(ref_qs)
-    P = _group(pred_qs)
+    R_items = _ordered_items(ref_qs)
+    P_items = _ordered_items(pred_qs)
 
     flags: list[dict[str, Any]] = []
     q_results: list[dict[str, Any]] = []
@@ -309,30 +329,47 @@ def evaluate_run_strict(run_id: int) -> dict[str, Any]:
     extra_pred = 0
     passed_ref = 0
 
-    for key in list(dict.fromkeys(list(R.keys()) + list(P.keys()))):
-        number, occ = key
-        rq = R.get(key)
-        pq = P.get(key)
-        if rq is not None and pq is None:
+    # Match strictly by question order (sequence), not by printed/extracted number:
+    # reference and prediction are both ordered top-to-bottom in reading order.
+    for idx in range(max(len(R_items), len(P_items))):
+        ritem = R_items[idx] if idx < len(R_items) else None
+        pitem = P_items[idx] if idx < len(P_items) else None
+        if ritem is not None and pitem is None:
+            number, occ = ritem["number"], ritem["occurrence"]
             missing_ref += 1
             fl = {
+                "order_idx": idx,
                 "question_no": number, "occurrence": occ, "type": "missing_pred",
                 "reasons": ["missing_pred_question"], "miss_px": 0, "extra_px": 0,
                 "fragments": [],
             }
             flags.append(fl)
-            q_results.append({"question_no": number, "occurrence": occ, "passed": False, **fl})
+            q_results.append({"passed": False, **fl})
             continue
-        if rq is None and pq is not None:
+        if ritem is None and pitem is not None:
+            number, occ = pitem["number"], pitem["occurrence"]
             extra_pred += 1
             fl = {
-                "question_no": number, "occurrence": occ, "type": "extra_pred",
+                "order_idx": idx,
+                "question_no": number, "occurrence": occ,
+                "pred_question_no": number, "pred_occurrence": occ,
+                "type": "extra_pred",
                 "reasons": ["extra_pred_question"], "miss_px": 0, "extra_px": 0,
                 "fragments": [],
             }
             flags.append(fl)
-            q_results.append({"question_no": number, "occurrence": occ, "passed": False, **fl})
+            q_results.append({"passed": False, **fl})
             continue
+
+        rq = ritem["question"]
+        pq = pitem["question"]
+        number, occ = ritem["number"], ritem["occurrence"]
+        pred_number, pred_occ = pitem["number"], pitem["occurrence"]
+        base = {
+            "order_idx": idx,
+            "question_no": number, "occurrence": occ,
+            "pred_question_no": pred_number, "pred_occurrence": pred_occ,
+        }
 
         rf = rq.get("fragments") or []
         pf = pq.get("fragments") or []
@@ -372,19 +409,19 @@ def evaluate_run_strict(run_id: int) -> dict[str, Any]:
             })
         if reasons:
             fl = {
-                "question_no": number, "occurrence": occ, "type": "mismatch",
+                **base, "type": "mismatch",
                 "reasons": list(dict.fromkeys(reasons)),
                 "miss_px": sum(x.get("miss_px", 0) for x in frag_details),
                 "extra_px": sum(x.get("extra_px", 0) for x in frag_details),
                 "fragments": frag_details,
             }
             flags.append(fl)
-            q_results.append({"question_no": number, "occurrence": occ, "passed": False, **fl})
+            q_results.append({"passed": False, **fl})
         else:
             passed_ref += 1
-            q_results.append({"question_no": number, "occurrence": occ, "passed": True})
+            q_results.append({**base, "passed": True})
 
-    total_ref = len(R)
+    total_ref = len(R_items)
     summary = {
         "total_ref_questions": total_ref,
         "pred_questions": len(pred_qs),
@@ -412,16 +449,11 @@ def evaluate_run_strict(run_id: int) -> dict[str, Any]:
 
 # ---------------- optional LLM judge (deepseek-flash) ----------------
 
-def _normalize_preview_groups(task_id: int, pred_qs: list[dict[str, Any]]) -> tuple[dict, dict]:
-    ref = get_task_reference(task_id) or {}
-    ref_scaled = _group(ref.get("questions") or [])
-    pred_groups = _group(pred_qs)
-    return ref_scaled, pred_groups
-
-
 def _crop_question(imgs: list[Image.Image], frags: list[dict[str, Any]], pad: int = 4) -> Image.Image:
     chunks = []
-    for f in sorted(frags, key=lambda x: (int(x["page"]), x["bbox"][1], x["bbox"][0])):
+    # Keep fragment order within each page (cross-column continuation, e.g. a
+    # question's options at the top of the next column, must stay after its stem).
+    for f in sorted(frags, key=lambda x: int(x["page"])):
         idx = int(f["page"]) - 1
         if idx < 0 or idx >= len(imgs):
             continue
@@ -494,8 +526,8 @@ def _save_jpg(img: Image.Image, path: Path) -> None:
     img.convert("RGB").save(path, format="JPEG", quality=90)
 
 
-def _build_evidence(task_id: int, run_id: int, key: tuple[str, int], out_dir: Path,
-                    ref_scaled: dict, pred_groups: dict) -> list[Path] | None:
+def _build_evidence(task_id: int, run_id: int, order_idx: int, out_dir: Path,
+                    ref_qs: list[dict[str, Any]], pred_qs: list[dict[str, Any]]) -> list[Path] | None:
     from .db import db
     with db() as conn:
         run = conn.execute("SELECT * FROM parsing_runs WHERE id=?", (run_id,)).fetchone()
@@ -514,8 +546,8 @@ def _build_evidence(task_id: int, run_id: int, key: tuple[str, int], out_dir: Pa
         return None
     if not imgs:
         return None
-    rq = ref_scaled.get(key)
-    pq = pred_groups.get(key)
+    rq = ref_qs[order_idx] if 0 <= int(order_idx) < len(ref_qs) else None
+    pq = pred_qs[order_idx] if 0 <= int(order_idx) < len(pred_qs) else None
     if not rq or not pq:
         return None
     rf = rq.get("fragments") or []
@@ -633,17 +665,18 @@ def apply_llm_judge(result: dict[str, Any], eval_id: int) -> dict[str, Any]:
     key = (get_env("DEEPSEEK_API_KEY") or "").strip()
     flags = [f for f in result.get("flags") or []]
     if not flags:
-        result["llm"] = {"enabled": True, "used": 0, "pass": 0, "fail": 0, "errors": 0, "judged": []}
+        result["llm"] = {"enabled": True, "judge_version": JUDGE_VERSION, "used": 0, "pass": 0, "fail": 0, "errors": 0, "judged": []}
         return result
     if not key:
-        result["llm"] = {"enabled": True, "error": "缺少 DEEPSEEK_API_KEY，无法调用 deepseek-flash"}
+        result["llm"] = {"enabled": True, "judge_version": JUDGE_VERSION, "error": "缺少 DEEPSEEK_API_KEY，无法调用 deepseek-flash"}
         return result
     prompt = JUDGE_PROMPT.read_text(encoding="utf-8") if JUDGE_PROMPT.exists() else ""
     if not prompt:
-        result["llm"] = {"enabled": True, "error": "缺少 judge prompt"}
+        result["llm"] = {"enabled": True, "judge_version": JUDGE_VERSION, "error": "缺少 judge prompt"}
         return result
     task_id = int(result["task_id"])
-    ref_scaled, pred_groups = _normalize_preview_groups(task_id, _pred_questions(result["run_id"]))
+    ref_qs_all = (get_task_reference(task_id) or {}).get("questions") or []
+    pred_qs_all = _pred_questions(result["run_id"])
     out = []
     used = 0
     counters = {"pass": 0, "fail": 0, "errors": 0}
@@ -659,8 +692,16 @@ def apply_llm_judge(result: dict[str, Any], eval_id: int) -> dict[str, Any]:
         if fl.get("type") == "extra_pred":
             return {**base, "verdict": "fail", "category": "foreign_content", "confidence": "high",
                     "reason": "预测结果多出标准标注中不存在的题目", "source": "rule"}
+        oidx = fl.get("order_idx")
+        if oidx is None:
+            oidx = _find_order_index(ref_qs_all, k)
+        if oidx is None:
+            oidx = _find_order_index(pred_qs_all, k)
+        if oidx is None:
+            return {**base, "verdict": "fail", "category": "missing_element", "confidence": "high",
+                    "reason": "无法定位题目顺序", "source": "rule", "parse_error": "no_order_idx"}
         ed = EVAL_DIR / f"eval_{eval_id}" / f"q_{idx}_{no}_{occ}"
-        imgs = _build_evidence(task_id, int(result["run_id"]), k, ed, ref_scaled, pred_groups)
+        imgs = _build_evidence(task_id, int(result["run_id"]), int(oidx), ed, ref_qs_all, pred_qs_all)
         if not imgs:
             return {**base, "verdict": "fail", "category": "missing_element", "confidence": "high",
                     "reason": "无法生成复核证据图", "source": "rule", "parse_error": "no_evidence"}
@@ -692,7 +733,7 @@ def apply_llm_judge(result: dict[str, Any], eval_id: int) -> dict[str, Any]:
         if row.get("source") == "llm":
             used += 1
         out.append(row)
-    result["llm"] = {"enabled": True, "used": used, **counters, "judged": out, "model": JUDGE_MODEL}
+    result["llm"] = {"enabled": True, "judge_version": JUDGE_VERSION, "used": used, **counters, "judged": out, "model": JUDGE_MODEL}
     return result
 
 
@@ -715,7 +756,9 @@ def _open_preview_pages(task_id: int) -> tuple[dict[str, Any] | None, list[Image
 def _crop_with_boxes(imgs: list[Image.Image], frags: list[dict[str, Any]], color: tuple[int, int, int] | None = None,
                     upscale_to: int | None = None) -> Image.Image | None:
     chunks = []
-    for f in sorted(frags, key=lambda x: (int(x["page"]), x["bbox"][1], x["bbox"][0])):
+    # Keep fragment order within each page (cross-column continuation, e.g. a
+    # question's options at the top of the next column, must stay after its stem).
+    for f in sorted(frags, key=lambda x: int(x["page"])):
         idx = int(f["page"]) - 1
         if idx < 0 or idx >= len(imgs):
             continue
@@ -775,7 +818,8 @@ def render_reference_crop_jpeg(task_id: int, question_no: str, occurrence: int =
     return buf.getvalue()
 
 
-def render_compare_jpeg(run_id: int, question_no: str, occurrence: int = 0, side: str = "ref") -> bytes | None:
+def render_compare_jpeg(run_id: int, question_no: str, occurrence: int = 0, side: str = "ref",
+                        order_idx: int | None = None) -> bytes | None:
     from .db import db
     with db() as conn:
         run = conn.execute("SELECT task_id FROM parsing_runs WHERE id=?", (run_id,)).fetchone()
@@ -786,11 +830,18 @@ def render_compare_jpeg(run_id: int, question_no: str, occurrence: int = 0, side
     if not ref or not imgs:
         return None
     key = (_norm_no(question_no), int(occurrence or 0))
-    if side == "ref":
+    if order_idx is not None:
+        if side == "ref":
+            items = ref.get("questions") or []
+        else:
+            items = _pred_questions(run_id)
+        q = items[order_idx] if 0 <= int(order_idx) < len(items) else None
+    elif side == "ref":
         groups = _group(ref.get("questions") or [])
+        q = groups.get(key)
     else:
         groups = _group(_pred_questions(run_id))
-    q = groups.get(key)
+        q = groups.get(key)
     if not q or not q.get("fragments"):
         return None
     if side == "pred" and q.get("crop_path"):
@@ -842,7 +893,8 @@ def _latest_cached_row(run_id: int) -> dict[str, Any] | None:
 
 def _llm_done(res: dict[str, Any] | None) -> bool:
     llm = (res or {}).get("llm") or {}
-    return bool(llm.get("enabled")) and not llm.get("error")
+    return (bool(llm.get("enabled")) and not llm.get("error")
+            and int(llm.get("judge_version") or 0) == JUDGE_VERSION)
 
 
 def _update_llm_fields(conn, eval_id: int, res: dict[str, Any], duration_ms: int | None = None) -> None:
@@ -965,21 +1017,76 @@ def start_single_evaluation(run_id: int, llm_enabled: bool = False) -> dict[str,
     return get_evaluation(eval_id)
 
 
-def start_collection_evaluation(collection_id: int, llm_enabled: bool = False) -> dict[str, Any]:
+def collection_evaluation_options(collection_id: int, task_ids: list[int] | None = None) -> dict[str, Any]:
+    """List parsing strategies that have successful runs for the selected tasks."""
+    from .db import db
+    selected = None if task_ids is None else {int(x) for x in task_ids}
+    with db() as conn:
+        tasks = conn.execute(
+            "SELECT id FROM tasks WHERE collection_id=? ORDER BY id", (collection_id,)
+        ).fetchall()
+        allowed = [int(t["id"]) for t in tasks if selected is None or int(t["id"]) in selected]
+        if not allowed:
+            return {"task_count": 0, "strategies": []}
+        placeholders = ",".join("?" * len(allowed))
+        rows = conn.execute(
+            f"""SELECT r.strategy AS strategy,
+                       COALESCE(MAX(r.strategy_label), r.strategy) AS label,
+                       COUNT(DISTINCT r.task_id) AS task_count
+                FROM parsing_runs r
+                WHERE r.status='success' AND r.task_id IN ({placeholders})
+                GROUP BY r.strategy
+                ORDER BY task_count DESC, r.strategy""",
+            allowed,
+        ).fetchall()
+    total = len(allowed)
+    return {
+        "task_count": total,
+        "strategies": [
+            {
+                "strategy": r["strategy"],
+                "label": r["label"] or r["strategy"],
+                "task_count": int(r["task_count"]),
+                "missing_count": max(0, total - int(r["task_count"])),
+            }
+            for r in rows
+        ],
+    }
+
+
+def start_collection_evaluation(collection_id: int, llm_enabled: bool = False,
+                                task_ids: list[int] | None = None,
+                                strategy: str | None = None) -> dict[str, Any]:
     from .db import db
     batch_id = uuid.uuid4().hex[:12]
+    selected = None if task_ids is None else {int(x) for x in task_ids}
+    chosen_strategy = (strategy or "").strip() or None
+    if selected is not None and not selected:
+        raise ValueError("请先勾选任务")
     with db() as conn:
         tasks = conn.execute("SELECT id FROM tasks WHERE collection_id=? ORDER BY id", (collection_id,)).fetchall()
         pairs = []
         for t in tasks:
-            r = conn.execute(
-                "SELECT id FROM parsing_runs WHERE task_id=? AND status='success' ORDER BY id DESC LIMIT 1",
-                (int(t["id"]),),
-            ).fetchone()
+            tid = int(t["id"])
+            if selected is not None and tid not in selected:
+                continue
+            if chosen_strategy:
+                r = conn.execute(
+                    "SELECT id FROM parsing_runs WHERE task_id=? AND status='success' AND strategy=? "
+                    "ORDER BY id DESC LIMIT 1",
+                    (tid, chosen_strategy),
+                ).fetchone()
+            else:
+                r = conn.execute(
+                    "SELECT id FROM parsing_runs WHERE task_id=? AND status='success' ORDER BY id DESC LIMIT 1",
+                    (tid,),
+                ).fetchone()
             if r:
-                pairs.append((int(t["id"]), int(r["id"])))
+                pairs.append((tid, int(r["id"])))
     if not pairs:
-        raise ValueError("集合内没有已完成解析的任务")
+        if chosen_strategy:
+            raise ValueError("所选任务中没有该版本（策略）的已完成解析结果")
+        raise ValueError("所选任务中没有已完成解析的任务" if selected is not None else "集合内没有已完成解析的任务")
 
     plan: list[tuple[str, int]] = []
     eval_ids: list[int] = []

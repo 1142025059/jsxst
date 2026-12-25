@@ -92,6 +92,8 @@ class RunEvalBody(BaseModel):
 
 class CollectionEvalBody(BaseModel):
     llm: bool = False
+    task_ids: list[int] | None = None
+    strategy: str | None = None
 
 
 # ---------- static media via blob storage ----------
@@ -128,7 +130,10 @@ async def get_collection(collection_id: int):
 
 @app.delete("/api/collections/{collection_id}")
 async def delete_collection(collection_id: int):
-    return await get_repository().delete_collection(collection_id)
+    try:
+        return await get_repository().delete_collection(collection_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 # ---------- health / metadata ----------
@@ -155,6 +160,12 @@ async def strategies():
 @app.get("/api/pricing")
 async def pricing():
     return {"rows": PRICING_ROWS}
+
+
+@app.get("/api/monitor/overview")
+async def monitor_overview(days: int = Query(7, ge=1, le=90), recent: int = Query(20, ge=1, le=100)):
+    from .monitor import get_monitor_overview
+    return await asyncio.to_thread(get_monitor_overview, days, recent)
 
 
 # ---------- tasks ----------
@@ -312,9 +323,10 @@ async def evaluate_run_api(run_id: int, body: RunEvalBody):
 
 @app.get("/api/runs/{run_id}/compare")
 async def compare_question_api(run_id: int, question_no: str = Query(...), occurrence: int = 0,
-                               side: str = Query("ref", pattern="^(ref|pred)$")):
+                               side: str = Query("ref", pattern="^(ref|pred)$"),
+                               order_idx: int | None = None):
     from .evaluation import render_compare_jpeg
-    data = await asyncio.to_thread(render_compare_jpeg, run_id, question_no, occurrence, side)
+    data = await asyncio.to_thread(render_compare_jpeg, run_id, question_no, occurrence, side, order_idx)
     if not data:
         raise HTTPException(status_code=404, detail="没有可展示的题目裁剪图")
     return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
@@ -335,11 +347,25 @@ async def get_evaluation_api(eval_id: int):
         raise HTTPException(status_code=404, detail=str(exc))
 
 
+@app.get("/api/collections/{collection_id}/evaluation-options")
+async def collection_evaluation_options_api(collection_id: int, task_ids: str | None = Query(None)):
+    from .evaluation import collection_evaluation_options
+    ids = None
+    if task_ids:
+        try:
+            ids = [int(x) for x in task_ids.split(",") if x.strip()]
+        except ValueError:
+            raise HTTPException(status_code=400, detail="task_ids 必须是逗号分隔的整数")
+    return await asyncio.to_thread(collection_evaluation_options, collection_id, ids)
+
+
 @app.post("/api/collections/{collection_id}/evaluate", status_code=202)
 async def evaluate_collection_api(collection_id: int, body: CollectionEvalBody):
     from .evaluation import start_collection_evaluation
     try:
-        return await asyncio.to_thread(start_collection_evaluation, collection_id, bool(body.llm))
+        return await asyncio.to_thread(
+            start_collection_evaluation, collection_id, bool(body.llm), body.task_ids, body.strategy
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

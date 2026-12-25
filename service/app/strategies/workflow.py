@@ -70,6 +70,15 @@ def _merge_usage(dst: dict[str, Any], src: dict[str, Any] | None) -> None:
             dst[k] = dst.get(k, 0) + v
 
 
+def _config_bool(config: dict[str, Any] | None, key: str, default: bool) -> bool:
+    if not config or key not in config:
+        return default
+    value = config.get(key)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "off", "no", "disabled", "")
+    return bool(value)
+
+
 def run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] | None = None) -> StrategyResult:
     ensure_runtime_env()
     if not get_env("DASHSCOPE_API_KEY", "QWEN_API_KEY"):
@@ -77,12 +86,30 @@ def run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] | 
     if not get_env("DEEPSEEK_API_KEY"):
         raise StrategyError("缺少 DEEPSEEK_API_KEY，无法调用 deepseek-flash")
 
-    return _run_workflow(page_rows, run_dir)
+    return _run_workflow(page_rows, run_dir, config or {})
 
 
-def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
+def _run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] | None = None) -> StrategyResult:
     work = run_dir / "workflow"
+    if "deepseek_disable_thinking" in (config or {}):
+        deepseek_thinking = not _config_bool(config, "deepseek_disable_thinking", True)
+    elif "deepseek_thinking" in (config or {}):
+        # Backward compatibility for older API callers sending deepseek_thinking directly.
+        deepseek_thinking = _config_bool(config, "deepseek_thinking", False)
+    else:
+        # Deterministic workflow fixes make non-thinking the safe default; thinking is
+        # an explicit experiment override, not the normal path.
+        deepseek_thinking = False
+    ocr_split_accel = _config_bool(config, "ocr_split_accel", False)
     input_dir = work / "input"
+    work.mkdir(parents=True, exist_ok=True)
+    # A recovered/retried run reuses its run_dir. Keep the OCR cache (valid pages are
+    # reused) but clear derived stage outputs, otherwise grouping/clean refuse to
+    # overwrite a previous attempt's predictions/freeze files.
+    for stale_name in ("candidates", "group_think", "clean", "rule_post"):
+        stale_dir = work / stale_name
+        if stale_dir.exists():
+            shutil.rmtree(stale_dir)
     input_dir.mkdir(parents=True, exist_ok=True)
 
     names: list[str] = []
@@ -97,7 +124,8 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
     usage_records: list[dict[str, Any]] = []
     stage_timings_ms: dict[str, int] = {}
     run_tag = f"jsxst_{run_dir.name}"
-    workers = max(1, int(os.environ.get("JSXST_OCR_WORKERS", "4") or 4))
+    ocr_workers = max(1, int(os.environ.get("JSXST_OCR_WORKERS", "4") or 4))
+    clean_workers = max(1, int(os.environ.get("JSXST_CLEAN_WORKERS", "50") or 50))
 
     _ensure_placeholder_tasks_file()
     t_all = time.perf_counter()
@@ -110,7 +138,9 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
         m_ocr.OUT = work / "ocr_qwen35"
         m_ocr.TASKS = tasks
         if hasattr(m_ocr, "WORKERS"):
-            m_ocr.WORKERS = workers
+            m_ocr.WORKERS = ocr_workers
+        if hasattr(m_ocr, "SPLIT_ACCEL"):
+            m_ocr.SPLIT_ACCEL = ocr_split_accel
         # Each run loads its own module instance and works in run_<id>/workflow;
         # do not mutate global sys.argv, so concurrent runs stay isolated.
         m_ocr.main()
@@ -121,6 +151,8 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
     q_prompt = q_completion = q_total = 0
     q_seconds = 0.0
     q_call_seconds: list[float] = []
+    q_calls = 0
+    q_split_pages = 0
     ocr_errors: list[str] = []
     ocr_lines = 0
     for pi in range(1, total_pages + 1):
@@ -138,6 +170,9 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
         page_seconds = float(doc.get("seconds") or 0.0)
         q_seconds += page_seconds
         q_call_seconds.append(page_seconds)
+        q_calls += int(doc.get("calls") or 1)
+        if doc.get("split"):
+            q_split_pages += 1
         ocr_lines += len(doc.get("lines") or [])
     q_cost = qwen_cost_cny(q_prompt, q_completion)
     q_max_seconds = max(q_call_seconds) if q_call_seconds else 0.0
@@ -146,13 +181,15 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
         "dashscope",
         "qwen3.5-ocr",
         "page_line_ocr",
-        calls=total_pages,
+        calls=q_calls or total_pages,
         duration_ms=round(q_max_seconds * 1000),
         prompt_tokens=q_prompt,
         completion_tokens=q_completion,
         total_tokens=q_total,
         cost_cny=q_cost,
         detail={"pages": total_pages, "ocr_lines": ocr_lines, "errors": ocr_errors,
+                "split_accel": ocr_split_accel, "split_pages": q_split_pages,
+                "split_calls": max(0, q_calls - total_pages),
                 "min_call_seconds": round(q_min_seconds, 3),
                 "max_call_seconds": round(q_max_seconds, 3),
                 "sum_call_seconds": round(q_seconds, 3),
@@ -190,8 +227,8 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
         m_group.PROMPT_FILE = SCRIPTS / "prompt_v3_2.txt"
         m_group.SCHEMA_FILE = SCRIPTS / "schema.json"
         m_group.TASKS = tasks
-        m_group.PARAMS = {"thinking": {"type": "enabled"}}
-        m_group.MAX_TOKENS = 8192
+        m_group.PARAMS = {"thinking": {"type": "enabled" if deepseek_thinking else "disabled"}}
+        m_group.MAX_TOKENS = 65536
         # A1-67 direct blocks prompt: no column number in the candidate table.
         m_group.build_prompt = lambda ti, blks, imgs, _m=m_group: build_prompt_no_columns(
             _m.PROMPT_FILE, _m.SCHEMA_FILE, blks, imgs)
@@ -221,13 +258,13 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
         d_duration_ms = round(float(gt.get("api_seconds") or 0.0) * 1000)
         d_detail = {"attempts": len(attempts), "reported_models": d_reported_models,
                     "cache_hit_tokens": d_hit, "cache_miss_tokens": d_miss,
-                    "thinking": True,
+                    "thinking": deepseek_thinking,
                     "stage_wall_ms": stage_timings_ms.get("grouping", 0),
                     "pricing_note": "按 deepseek-flash 人民币高峰价估算：缓存命中 ¥0.04/M、未命中 ¥2/M、输出 ¥8/M；空闲时段 5 折。"}
     else:
         d_cny = 0.0
         d_duration_ms = stage_timings_ms.get("grouping", 0)
-        d_detail = {"attempts": 0, "thinking": True}
+        d_detail = {"attempts": 0, "thinking": deepseek_thinking}
     d_usage = make_usage(
         "deepseek",
         "deepseek-flash",
@@ -249,8 +286,9 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
     # ---------- Stage 4: spatial fragments + VLM all-block clean (A1-67, no column key) ----------
     t0 = time.perf_counter()
     try:
-        run_clean_no_columns(work, input_dir, names, task_id=1, workers=workers,
-                             key=get_env("DEEPSEEK_API_KEY"), group_mod=m_group)
+        run_clean_no_columns(work, input_dir, names, task_id=1, workers=clean_workers,
+                             key=get_env("DEEPSEEK_API_KEY"), group_mod=m_group,
+                             thinking=deepseek_thinking)
     except Exception as exc:
         raise StrategyError(f"工作流清洗阶段异常: {type(exc).__name__}: {exc}", usage_records) from exc
     stage_timings_ms["clean"] = round((time.perf_counter() - t0) * 1000)
@@ -341,6 +379,8 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
                 "removed_blocks": c_removed_total,
                 "errors": c_errors,
                 "reported_models": sorted(set(c_reported_models)),
+                "thinking": deepseek_thinking,
+                "workers": clean_workers,
                 "min_call_seconds": round(c_min_call_seconds, 3),
                 "max_call_seconds": round(c_max_call_seconds, 3),
                 "min_question_seconds": round(c_min_question_seconds, 3),
@@ -443,6 +483,10 @@ def _run_workflow(page_rows: list[dict], run_dir: Path) -> StrategyResult:
             "clean_questions": c_called_questions,
             "clean_errors": c_errors,
             "dup_check": dup_stats,
-            "strategy_note": "切题工作流（A1-67 + A1-68）：qwen3.5-ocr 全页行定位 → 不分栏候选块 + 伪图示过滤 → deepseek-flash thinking 分组（不含栏号）→ 空间聚类片段 + 全块 VLM 清洗 → 全局重复墨迹校验与擦除。",
+            "deepseek_thinking": deepseek_thinking,
+            "ocr_split_accel": ocr_split_accel,
+            "ocr_split_pages": q_split_pages,
+            "config": {"deepseek_thinking": deepseek_thinking, "ocr_split_accel": ocr_split_accel},
+            "strategy_note": f"切题工作流（A1-67 + A1-68）：qwen3.5-ocr 全页行定位{'（密集页空白带切块并行）' if ocr_split_accel else ''} → 不分栏候选块 + 伪图示过滤 → deepseek-flash {'thinking' if deepseek_thinking else 'non-thinking'} 分组（不含栏号）→ 空间聚类片段 + 全块 VLM 清洗 → 全局重复墨迹校验与擦除。",
         },
     )

@@ -53,6 +53,261 @@ def _identity_lines(boxes):
 # Stage 2: A1-67 candidates without column splitting
 # ---------------------------------------------------------------------------
 
+def _median_text_height(blocks: list[dict]) -> float:
+    hs = sorted(float(b["y1"]) - float(b["y0"]) for b in blocks
+                if b.get("kind") == "text" and (float(b["y1"]) - float(b["y0"])) > 3)
+    if not hs:
+        return 24.0
+    return float(hs[len(hs) // 2])
+
+
+def _find_ink_bands(gray: np.ndarray, x0: int, x1: int, y0: int, y1: int,
+                    min_ink: int = 2, gap_merge: int = 1) -> list[tuple[int, int]]:
+    """Return contiguous ink-row bands inside a local vertical window."""
+    H, W = gray.shape
+    xa, xb = max(0, int(x0)), min(W, int(x1))
+    ya, yb = max(0, int(y0)), min(H, int(y1))
+    if xb <= xa or yb <= ya:
+        return []
+    ink = (gray[ya:yb, xa:xb] < 170).sum(axis=1) >= min_ink
+    bands: list[tuple[int, int]] = []
+    start = None
+    last = None
+    for i, has in enumerate(ink):
+        if has:
+            if start is None:
+                start = i
+            last = i
+        elif start is not None and i - last > gap_merge:
+            bands.append((ya + start, ya + last + 1))
+            start = last = None
+    if start is not None and last is not None:
+        bands.append((ya + start, ya + last + 1))
+    return bands
+
+
+def _realign_ocr_lines_to_ink(im: Image.Image, qlines: list[dict], font: int):
+    """Align Qwen OCR y-ranges to the actual ink-row bands on the page.
+
+    qwen3.5-ocr line boxes can drift on dense math lines (Task18 page1 is the
+    canonical case: Q6 is returned at y=390..409 while its ink is y=377..390).
+    Feeding a drifted box to block snap/ownership causes the next line's ink to
+    be absorbed into the previous text block.  This pass keeps the OCR text and
+    x-range, finds local ink bands around each line, chooses the matching band,
+    and merges an adjacent unclaimed ink band only when it is closer to this
+    line than to any other line (e.g. a wrapped line whose OCR box only covered
+    the second row).
+    """
+    gray = np.array(im.convert("L"))
+    H, W = gray.shape
+    window = max(24, int(round(3.2 * font)))
+    out = [dict(q) for q in qlines]
+    original = [(float(q["y0"]), float(q["y1"])) for q in out]
+    local_bands: list[list[tuple[int, int]]] = []
+    primaries: list[tuple[int, int] | None] = []
+    min_band_h = max(3.0, 0.25 * font)
+    max_band_h = max(3.5 * font, 60.0)
+
+    for q in out:
+        x0, x1 = int(round(q["x0"])), int(round(q["x1"]))
+        oy0, oy1 = float(q["y0"]), float(q["y1"])
+        oh = max(1.0, oy1 - oy0)
+        wy0 = max(0, int(round(oy0 - window)))
+        wy1 = min(H, int(round(oy1 + window)))
+        bands = []
+        for by0, by1 in _find_ink_bands(gray, x0, x1, wy0, wy1, min_ink=2, gap_merge=1):
+            bh = by1 - by0
+            if bh < min_band_h or bh > max_band_h:
+                continue
+            # A real text/formula band must contain some horizontal ink; keep
+            # this very loose because short second lines like “为____.” only
+            # occupy a small fraction of a full-width OCR box.
+            cols = (gray[by0:by1, max(0, x0):min(W, x1)] < 170).any(axis=0)
+            if cols.size and float(cols.mean()) < 0.03:
+                continue
+            bands.append((by0, by1))
+        local_bands.append(bands)
+        if not bands:
+            primaries.append(None)
+            continue
+
+        def score(band):
+            by0, by1 = band
+            bh = max(1, by1 - by0)
+            overlap = max(0.0, min(oy1, float(by1)) - max(oy0, float(by0)))
+            ratio = overlap / bh
+            top_dist = abs(float(by0) - oy0)
+            center_dist = abs((by0 + by1) / 2.0 - (oy0 + oy1) / 2.0)
+            if ratio >= 0.35:
+                return (1, ratio, -top_dist, -center_dist)
+            # No convincing overlap: prefer the band whose top edge is nearest the
+            # OCR top edge (more stable than center for dense lower-page drift).
+            return (0, 0.0, -(top_dist + 0.35 * center_dist), -center_dist)
+
+        best = max(bands, key=score)
+        oh = max(1.0, oy1 - oy0)
+        best_overlap = max(0.0, min(oy1, float(best[1])) - max(oy0, float(best[0])))
+        # A tall/multi-line formula box with no overlap to the chosen band must
+        # not be snapped onto a neighboring text line; keep the OCR box instead.
+        if oh > 1.5 * font and best_overlap <= 0:
+            primaries.append(None)
+        else:
+            primaries.append(best)
+
+    # Bands are claimed per x-overlapping OCR line so two columns can share y-bands.
+    claimed: dict[int, tuple[int, int]] = {
+        i: b for i, b in enumerate(primaries) if b is not None
+    }
+
+    def band_claimed_by_other(idx: int, band: tuple[int, int]) -> bool:
+        q = out[idx]
+        x0, x1 = float(q["x0"]), float(q["x1"])
+        by0, by1 = band
+        for j, cb in claimed.items():
+            if j == idx:
+                continue
+            q2 = out[j]
+            if min(x1, float(q2["x1"])) - max(x0, float(q2["x0"])) <= 0:
+                continue
+            cy0, cy1 = cb
+            yov = min(by1, cy1) - max(by0, cy0)
+            if yov > 0.3 * min(by1 - by0, cy1 - cy0):
+                return True
+        return False
+
+    # Attach an adjacent unclaimed band (e.g. first row of a wrapped question)
+    # only when it is very close and clearly closer than to other OCR lines.
+    gap_limit = max(10.0, 0.8 * font)
+    proposals = []
+    for i, primary in enumerate(primaries):
+        if primary is None:
+            continue
+        q = out[i]
+        x0, x1 = int(round(q["x0"])), int(round(q["x1"]))
+        for band in local_bands[i]:
+            if band_claimed_by_other(i, band):
+                continue
+            gap = primary[0] - band[1] if band[1] <= primary[0] else band[0] - primary[1]
+            if gap < 0 or gap > gap_limit:
+                continue
+            proposals.append((gap, i, band))
+    proposals.sort(key=lambda z: (z[0], z[1]))
+    extra: dict[int, list[tuple[int, int]]] = {}
+    for gap, i, band in proposals:
+        if band_claimed_by_other(i, band):
+            continue
+        claimed[i] = (min(claimed[i][0], band[0]), max(claimed[i][1], band[1]))
+        extra.setdefault(i, []).append(band)
+
+    aligned = 0
+    for i, q in enumerate(out):
+        primary = primaries[i]
+        if primary is None:
+            continue
+        bands = [primary] + extra.get(i, [])
+        ny0 = min(b[0] for b in bands)
+        ny1 = max(b[1] for b in bands)
+        oy0, oy1 = original[i]
+        if abs(ny0 - oy0) <= 0.05 * font and abs(ny1 - oy1) <= 0.05 * font:
+            continue
+        # Refuse implausible jumps (keep the original OCR box as a safe fallback).
+        if abs(ny0 - oy0) > 2.6 * font or abs(ny1 - oy1) > 2.6 * font:
+            continue
+        q["y0"], q["y1"] = ny0, ny1
+        aligned += 1
+    return out, {"lines": len(qlines), "aligned": aligned,
+                 "font": font, "window_px": window}
+
+
+def _snap_blocks_to_ink_safe(im: Image.Image, page_blocks: list[dict]) -> dict:
+    """Ink-aware snap with dense-line guards.
+
+    Compared with the legacy A1-23 snap:
+      * a component must either be mostly inside the text box, or be a small
+        sub-line piece whose vertical center is inside the block's actual ink band;
+      * per-edge expansion is capped by half the gap to the nearest vertically
+        adjacent text block, so a text line never swallows the next line.
+    """
+    gray = np.array(im.convert("L"))
+    ink = (gray < 170).astype("uint8")
+    H, W = ink.shape
+    n, lab, st, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    texts = [b for b in page_blocks if b.get("kind") == "text"]
+    if not texts or n <= 1:
+        return {}
+    font = _median_text_height(page_blocks)
+    for b in texts:
+        x0, y0, x1, y1 = [int(v) for v in (b["x0"], b["y0"], b["x1"], b["y1"])]
+        sub = ink[max(0, y0):min(H, y1), max(0, x0):min(W, x1)]
+        rows = np.where(sub.any(axis=1))[0] if sub.size else np.array([], dtype=int)
+        if rows.size:
+            b["_core_y0"] = max(0, y0) + int(rows.min())
+            b["_core_y1"] = max(0, y0) + int(rows.max()) + 1
+        else:
+            b["_core_y0"], b["_core_y1"] = y0, y1
+
+    cap = max(6, int(round(0.6 * font)))
+    for b in texts:
+        gap_up = gap_down = None
+        for t in texts:
+            if t is b:
+                continue
+            if min(b["x1"], t["x1"]) - max(b["x0"], t["x0"]) <= 0:
+                continue
+            if t["y1"] <= b["y0"]:
+                gap = b["y0"] - t["y1"]
+                gap_up = gap if gap_up is None else min(gap_up, gap)
+            elif t["y0"] >= b["y1"]:
+                gap = t["y0"] - b["y1"]
+                gap_down = gap if gap_down is None else min(gap_down, gap)
+        b["_allow_up"] = min(cap, max(0, gap_up // 2 - 1)) if gap_up is not None else cap
+        b["_allow_down"] = min(cap, max(0, gap_down // 2 - 1)) if gap_down is not None else cap
+
+    owners_pool = page_blocks
+    areas = {id(b): max(1, (b["x1"] - b["x0"]) * (b["y1"] - b["y0"])) for b in owners_pool}
+    old = {}
+    for cid in range(1, n):
+        cx, cy, cw, ch, ca = [int(v) for v in st[cid]]
+        if ca < 3:
+            continue
+        best_cnt, best_b = 0, None
+        for b in owners_pool:
+            xa, ya, xb, yb = max(cx, b["x0"]), max(cy, b["y0"]), min(cx + cw, b["x1"]), min(cy + ch, b["y1"])
+            if xb <= xa or yb <= ya:
+                continue
+            cnt = int((lab[ya:yb, xa:xb] == cid).sum())
+            if cnt <= 0:
+                continue
+            if cnt > best_cnt or (cnt == best_cnt and best_b is not None and areas[id(b)] < areas[id(best_b)]):
+                best_cnt, best_b = cnt, b
+        if best_b is None or best_b.get("kind") != "text":
+            continue
+        ratio = best_cnt / ca
+        xov = max(0, min(cx + cw, best_b["x1"]) - max(cx, best_b["x0"])) / max(1, cw)
+        comp_cy = cy + ch / 2.0
+        inside_core = (best_b["_core_y0"] - 1 <= comp_cy <= best_b["_core_y1"] + 1)
+        if ratio < 0.55 and not (ratio >= 0.25 and xov >= 0.65 and inside_core):
+            continue
+        ys, xs = np.where(lab[cy:cy + ch, cx:cx + cw] == cid)
+        if len(xs) == 0:
+            continue
+        bx0, by0 = cx + int(xs.min()), cy + int(ys.min())
+        bx1, by1 = cx + int(xs.max()) + 1, cy + int(ys.max()) + 1
+        b = best_b
+        nx0 = max(b["x0"] - cap, min(b["x0"], bx0))
+        ny0 = max(b["y0"] - b["_allow_up"], min(b["y0"], by0))
+        nx1 = min(b["x1"] + cap, max(b["x1"], bx1))
+        ny1 = min(b["y1"] + b["_allow_down"], max(b["y1"], by1))
+        if (nx0, ny0, nx1, ny1) != (b["x0"], b["y0"], b["x1"], b["y1"]):
+            if id(b) not in old:
+                old[id(b)] = [b["x0"], b["y0"], b["x1"], b["y1"]]
+            b["x0"], b["y0"], b["x1"], b["y1"] = int(nx0), int(ny0), int(nx1), int(ny1)
+    for b in texts:
+        for k in ("_core_y0", "_core_y1", "_allow_up", "_allow_down"):
+            b.pop(k, None)
+    return old
+
+
 def _build_page_blocks_no_columns(bc, bcs, v6, im, qlines, font, page, colno=1):
     """Adapted from scripts/A1-67/build_candidates_no_columns.py::build_page_blocks."""
     rows = []
@@ -128,6 +383,7 @@ def build_candidates_no_columns(work: Path, input_dir: Path, images: list[str], 
 
     blocks = []
     furniture = []
+    alignment_stats = []
     for pi, name in enumerate(images, 1):
         im = Image.open(input_dir / name).convert("RGB")
         ocr_doc = json.loads((ocr_dir / f"t{task_id}_p{pi}_loc.json").read_text(encoding="utf8"))
@@ -139,6 +395,8 @@ def build_candidates_no_columns(work: Path, input_dir: Path, images: list[str], 
             qlines.append(dict(x0=x0, y0=y0, x1=x1, y1=y1, text=ln["text"]))
         hs = sorted(y1 - y0 for q in qlines if len(q.get("text", "").strip()) > 2)
         font = int(np.median(hs)) if hs else 28
+        qlines, align_stat = _realign_ocr_lines_to_ink(im, qlines, font)
+        alignment_stats.append({"page": pi, **align_stat})
         page_blocks = _build_page_blocks_no_columns(bc, bcs, v6, im, qlines, font, pi)
         page_blocks, _sf_stats, dropped = bcs.split_absorb_furniture(im, page_blocks)
         for r in dropped:
@@ -147,7 +405,7 @@ def build_candidates_no_columns(work: Path, input_dir: Path, images: list[str], 
         for b in page_blocks:
             b["id"] = f"B{len(blocks) + 1}"
             blocks.append(b)
-        bcs.snap_blocks_to_ink(im, page_blocks)
+        _snap_blocks_to_ink_safe(im, page_blocks)
         for b in page_blocks:
             b.pop("_font", None)
 
@@ -157,7 +415,8 @@ def build_candidates_no_columns(work: Path, input_dir: Path, images: list[str], 
 
     raw_doc = dict(task=task_id, images=list(images), blocks=blocks, furniture=furniture,
                    source_engine="qwen3.5-ocr", mode="direct_blocks_no_columns",
-                   line_merge=False, residual_attach=False, column_split=False)
+                   line_merge=False, residual_attach=False, column_split=False,
+                   ocr_alignment=alignment_stats)
     (tdir / "blocks_raw.json").write_text(json.dumps(raw_doc, ensure_ascii=False, indent=2), encoding="utf8")
     raw_count = len(blocks)
 
@@ -225,28 +484,107 @@ def _cluster_blocks(bs, font, W):
     return list(groups.values())
 
 
-def _make_fragments(selected_blocks, pages, pe, page_number_ids):
+def _make_fragments(selected_blocks, pages, pe, page_number_ids, all_blocks=None):
+    """Build tight spatial fragments with neighbor-aware vertical expansion.
+
+    Fixed EY=1.5*font is useful for catching superscripts/fraction tails, but on
+    dense fill-in pages (font ~17px, line pitch ~28-32px) it makes a 20px line
+    box 80-95px tall and swallows the neighboring questions.  Expansion is now
+    capped at the midpoint to the nearest x-overlapping text block on the same
+    page, so the rectangle never crosses into another line's core.
+    """
+    all_blocks = all_blocks or []
     frags = []
     for pi in sorted({b["page"] for b in selected_blocks}):
         bs = [b for b in selected_blocks if b["page"] == pi]
         ctx = pages[pi]
         comps = _cluster_blocks(bs, ctx.font, ctx.W)
         comps.sort(key=lambda c: (min(b["x0"] for b in c), min(b["y0"] for b in c)))
+        neighbors = [b for b in all_blocks
+                     if b.get("page") == pi and b.get("kind") == "text"
+                     and b.get("id") not in page_number_ids]
         for comp in comps:
+            comp_ids = {b["id"] for b in comp}
             U = [min(b["x0"] for b in comp), min(b["y0"] for b in comp),
                  max(b["x1"] for b in comp), max(b["y1"] for b in comp)]
             orig = [max(0, U[0] - pe.PAD[0]), max(0, U[1] - pe.PAD[1]),
                     min(ctx.W, U[2] + pe.PAD[2]), min(ctx.H, U[3] + pe.PAD[3])]
             ex = max(pe.EXP_X_MIN, int(round(pe.EXP_X_RATIO * ctx.font)))
             ey = max(pe.EXP_Y_MIN, int(round(pe.EXP_Y_RATIO * ctx.font)))
-            frag = [int(v) for v in pe.expand_bbox(orig, ex, ey, ctx.W, ctx.H)]
+            gap_above = gap_below = gap_left = gap_right = None
+            for t in neighbors:
+                if t["id"] in comp_ids:
+                    continue
+                xov = min(orig[2], t["x1"]) - max(orig[0], t["x0"])
+                yov = min(orig[3], t["y1"]) - max(orig[1], t["y0"])
+                if xov > 0:
+                    if t["y1"] <= orig[1]:
+                        gap = orig[1] - t["y1"]
+                        gap_above = gap if gap_above is None else min(gap_above, gap)
+                    elif t["y0"] >= orig[3]:
+                        gap = t["y0"] - orig[3]
+                        gap_below = gap if gap_below is None else min(gap_below, gap)
+                    else:
+                        # An unselected text line already overlaps this box (usually a
+                        # drifted/attached neighbor). Do not expand toward it at all.
+                        if (t["y0"] + t["y1"]) / 2.0 <= (orig[1] + orig[3]) / 2.0:
+                            gap_above = 0
+                        else:
+                            gap_below = 0
+                if yov > 0:
+                    if t["x1"] <= orig[0]:
+                        gap = orig[0] - t["x1"]
+                        gap_left = gap if gap_left is None else min(gap_left, gap)
+                    elif t["x0"] >= orig[2]:
+                        gap = t["x0"] - orig[2]
+                        gap_right = gap if gap_right is None else min(gap_right, gap)
+                    else:
+                        if (t["x0"] + t["x1"]) / 2.0 <= (orig[0] + orig[2]) / 2.0:
+                            gap_left = 0
+                        else:
+                            gap_right = 0
+            ey_top = min(ey, max(0, gap_above // 2 - 1)) if gap_above is not None else ey
+            ey_bot = min(ey, max(0, gap_below // 2 - 1)) if gap_below is not None else ey
+            ex_left = min(ex, max(0, gap_left // 2 - 1)) if gap_left is not None else ex
+            ex_right = min(ex, max(0, gap_right // 2 - 1)) if gap_right is not None else ex
+            frag = [max(0, orig[0] - ex_left), max(0, orig[1] - ey_top),
+                    min(ctx.W, orig[2] + ex_right), min(ctx.H, orig[3] + ey_bot)]
+            frag = [int(v) for v in frag]
             frags.append(dict(page=pi, column=1, bbox=frag,
                               members=[b["id"] for b in comp]))
     return frags
 
 
+def _clean_result_suspicious(number, removed, owned_visible, by_id, obj, err) -> str | None:
+    """Deterministic gate for an optional single-question thinking retry.
+
+    Only clearly broken results are retried (parse failure, current stem removed,
+    or all owned visible text removed).  Normal foreign-block cleanup is never
+    retried; the whole task stays on the default non-thinking path.
+    """
+    if obj is None or err:
+        return "parse_failed"
+    removed = set(removed or [])
+    owned_visible = [bid for bid in (owned_visible or []) if bid in by_id]
+    num = str(number)
+    for bid in removed:
+        if bid not in owned_visible:
+            continue
+        b = by_id[bid]
+        if b.get("kind") != "text":
+            continue
+        txt = str(b.get("text") or "").strip()
+        if re.match(rf"^\s*{re.escape(num)}\s*[\.、．)）]", txt):
+            return "self_stem_removed"
+    visible_text = [bid for bid in owned_visible if by_id[bid].get("kind") == "text"]
+    if visible_text and all(bid in removed for bid in visible_text):
+        return "all_visible_text_removed"
+    return None
+
+
 def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id: int = 1,
-                         workers: int = 4, key: str | None = None, group_mod=None):
+                         workers: int = 4, key: str | None = None, group_mod=None,
+                         thinking: bool = True):
     """A1-67 stage_clean, writing work/clean/predictions.json and work/clean/vlm/*.json."""
     pe = _load(A64 / "postprocess_expand.py", f"wf_pe_{work.name}")
     cc = _load(A64 / "crop_compose.py", f"wf_cc_{work.name}")
@@ -286,7 +624,7 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
         ids = [bid for bid in g.get("block_ids", []) if bid in by_id and bid not in page_number_ids]
         kept = set(ids)
         selected = [by_id[bid] for bid in ids if bid in by_id]
-        frags_meta = _make_fragments(selected, pages, pe, page_number_ids)
+        frags_meta = _make_fragments(selected, pages, pe, page_number_ids, all_blocks=blocks)
         frags = [dict(page=f["page"], column=f["column"], bbox=f["bbox"]) for f in frags_meta]
         used_pages = sorted({f["page"] for f in frags})
         q_pages = {pi: pages[pi].img.copy() for pi in used_pages}
@@ -339,14 +677,35 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
 
     def run_job(job):
         rec = job["rec"]
-        obj, cont, res, err, attempts = rc.clean_call_with_retries(group_mod, job["prompt"], job["image"], key)
+        obj, cont, res, err, attempts = rc.clean_call_with_retries(
+            group_mod, job["prompt"], job["image"], key, thinking=thinking)
+        all_attempts = list(attempts)
         if obj is None:
             removed = set()
         else:
             removed = {x for x in obj.get("remove_block_ids", []) if isinstance(x, str) and x in by_id}
+        # Optional per-question thinking retry: only for clearly broken results,
+        # never for the whole task (keeps default non-thinking latency).
+        if not thinking:
+            reason = _clean_result_suspicious(rec["number"], removed, rec.get("owned_visible"),
+                                              by_id, obj, err)
+            if reason:
+                obj2, cont2, res2, err2, attempts2 = rc.clean_call_with_retries(
+                    group_mod, job["prompt"], job["image"], key, thinking=True)
+                all_attempts.extend(attempts2)
+                rec["thinking_retry"] = {"reason": reason, "accepted": False,
+                                         "attempts": len(attempts2), "error": err2}
+                if obj2 is not None:
+                    removed2 = {x for x in obj2.get("remove_block_ids", [])
+                                if isinstance(x, str) and x in by_id}
+                    reason2 = _clean_result_suspicious(rec["number"], removed2,
+                                                       rec.get("owned_visible"), by_id, obj2, err2)
+                    if reason2 is None:
+                        obj, cont, res, err, removed = obj2, cont2, res2, err2, removed2
+                        rec["thinking_retry"]["accepted"] = True
         rec.update(removed=sorted(removed), checks=(obj or {}).get("checks"),
                    summary=(obj or {}).get("summary"), prompt=job["prompt"],
-                   response=res, content=cont, error=err, retry_log=attempts)
+                   response=res, content=cont, error=err, retry_log=all_attempts)
         return rec
 
     if jobs:
@@ -516,6 +875,30 @@ def _bbox_mask(blocks, shape, page):
     return m
 
 
+def _local_block_mask(blocks, page, bx0, by0, bx1, by1):
+    """Union of block rectangles clipped to a local component bbox."""
+    m = np.zeros((max(0, by1 - by0), max(0, bx1 - bx0)), bool)
+    if m.size == 0:
+        return m
+    for b in blocks:
+        if b["page"] != page:
+            continue
+        x0 = max(bx0, int(b["x0"]))
+        y0 = max(by0, int(b["y0"]))
+        x1 = min(bx1, int(b["x1"]))
+        y1 = min(by1, int(b["y1"]))
+        if x1 > x0 and y1 > y0:
+            m[y0 - by0:y1 - by0, x0 - bx0:x1 - bx0] = True
+    return m
+
+
+def _local_hit(C_local, blocks, page, bx0, by0, bx1, by1):
+    if not blocks:
+        return 0
+    m = _local_block_mask(blocks, page, bx0, by0, bx1, by1)
+    return int((C_local & m).sum()) if m.size else 0
+
+
 def apply_global_duplicate_cleanup(work: Path, input_dir: Path, images: list[str], task_id: int = 1):
     """A1-68 global duplicate-ink cleanup over a finished clean run.
 
@@ -567,11 +950,33 @@ def apply_global_duplicate_cleanup(work: Path, input_dir: Path, images: list[str
             # Pages in one task may have different pixel sizes; keep one mask per page shape.
             M[(q["id"], pi)] = np.zeros(pages[pi].shape, bool)
         for page, x0, y0, x1, y1, cx, cy in pls:
-            sub = dark[cy:cy + (y1 - y0), cx:cx + (x1 - x0)]
-            M[(q["id"], page)][y0:y1, x0:x1] |= sub
+            if page not in pages:
+                continue
+            target = M[(q["id"], page)]
+            Hp, Wp = target.shape
+            # Guard against a block/fragment bbox slightly outside the page boundary
+            # (Task98/run214 used to fail here with a shape mismatch on mixed-size pages).
+            ax0, ay0 = max(0, x0), max(0, y0)
+            ax1, ay1 = min(Wp, x1), min(Hp, y1)
+            if ax1 <= ax0 or ay1 <= ay0:
+                continue
+            sx0, sy0 = cx + (ax0 - x0), cy + (ay0 - y0)
+            sx1, sy1 = sx0 + (ax1 - ax0), sy0 + (ay1 - ay0)
+            if sy0 < 0 or sx0 < 0 or sy1 > dark.shape[0] or sx1 > dark.shape[1]:
+                continue
+            sub = dark[sy0:sy1, sx0:sx1]
+            target[ay0:ay1, ax0:ax1] |= sub
 
     qids = [it["q"]["id"] for it in items]
     it_by_id = {it["q"]["id"]: it for it in items}
+    q_gblocks: dict[tuple[int, int], list[dict]] = {}
+    for it in items:
+        qid = it["q"]["id"]
+        g = it["g"]
+        gids = set(g.get("block_ids", [])) if g else set()
+        for pi in pages:
+            q_gblocks[(qid, pi)] = [by[bid] for bid in gids
+                                    if bid in by and by[bid].get("page") == pi]
     decisions = []
     erase_candidates = []
     for pi, gray in pages.items():
@@ -581,7 +986,7 @@ def apply_global_duplicate_cleanup(work: Path, input_dir: Path, images: list[str
         comp_vis = {}
         for qid in qids:
             m = M.get((qid, pi))
-            if m is None or not m.any():
+            if m is None or m.shape != lab.shape or not m.any():
                 continue
             ids, cnts = np.unique(lab[m], return_counts=True)
             for cid, c in zip(ids, cnts):
@@ -593,16 +998,15 @@ def apply_global_duplicate_cleanup(work: Path, input_dir: Path, images: list[str
                 continue
             area = int(stats[cid, 4])
             x, y, w, h = [int(v) for v in stats[cid, :4]]
-            C = (lab == cid)
+            x1, y1 = x + w, y + h
+            C_local = lab[y:y1, x:x1] == cid
             cover = {}
             for it in items:
                 qid = it["q"]["id"]
-                g = it["g"]
-                gids = set(g.get("block_ids", [])) if g else set()
-                gb = [by[x] for x in gids if x in by and by[x]["page"] == pi]
-                cover[qid] = float((_bbox_mask(gb, (H, W), pi) & C).sum()) / max(1, area)
+                gb = q_gblocks.get((qid, pi), [])
+                cover[qid] = _local_hit(C_local, gb, pi, x, y, x1, y1) / max(1, area)
             winners = [qid for qid, c in cover.items() if c >= 0.90]
-            rec = dict(task=task_id, page=pi, cid=cid, area=area, bbox=[x, y, x + w, y + h],
+            rec = dict(task=task_id, page=pi, cid=cid, area=area, bbox=[x, y, x1, y1],
                        visible={str(qid): c for qid, c in vis.items()},
                        cover={str(qid): round(c, 3) for qid, c in cover.items()})
             reason = None
@@ -620,7 +1024,12 @@ def apply_global_duplicate_cleanup(work: Path, input_dir: Path, images: list[str
                 B = next(qid for qid in vis if qid != A)
                 owner, dup = A, B
                 a_full = vis.get(A, 0) >= 0.98 * area
-                b_subset = int((C & M[(B, pi)] & ~M[(A, pi)]).sum()) == 0
+                mb = M.get((B, pi))
+                ma = M.get((A, pi))
+                if mb is not None and ma is not None and mb.shape == lab.shape and ma.shape == lab.shape:
+                    b_subset = int((C_local & mb[y:y1, x:x1] & ~ma[y:y1, x:x1]).sum()) == 0
+                else:
+                    b_subset = False
                 recA = it_by_id[A]["rec"] or {}
                 recB = it_by_id[B]["rec"] or {}
                 ownA = set(recA.get("owned", []) or []) | set(recA.get("owned_visible", []) or [])
@@ -628,12 +1037,12 @@ def apply_global_duplicate_cleanup(work: Path, input_dir: Path, images: list[str
                 ownB = set(recB.get("owned", []) or []) | set(recB.get("owned_visible", []) or [])
                 remB = set(recB.get("removed", []) or [])
                 extB = set(recB.get("extras_surviving", []) or [])
-                ownA_blocks = [by[bid] for bid in (ownA - remA) if bid in by and by[bid]["page"] == pi]
-                a_block_hit = int((_bbox_mask(ownA_blocks, (H, W), pi) & C).sum())
-                ownB_blocks = [by[bid] for bid in ownB if bid in by and by[bid]["page"] == pi]
-                b_own_hit = int((_bbox_mask(ownB_blocks, (H, W), pi) & C).sum())
-                ev_blocks = [by[bid] for bid in (extB | remB) if bid in by and by[bid]["page"] == pi]
-                ev_hit = int((_bbox_mask(ev_blocks, (H, W), pi) & C).sum())
+                ownA_blocks = [by[bid] for bid in (ownA - remA) if bid in by and by[bid].get("page") == pi]
+                a_block_hit = _local_hit(C_local, ownA_blocks, pi, x, y, x1, y1)
+                ownB_blocks = [by[bid] for bid in ownB if bid in by and by[bid].get("page") == pi]
+                b_own_hit = _local_hit(C_local, ownB_blocks, pi, x, y, x1, y1)
+                ev_blocks = [by[bid] for bid in (extB | remB) if bid in by and by[bid].get("page") == pi]
+                ev_hit = _local_hit(C_local, ev_blocks, pi, x, y, x1, y1)
                 rec.update(owner=int(A), duplicate_in=int(B), a_full=a_full, b_subset=b_subset,
                            a_block_hit=a_block_hit, b_own_hit=b_own_hit, ev_hit=ev_hit)
                 if not a_full:
@@ -653,7 +1062,17 @@ def apply_global_duplicate_cleanup(work: Path, input_dir: Path, images: list[str
                     linked = []
                     for bid in (extB | remB):
                         b = by.get(bid)
-                        if b is not None and b["page"] == pi and (_bbox_mask([b], (H, W), pi) & C).any():
+                        if b is None or b.get("page") != pi:
+                            continue
+                        bx0 = max(0, int(b["x0"]))
+                        by0 = max(0, int(b["y0"]))
+                        bx1 = min(W, int(b["x1"]))
+                        by1 = min(H, int(b["y1"]))
+                        if bx1 <= x or bx0 >= x1 or by1 <= y or by0 >= y1:
+                            continue
+                        lx0, ly0 = max(x, bx0), max(y, by0)
+                        lx1, ly1 = min(x1, bx1), min(y1, by1)
+                        if lx1 > lx0 and ly1 > ly0 and C_local[ly0 - y:ly1 - y, lx0 - x:lx1 - x].any():
                             linked.append(b)
                     if linked:
                         ev_region = np.zeros((H, W), bool)
@@ -667,7 +1086,7 @@ def apply_global_duplicate_cleanup(work: Path, input_dir: Path, images: list[str
                         protect_ids = (set(recB.get("owned", []) or []) |
                                        set(recB.get("owned_visible", []) or []) |
                                        set((gB or {}).get("block_ids", []) or []))
-                        protect = _bbox_mask([by[bid] for bid in protect_ids if bid in by and by[bid]["page"] == pi],
+                        protect = _bbox_mask([by[bid] for bid in protect_ids if bid in by and by[bid].get("page") == pi],
                                              (H, W), pi)
                         erase_mask = ev_region & (gray < 250) & ~protect
                         rec["linked_blocks"] = [b["id"] for b in linked]
@@ -675,9 +1094,9 @@ def apply_global_duplicate_cleanup(work: Path, input_dir: Path, images: list[str
                     else:
                         light = gray < 250
                         _nlab2, lab2, _, _ = cv2.connectedComponentsWithStats(light.astype(np.uint8), 8)
-                        lids = np.unique(lab2[C])
+                        lids = np.unique(lab2[y:y1, x:x1][C_local])
                         lids = lids[lids != 0]
-                        erase_mask = np.isin(lab2, lids)
+                        erase_mask = np.isin(lab2, lids) if lids.size else np.zeros((H, W), bool)
                     erase_candidates.append((len(decisions), B, pi, erase_mask.copy()))
             rec["action"] = action
             rec["reason"] = reason or "ok"
@@ -734,13 +1153,21 @@ def apply_global_duplicate_cleanup(work: Path, input_dir: Path, images: list[str
                 em = erase_page[qid].get(page)
                 if em is None:
                     continue
-                sub = em[y0:y1, x0:x1]
+                He, We = em.shape
+                ax0, ay0 = max(0, x0), max(0, y0)
+                ax1, ay1 = min(We, x1), min(He, y1)
+                if ax1 <= ax0 or ay1 <= ay0:
+                    continue
+                sub = em[ay0:ay1, ax0:ax1]
                 if sub.any():
                     yy, xx = np.where(sub)
-                    ys_c = cy + yy
-                    xs_c = cx + xx
+                    ys_c = cy + (ay0 - y0) + yy
+                    xs_c = cx + (ax0 - x0) + xx
+                    ok = ((ys_c >= 0) & (ys_c < arr.shape[0]) &
+                          (xs_c >= 0) & (xs_c < arr.shape[1]))
+                    ys_c, xs_c = ys_c[ok], xs_c[ok]
                     arr[ys_c, xs_c] = 255
-                    changed_pixels += int(sub.sum())
+                    changed_pixels += int(ok.sum())
             out_rel = f"crops/predicted_dup/{Path(q['full_image']).name}"
             Image.fromarray(arr).save(clean_dir / out_rel)
             q["full_image"] = out_rel

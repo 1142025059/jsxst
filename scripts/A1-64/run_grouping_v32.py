@@ -8,6 +8,7 @@ Validation set only: 3 Task / 4 pages / 35 questions / 37 reference fragments.
 """
 import argparse
 import base64
+import copy
 import hashlib
 import http.client
 import json
@@ -33,7 +34,7 @@ PATH = "/chat/completions"
 MODEL = "deepseek-flash"
 PARAMS = {"thinking": {"type": "disabled"}}
 TEMPERATURE = 0
-MAX_TOKENS = 4096
+MAX_TOKENS = 65536
 MAX_ATTEMPTS = 2
 TASKS = {int(k): v for k, v in json.loads((PROJ / "data/A1-36/tasks.json").read_text(encoding="utf8")).items()}
 PAD = (4, 3, 5, 4)
@@ -191,6 +192,221 @@ def parse_grouping(content_text, block_ids):
     return dict(questions=parsed, ignored_blocks=list(ign), missing_blocks=missing), [], missing
 
 
+_OPT_BLANK_RE = re.compile(r"[（(]\s*[）)]")
+_OPT_LABEL_RE = re.compile(r"[（(]\s*([ABCD])\s*[）)]")
+
+
+def _option_label(block):
+    m = _OPT_LABEL_RE.search(str(block.get("text") or ""))
+    return m.group(1) if m else None
+
+
+def repair_grouping(grouping, blocks):
+    """Deterministically repair common no-thinking grouping slips.
+
+    1) Stem has an answer blank `( )` but no A-D options: recover one complete
+       ignored/unowned A-D option group on the same page (cross-column options),
+       including tiny figure fragments inside the option band.
+    2) A tiny figure block assigned to the previous question but sitting below
+       its option row and inside the next question's first text line is moved to
+       the next question (e.g. a superscript exponent clipped at the boundary).
+    """
+    if not grouping:
+        return grouping, []
+    fixed = copy.deepcopy(grouping)
+    by_id = {b["id"]: b for b in blocks}
+    questions = fixed.get("questions") or []
+    ignored = list(fixed.get("ignored_blocks") or [])
+    repairs = []
+    owned = {bid for q in questions for bid in q.get("block_ids", [])}
+
+    # ---- 1) recover ignored/unowned cross-column A-D options ----
+    targets_by_page = {}
+    for q in questions:
+        qbs = [by_id[bid] for bid in q.get("block_ids", []) if bid in by_id]
+        txt = " ".join(str(b.get("text") or "") for b in qbs)
+        if not _OPT_BLANK_RE.search(txt):
+            continue
+        if any(_option_label(b) == "A" for b in qbs):
+            continue
+        pages = [int(b["page"]) for b in qbs if b.get("page") is not None]
+        if pages:
+            targets_by_page.setdefault(max(pages), []).append(q)
+
+    pool = [b for b in blocks if b["id"] in ignored or b["id"] not in owned]
+    groups_by_page = {}
+    for pg in sorted({int(b["page"]) for b in pool if b.get("page") is not None}):
+        ps = [b for b in pool if int(b.get("page") or 0) == pg]
+        seen_groups = set()
+        for a in [b for b in ps if _option_label(b) == "A"]:
+            cy = (a["y0"] + a["y1"]) / 2
+            chosen = [a]
+            for lab in "BCD":
+                cand = [b for b in ps if _option_label(b) == lab
+                        and abs(((b["y0"] + b["y1"]) / 2) - cy) <= 30]
+                if not cand:
+                    break
+                chosen.append(min(cand, key=lambda b: abs(((b["y0"] + b["y1"]) / 2) - cy)))
+            if len(chosen) != 4 or {_option_label(b) for b in chosen} != {"A", "B", "C", "D"}:
+                continue
+            key = frozenset(b["id"] for b in chosen)
+            if key in seen_groups:
+                continue
+            seen_groups.add(key)
+            groups_by_page.setdefault(pg, []).append(chosen)
+
+    for pg, tlist in targets_by_page.items():
+        glist = groups_by_page.get(pg, [])
+        # Conservative: only repair when the page has one target and one option group.
+        if len(tlist) != 1 or len(glist) != 1:
+            continue
+        q, grp = tlist[0], glist[0]
+        x0, x1 = min(b["x0"] for b in grp) - 10, max(b["x1"] for b in grp) + 10
+        y0, y1 = min(b["y0"] for b in grp) - 10, max(b["y1"] for b in grp) + 12
+        extras = [b for b in blocks
+                  if b["id"] in ignored and int(b.get("page") or 0) == pg
+                  and b.get("kind") == "figure"
+                  and x0 <= b["x0"] and b["x1"] <= x1 and y0 <= b["y0"] and b["y1"] <= y1]
+        ids = [b["id"] for b in grp + extras]
+        for bid in ids:
+            if bid in ignored:
+                ignored.remove(bid)
+            if bid not in q["block_ids"]:
+                q["block_ids"].append(bid)
+        owned.update(ids)
+        repairs.append(dict(type="orphan_options", question_no=q.get("number"),
+                            page=pg, block_ids=ids))
+
+    # ---- 2) move boundary tiny figure blocks to the next question ----
+    for i in range(len(questions) - 1):
+        q, nq = questions[i], questions[i + 1]
+        qbs = [by_id[bid] for bid in q.get("block_ids", []) if bid in by_id]
+        qtexts = [b for b in qbs if b.get("kind") == "text"]
+        if not qtexts or not any(_option_label(b) == "A" for b in qtexts):
+            continue
+        ntexts = [by_id[bid] for bid in nq.get("block_ids", [])
+                  if bid in by_id and by_id[bid].get("kind") == "text"]
+        if not ntexts:
+            continue
+        qbottom = max(b["y1"] for b in qtexts)
+        ntop = min(b["y0"] for b in ntexts)
+        first_line = [b for b in ntexts if b["y0"] <= ntop + 5]
+        nx0 = min(b["x0"] for b in first_line)
+        nx1 = max(b["x1"] for b in first_line)
+        ny1 = max(b["y1"] for b in first_line)
+        moved = []
+        for b in qbs:
+            if b.get("kind") != "figure":
+                continue
+            if b["x1"] - b["x0"] > 30 or b["y1"] - b["y0"] > 20:
+                continue
+            gap_prev = b["y0"] - qbottom
+            if gap_prev < 2:
+                continue
+            if b["y0"] > ntop + 3 or b["y1"] > ny1:
+                continue
+            if b["x0"] < nx0 or b["x1"] > nx1:
+                continue
+            gap_next = max(0, ntop - b["y1"])
+            if gap_prev <= gap_next:
+                continue
+            moved.append(b["id"])
+        if moved:
+            for bid in moved:
+                if bid in q["block_ids"]:
+                    q["block_ids"].remove(bid)
+                if bid not in nq["block_ids"]:
+                    nq["block_ids"].append(bid)
+            repairs.append(dict(type="boundary_figure_to_next",
+                                from_question_no=q.get("number"),
+                                to_question_no=nq.get("number"),
+                                block_ids=moved))
+
+    # ---- 3) generalized boundary fragment repair (all adjacent questions) ----
+    # Superscripts / formula bars often become tiny residual figure blocks that
+    # sit above the next question's first text line.  The old rule above only
+    # handled questions with visible A-D options; dense fill-in pages (Task18)
+    # have no options, so apply the geometric rule to every adjacent pair.
+    t_heights = sorted(float(b["y1"]) - float(b["y0"]) for b in blocks
+                       if b.get("kind") == "text" and (float(b["y1"]) - float(b["y0"])) > 3)
+    font = t_heights[len(t_heights) // 2] if t_heights else 24.0
+    gap_limit = max(6.0, 0.5 * font)
+    max_frag_h = max(16.0, 0.85 * font)
+    ignored_set = set(ignored)
+    owned_after = {bid for q in questions for bid in q.get("block_ids", [])}
+    ignored_pool = [b for b in blocks if b["id"] in ignored_set and b["id"] not in owned_after]
+    for i in range(len(questions) - 1):
+        q, nq = questions[i], questions[i + 1]
+        nq_texts = [by_id[bid] for bid in nq.get("block_ids", [])
+                    if bid in by_id and by_id[bid].get("kind") == "text"]
+        q_texts = [by_id[bid] for bid in q.get("block_ids", [])
+                   if bid in by_id and by_id[bid].get("kind") == "text"]
+        if not nq_texts or not q_texts:
+            continue
+        nq_pages = sorted({int(b["page"]) for b in nq_texts})
+        for pg in nq_pages:
+            p_ntexts = [b for b in nq_texts if int(b["page"]) == pg]
+            p_qtexts = [b for b in q_texts if int(b["page"]) == pg]
+            if not p_ntexts or not p_qtexts:
+                continue
+            ntop = min(float(b["y0"]) for b in p_ntexts)
+            first_line = [b for b in p_ntexts if float(b["y0"]) <= ntop + 5]
+            nx0 = min(float(b["x0"]) for b in first_line)
+            nx1 = max(float(b["x1"]) for b in first_line)
+            nline_w = max(1.0, nx1 - nx0)
+            qbottom = max(float(b["y1"]) for b in p_qtexts)
+            fig_candidates = []
+            for bid in list(q.get("block_ids", [])):
+                b = by_id.get(bid)
+                if b is not None and b.get("kind") == "figure" and int(b.get("page") or 0) == pg:
+                    fig_candidates.append((b, "from_prev"))
+            for b in ignored_pool:
+                if b.get("kind") == "figure" and int(b.get("page") or 0) == pg:
+                    fig_candidates.append((b, "ignored"))
+            moved_prev, moved_ign = [], []
+            for b, origin in fig_candidates:
+                bh = float(b["y1"]) - float(b["y0"])
+                bw = float(b["x1"]) - float(b["x0"])
+                if bh <= 0 or bh > max_frag_h or bw > max(60.0, 0.90 * nline_w):
+                    continue
+                cx = (float(b["x0"]) + float(b["x1"])) / 2.0
+                if cx < nx0 - 2 or cx > nx1 + 2:
+                    continue
+                if float(b["y1"]) > ntop + 3.0 or float(b["y0"]) < qbottom - 3.0:
+                    continue
+                gap_next = max(0.0, ntop - float(b["y1"]))
+                if gap_next > gap_limit:
+                    continue
+                gap_prev = max(0.0, float(b["y0"]) - qbottom)
+                if gap_prev <= gap_next:
+                    continue
+                if origin == "ignored":
+                    moved_ign.append(b["id"])
+                else:
+                    moved_prev.append(b["id"])
+            for bid in moved_prev:
+                if bid in q["block_ids"]:
+                    q["block_ids"].remove(bid)
+                if bid not in nq["block_ids"]:
+                    nq["block_ids"].append(bid)
+            for bid in moved_ign:
+                if bid in ignored:
+                    ignored.remove(bid)
+                if bid not in nq["block_ids"]:
+                    nq["block_ids"].append(bid)
+            if moved_prev or moved_ign:
+                repairs.append(dict(type="boundary_figure_to_next",
+                                    from_question_no=q.get("number"),
+                                    to_question_no=nq.get("number"),
+                                    block_ids=moved_prev + moved_ign,
+                                    from_ignored=moved_ign, page=pg))
+                for bid in moved_ign:
+                    ignored_set.discard(bid)
+                ignored_pool = [b for b in ignored_pool if b["id"] not in moved_ign]
+    fixed["ignored_blocks"] = ignored
+    return fixed, repairs
+
+
 def build_predictions(ti, images, blocks, grouping):
     by_id = {b["id"]: b for b in blocks}
     pages = [Image.open(INPUT / n).convert("RGB") for n in images]
@@ -253,6 +469,7 @@ def main(argv=None):
         base_prompt = build_prompt(ti, blocks, images)
         t0 = time.perf_counter()
         attempts, grouping, err_final = [], None, None
+        group_repairs = []
         prompt_used = base_prompt
         api_s = 0.0
         usage_total = {}
@@ -277,17 +494,23 @@ def main(argv=None):
                 time.sleep(1.0)
                 continue
             parsed, errs, missing = parse_grouping(text, block_ids)
+            repairs = []
+            if not errs and parsed is not None:
+                parsed, repairs = repair_grouping(parsed, blocks)
             entry["validation_errors"] = errs
             entry["missing_blocks"] = missing
+            entry["group_repairs"] = repairs
             save_new(raw_dir / f"t{ti}-attempt{k}.json", entry)
             attempts.append(dict(attempt=k, status=res.get("status"), error=None,
                                  reported_model=res.get("reported_model"), finish=res.get("finish"),
                                  seconds=res.get("seconds"), usage=usage,
                                  validation=(len(errs) == 0), validation_errors=errs,
                                  missing_blocks=len(missing or []),
+                                 group_repairs=len(repairs),
                                  grouping_questions=len(parsed["questions"]) if parsed else 0))
             if not errs and parsed is not None:
                 grouping, err_final = parsed, None
+                group_repairs = repairs
                 break
             err_final = "; ".join(errs[:8]) if errs else "validation failed"
             if k < MAX_ATTEMPTS:
@@ -298,9 +521,9 @@ def main(argv=None):
             qs = []
         else:
             qs = build_predictions(ti, images, blocks, grouping)
+            pages_pil = [Image.open(INPUT / n).convert("RGB") for n in images]
             for q in qs:
                 parts = []
-                pages_pil = [Image.open(INPUT / n).convert("RGB") for n in images]
                 for f in q["fragments"]:
                     parts.append(pages_pil[f["page"] - 1].crop(tuple(f["bbox"])))
                 canvas = Image.new("RGB", (max(p.width for p in parts) + 20, sum(p.height + 12 for p in parts) + 8), "white")
@@ -316,6 +539,7 @@ def main(argv=None):
                               api_seconds=round(api_s, 3), attempts=attempts,
                               usage=usage_total, error=err_final,
                               grouping=grouping if grouping else None,
+                              group_repairs=group_repairs,
                               block_count=len(blocks)))
         timing.append(dict(task=ti, blocks=len(blocks), calls=len(attempts), seconds=wall,
                            api_seconds=round(api_s, 3), usage=usage_total, error=err_final,

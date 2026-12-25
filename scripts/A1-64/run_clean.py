@@ -41,20 +41,9 @@ def load(p, n):
 CLEAN_SCHEMA = {
     "type": "object",
     "properties": {
-        "checks": {"type": "array", "items": {
-            "type": "object",
-            "properties": {
-                "block_id": {"type": "string"},
-                "decision": {"type": "string", "enum": ["keep", "remove"]},
-                "belongs_to": {"type": "string"},
-                "reason": {"type": "string"},
-            },
-            "required": ["block_id", "decision", "belongs_to", "reason"],
-        }},
         "remove_block_ids": {"type": "array", "items": {"type": "string"}},
-        "summary": {"type": "string"},
     },
-    "required": ["checks", "remove_block_ids", "summary"],
+    "required": ["remove_block_ids"],
 }
 
 
@@ -78,18 +67,22 @@ def parse_obj(s):
         return None
     if not isinstance(obj, dict):
         return None
-    checks = obj.get("checks")
     rem = obj.get("remove_block_ids")
-    if not isinstance(checks, list) or not isinstance(rem, list) or not isinstance(obj.get("summary"), str):
+    if not isinstance(rem, list) or not all(isinstance(x, str) for x in rem):
         return None
-    for c in checks:
-        if not isinstance(c, dict):
+    # Backward compatible with old cached responses that also contain checks/summary.
+    checks = obj.get("checks")
+    if checks is not None:
+        if not isinstance(checks, list):
             return None
-        if not isinstance(c.get("block_id"), str) or c.get("decision") not in ("keep", "remove"):
-            return None
-        if not isinstance(c.get("belongs_to"), str) or not isinstance(c.get("reason"), str):
-            return None
-    if not all(isinstance(x, str) for x in rem):
+        for c in checks:
+            if not isinstance(c, dict):
+                return None
+            if not isinstance(c.get("block_id"), str) or c.get("decision") not in ("keep", "remove"):
+                return None
+            if not isinstance(c.get("belongs_to"), str) or not isinstance(c.get("reason"), str):
+                return None
+    if obj.get("summary") is not None and not isinstance(obj.get("summary"), str):
         return None
     return obj
 
@@ -98,13 +91,13 @@ STRICT_SUFFIX = (
     "\n\n【输出格式强约束】只输出一个严格合法的 JSON 对象，不要 Markdown，不要解释。"
     "必须符合以下 JSON Schema：\n" + json.dumps(CLEAN_SCHEMA, ensure_ascii=False, separators=(",", ":")) +
     "\n所有字符串值内严禁出现未转义的英文双引号，引用内容请用中文引号「」或单引号。"
-    "最终输出不能为空，必须包含 checks、remove_block_ids、summary 三个字段。"
+    "最终输出不能为空，必须包含 remove_block_ids 字段。"
 )
 
 
 def build_repair_prompt(prev_content):
     return (
-        "下面是一次不合法的 JSON 输出。请只修复 JSON 语法，保持 checks / remove_block_ids / summary 的语义不变，"
+        "下面是一次不合法的 JSON 输出。请只修复 JSON 语法，保持 remove_block_ids 的语义不变，"
         "输出一个严格合法的 JSON 对象，不要 Markdown，不要解释。\n"
         "必须符合以下 JSON Schema：\n" + json.dumps(CLEAN_SCHEMA, ensure_ascii=False, separators=(",", ":")) +
         "\n所有字符串值内严禁出现未转义的英文双引号，引用内容请用中文引号「」。\n"
@@ -112,10 +105,10 @@ def build_repair_prompt(prev_content):
     )
 
 
-def clean_call_with_retries(rg, base_prompt, image, key, max_attempts=3):
+def clean_call_with_retries(rg, base_prompt, image, key, max_attempts=3, thinking=True):
     """JSON schema validation + failure-type-aware retries.
 
-    attempt 1: original prompt, thinking enabled
+    attempt 1: original prompt, thinking according to the run config;
     attempt 2+: if previous content non-empty -> JSON repair prompt (thinking disabled);
                  if previous content empty -> strict-schema fresh prompt (thinking disabled)
     """
@@ -124,7 +117,7 @@ def clean_call_with_retries(rg, base_prompt, image, key, max_attempts=3):
     for ai in range(max_attempts):
         if ai == 0:
             prompt = base_prompt
-            params = {"thinking": {"type": "enabled"}}
+            params = {"thinking": {"type": "enabled" if thinking else "disabled"}}
         elif prev_content and prev_content.strip():
             prompt = build_repair_prompt(prev_content)
             params = {"thinking": {"type": "disabled"}}
@@ -134,7 +127,7 @@ def clean_call_with_retries(rg, base_prompt, image, key, max_attempts=3):
         try:
             res, cont = rg.call_api(
                 prompt, [image], key, params=params,
-                response_format={"type": "json_object"}, max_tokens=8192,
+                response_format={"type": "json_object"}, max_tokens=65536,
             )
             obj = parse_obj(cont)
             if obj is not None:
@@ -156,16 +149,16 @@ PROMPT = """下面这张图是当前第 {num} 题经过规则清洗和扩框后�
 以下是裁图范围内的全部候选块（不区分先前归属，必须逐块核对，不因它先前被分到当前题就跳过检查）：
 {lines}
 
-请逐块查看图中实际位置与内容并判断去留，严格遵守：
+请逐块查看图中实际位置与内容，判断哪些块必须从本题移除；只输出需要移除的 block_id，其余都视为保留。严格遵守：
 1. 第 {num} 题自身的题号、题干、选项(A)(B)(C)(D)、小问、配图、公式、约束条件的每一行、上下标、分子、分母、根号、符号、图形标注都属于原题，禁止移除。
 2. 特别注意多栏续题：下一栏顶部的选项、小问或公式续行仍然是本题内容，不能因为它在原页坐标靠上、位于另一栏顶部、或视觉上在题干上方就判成“上一题残留”。选项(A)-(D)必须成组保留。
 3. 特别注意小 figure 块和 OCR 无文字的块：必须核对实际像素；若它是本题方程/不等式组缺少的上沿、分子、分母、空白横线或公式碎片，即使位于题干上方或题号附近也必须保留。
 4. 只有能够明确证明属于其他题目的完整内容才移除：例如完整出现上一题题号后的题干/选项，或本题题号之后才开始的明确下一题题号行及以下内容；不要仅凭“靠上”“靠边”“与上一行不连”“无需配图”就删除。
 5. 大题/题型标题（如“二、填空题”“一、选择题”）不是具体题目正文，属于无关内容，应移除；但不要移除当前题题号行。
-6. 逐块先写 checks（decision 为 keep 或 remove，belongs_to 写第几题或其他/无关，reason 写简要依据），然后列出 remove_block_ids；不确定时一律保留。
+6. 不确定时一律保留，不要写入 remove_block_ids。
 
-只输出一个 JSON 对象，不要 Markdown，不要输出 LaTeX 源码：
-{{"checks":[{{"block_id":"B..","decision":"keep或remove","belongs_to":"第{num}题/其他题/无关","reason":"依据"}}],"remove_block_ids":["B.."],"summary":"一句话结论"}}"""
+只输出一个 JSON 对象，不要 Markdown，不要解释，不要输出 LaTeX 源码：
+{{"remove_block_ids":["B.."]}}（没有需要移除的块时输出 {{"remove_block_ids":[]}}）"""
 
 
 def has_ink_in_block(arr, b, frags, page_no):

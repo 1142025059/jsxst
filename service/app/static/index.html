@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>jsxst 试卷切题工作台</title>
   <link rel="icon" href="/static/favicon.ico" />
-  <link rel="stylesheet" href="/static/style.css?v=20261225a" />
+  <link rel="stylesheet" href="/static/style.css?v=20261225i" />
 </head>
 <body>
   <aside class="sidebar">
@@ -26,6 +26,10 @@
       </button>
 
       <div class="nav-section-label">工具</div>
+      <button class="nav-item" data-nav="monitor" onclick="navigate('monitor')">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V5"/><path d="M4 19h16"/><path d="M7 15l3-4 3 2 4-6"/></svg>
+        <span>运行监控</span>
+      </button>
       <button class="nav-item" data-nav="strategies" onclick="navigate('strategies')">
         <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3z"/></svg>
         <span>解析策略</span>
@@ -67,12 +71,72 @@
         </div>
         <div class="page-actions">
           <button class="btn btn-ghost-blue" onclick="openBatchUpload()">＋ 批量上传 PDF</button>
-          <button class="btn btn-ghost-blue" id="evalCollectionBtn" onclick="openEvaluateModal('collection')">一键评测</button>
           <button class="btn btn-primary" onclick="openUpload()">＋ 上传任务</button>
+        </div>
+      </div>
+      <div id="taskSelectionBar" class="task-selection-bar hidden">
+        <div class="task-selection-left">
+          <label class="checkbox-label">
+            <input type="checkbox" id="selectAllTasks" onchange="toggleSelectAllTasks(this.checked)" />
+            全选
+          </label>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="clearTaskSelection()">取消全选</button>
+          <span id="taskSelectionCount" class="muted small">已选 0 个任务</span>
+        </div>
+        <div class="task-selection-actions">
+          <button type="button" class="btn btn-ghost-blue btn-sm" id="batchParseBtn" onclick="openBatchParseModal()" disabled>批量切题</button>
+          <button type="button" class="btn btn-ghost-blue btn-sm" id="batchEvalBtn" onclick="openEvaluateModal('collection')" disabled>批量评测</button>
+          <button type="button" class="btn btn-danger-ghost btn-sm" id="batchDeleteBtn" onclick="askBatchDeleteTasks()" disabled>批量删除</button>
         </div>
       </div>
       <div id="taskList" class="task-rows">
         <div class="list-loading muted">加载中…</div>
+      </div>
+    </section>
+
+    <!-- 运行监控 -->
+    <section id="monitorView" class="view hidden">
+      <div class="page-head">
+        <div>
+          <h1>运行监控</h1>
+          <p class="page-sub">统计外部调用量、Token 消耗、成功率与最近执行的任务；进入本页时每 5 秒自动刷新</p>
+        </div>
+        <div class="page-actions">
+          <span id="monitorUpdated" class="muted small"></span>
+          <button class="btn btn-ghost-blue" onclick="loadMonitor(true)">刷新</button>
+        </div>
+      </div>
+      <div id="monitorSummary" class="monitor-summary-grid">
+        <div class="list-loading muted">加载中…</div>
+      </div>
+      <div class="monitor-grid">
+        <div class="monitor-panel">
+          <div class="monitor-panel-head">
+            <div>
+              <h3>调用趋势</h3>
+              <p id="monitorTrendSub" class="muted small">近 7 天每日外部调用量</p>
+            </div>
+          </div>
+          <div id="monitorTrend" class="monitor-table-wrap"></div>
+        </div>
+        <div class="monitor-panel">
+          <div class="monitor-panel-head">
+            <div>
+              <h3>解析策略统计</h3>
+              <p class="muted small">按解析方法汇总的任务数、调用量与耗时</p>
+            </div>
+          </div>
+          <div id="monitorStrategies" class="monitor-table-wrap"></div>
+        </div>
+      </div>
+      <div class="monitor-panel monitor-recent-panel">
+        <div class="monitor-panel-head">
+          <div>
+            <h3>最近执行的任务</h3>
+            <p id="monitorRecentSub" class="muted small">最新 20 次解析运行，包含排队中与运行中的任务</p>
+          </div>
+        </div>
+        <div id="monitorRecentRuns" class="monitor-table-wrap"></div>
       </div>
     </section>
 
@@ -213,6 +277,7 @@
       </div>
       <p class="muted small">选择解析策略；每次解析都会记录耗时、外部调用次数与预估成本。</p>
       <div id="strategyCards" class="strategy-cards"></div>
+      <div id="strategyConfig" class="strategy-config hidden"></div>
       <div class="parse-panel-foot">
         <div class="parse-foot-info">
           <span id="parseHint" class="muted"></span>
@@ -242,6 +307,8 @@
           </div>
           <button type="button" class="btn btn-ghost btn-sm" onclick="openReferenceGallery()" title="在原页上查看标准标注绿框">标准标注</button>
           <button type="button" class="btn btn-ghost btn-sm" id="singleEvalBtn" onclick="openEvaluateModal('run')" title="对当前显示的结果进行严格评测">评测</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="openParamsModal()" title="查看本次运行的模型与超参数配置">超参数</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="openUsageModal()" title="查看调用与运行明细">调用明细</button>
           <button type="button" class="btn btn-ghost btn-sm" onclick="openResultHistory()" title="查看所有历史解析记录，按解析方法分组">历史结果</button>
           <button class="btn btn-ghost btn-sm result-close" onclick="closeModal('#resultModal')">✕</button>
         </div>
@@ -249,13 +316,6 @@
       <div id="runDetailPanel" class="run-detail-panel hidden">
         <div id="runSummaryCards" class="summary-strip"></div>
         <div id="runErrorBox" class="error-box hidden"></div>
-        <details id="runDetailsFold" class="result-details">
-          <summary>
-            <span>调用与运行明细</span>
-            <span id="runDetailsSummary" class="details-summary muted small"></span>
-          </summary>
-          <div id="usageTableWrap" class="details-body"></div>
-        </details>
         <div id="questionSection" class="question-section hidden">
           <div class="question-toolbar">
             <div class="question-toolbar-title">
@@ -297,30 +357,59 @@
     </div>
   </div>
 
-  <!-- 一键评测 -->
+  <!-- 批量评测 / 单结果评测 -->
   <div id="evalModal" class="modal modal-eval-wrap hidden">
     <div class="modal-card modal-eval">
       <div class="modal-eval-scroll">
       <div class="modal-head">
         <div>
           <h2 id="evalModalTitle">评测</h2>
-          <p id="evalTitleHint" class="muted small eval-note"></p>
         </div>
         <button class="btn btn-ghost btn-sm" onclick="closeModal('#evalModal')">✕</button>
       </div>
       <div id="evalSetup" class="eval-setup">
         <div id="evalTargetHint" class="eval-target"></div>
-        <label class="checkbox-label eval-llm-toggle">
-          <input type="checkbox" id="evalLlmToggle" />
-          同时开启 LLM 复核（deepseek-flash，仅复核严格未通过题，会产生调用费用）
-        </label>
+        <div id="evalStrategyBox" class="eval-version-box hidden">
+          <label for="evalStrategySelect" class="eval-version-label">统一评测版本</label>
+          <select id="evalStrategySelect" class="eval-version-select" onchange="updateEvalStrategy(this.value)"></select>
+          <div id="evalStrategyHint" class="eval-version-hint"></div>
+        </div>
         <div class="modal-actions eval-actions">
-          <button id="evalStartBtn" type="button" class="btn btn-primary" onclick="startEvaluation()">开始严格评测</button>
+          <button id="evalStartBtn" type="button" class="btn btn-primary" onclick="startEvaluation('strict')">评测</button>
+          <button id="evalLlmBtn" type="button" class="btn btn-ghost-blue" onclick="startEvaluation('llm')" disabled>LLM 复测</button>
         </div>
       </div>
       <div id="evalProgress" class="eval-progress hidden"></div>
       <div id="evalResult" class="eval-result"></div>
       </div>
+    </div>
+  </div>
+
+  <!-- 调用与运行明细 -->
+  <div id="usageModal" class="modal hidden">
+    <div class="modal-card modal-usage">
+      <div class="modal-head">
+        <div>
+          <h2>调用与运行明细</h2>
+          <div id="usageModalSummary" class="muted small"></div>
+        </div>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('#usageModal')">✕</button>
+      </div>
+      <div id="usageTableWrap" class="details-body"></div>
+    </div>
+  </div>
+
+  <!-- 超参数 -->
+  <div id="paramsModal" class="modal hidden">
+    <div class="modal-card modal-params">
+      <div class="modal-head">
+        <div>
+          <h2>超参数</h2>
+          <div id="paramsModalSummary" class="muted small"></div>
+        </div>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('#paramsModal')">✕</button>
+      </div>
+      <div id="paramsModalBody" class="details-body"></div>
     </div>
   </div>
 
@@ -354,6 +443,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261225d"></script>
+  <script src="/static/app.js?v=20261225v"></script>
 </body>
 </html>

@@ -16,6 +16,14 @@ PROMPT = ("定位所有的文字行，并且返回每个文字行的边界框和
           "按阅读顺序排列。")
 MAX_TOKENS = 15000
 WORKERS = 6
+# Optional latency acceleration for dense pages: split at a clean horizontal
+# blank band and OCR the two halves in parallel. Off by default; toggled by the
+# workflow strategy's `ocr_split_accel` option.
+SPLIT_ACCEL = False
+SPLIT_MIN_INK_RATIO = 0.025
+SPLIT_MIN_GAP_PX = 8
+SPLIT_CENTRAL_LO = 0.32
+SPLIT_CENTRAL_HI = 0.68
 
 
 RETRY_PROMPT = (PROMPT + " 注意：每个文字行只输出一次，禁止重复输出同一行；"
@@ -79,48 +87,130 @@ def _ocr_image(p, w, h, prompt):
     return lines, r, content, finish, data
 
 
-def _split_ocr_fallback(p, w, h, tag):
-    """If whole-page OCR keeps degenerating, OCR top/bottom halves and merge coordinates."""
-    im = Image.open(p).convert("RGB")
-    mid = h // 2
-    top_path = OUT / f"_split_{tag}_top.jpg"
-    bot_path = OUT / f"_split_{tag}_bot.jpg"
+def _find_split_y(p):
+    """Return a clean horizontal blank-band y near the page middle, or None."""
     try:
-        im.crop((0, 0, w, mid)).save(top_path, quality=92)
-        im.crop((0, mid, w, h)).save(bot_path, quality=92)
-        top_lines, r1, c1, f1, d1 = _ocr_image(top_path, w, mid, RETRY_PROMPT)
-        bot_lines, r2, c2, f2, d2 = _ocr_image(bot_path, w, h - mid, RETRY_PROMPT)
-    finally:
+        import numpy as np
+    except Exception:
+        return None
+    try:
+        from PIL import Image
+        a = np.asarray(Image.open(p).convert("L"))
+    except Exception:
+        return None
+    h, w = a.shape[:2]
+    if h < 1000 or w < 400:
+        return None
+    if float((a < 180).mean()) < SPLIT_MIN_INK_RATIO:
+        return None
+    blank = (a < 180).sum(axis=1) == 0
+    lo, hi = int(h * SPLIT_CENTRAL_LO), int(h * SPLIT_CENTRAL_HI)
+    runs = []
+    start = None
+    for y in range(lo, hi):
+        if blank[y] and start is None:
+            start = y
+        elif not blank[y] and start is not None:
+            runs.append((start, y - 1))
+            start = None
+    if start is not None:
+        runs.append((start, hi - 1))
+    cand = [r for r in runs if r[1] - r[0] + 1 >= SPLIT_MIN_GAP_PX]
+    if not cand:
+        return None
+    best = min(cand, key=lambda r: abs((r[0] + r[1]) / 2 - h / 2))
+    return int(round((best[0] + best[1]) / 2))
+
+
+def _add_usage(dst, src):
+    if not isinstance(src, dict):
+        return
+    for k, v in src.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            dst[k] = dst.get(k, 0) + v
+        elif isinstance(v, dict):
+            sub = dst.setdefault(k, {})
+            if isinstance(sub, dict):
+                _add_usage(sub, v)
+
+
+def _shift_lines_to_page(lines, oy, full_w, full_h):
+    out = []
+    for ln in lines:
+        x0, y0, x1, y1 = ln["bbox_px"]
+        px = [x0, y0 + oy, x1, y1 + oy]
+        norm = [x0 / full_w * 1000.0, (y0 + oy) / full_h * 1000.0,
+                x1 / full_w * 1000.0, (y1 + oy) / full_h * 1000.0]
+        out.append(dict(ln, bbox_px=[round(v, 1) for v in px],
+                        bbox_norm=[round(v, 3) for v in norm]))
+    return out
+
+
+def _ocr_chunk_with_retries(cp, w, h):
+    last_err = None
+    content = ""
+    for prompt in (PROMPT, RETRY_PROMPT):
         try:
-            top_path.unlink(missing_ok=True)
-            bot_path.unlink(missing_ok=True)
-        except Exception:
-            pass
-    lines = []
-    for ln in top_lines:
-        bn = list(ln["bbox_norm"])
-        ny0 = bn[1] * mid / h
-        ny1 = bn[3] * mid / h
-        lines.append(dict(bbox_px=list(ln["bbox_px"]), bbox_norm=[bn[0], round(ny0, 2), bn[2], round(ny1, 2)],
-                          text=ln.get("text", ""), angle=None))
-    for ln in bot_lines:
-        px = list(ln["bbox_px"])
-        px[1] = round(px[1] + mid, 1)
-        px[3] = round(px[3] + mid, 1)
-        bn = list(ln["bbox_norm"])
-        ny0 = (bn[1] / 1000 * (h - mid) + mid) / h * 1000
-        ny1 = (bn[3] / 1000 * (h - mid) + mid) / h * 1000
-        lines.append(dict(bbox_px=px, bbox_norm=[bn[0], round(ny0, 2), bn[2], round(ny1, 2)],
-                          text=ln.get("text", ""), angle=None))
-    lines = _dedupe_lines(lines)
-    usage = {}
-    for d in (d1, d2):
-        u = d.get("usage") or {}
-        for k, v in u.items():
-            if isinstance(v, (int, float)):
-                usage[k] = usage.get(k, 0) + v
-    seconds = round(float(r1.get("seconds") or 0) + float(r2.get("seconds") or 0), 3)
-    return (lines, r1, c1, f"{f1},{f2}", {"usage": usage}, seconds, "split_fallback")
+            lines, r, content, finish, data = _ocr_image(cp, w, h, prompt)
+            return lines, r, content, finish, data
+        except Exception as e:
+            last_err = e
+    raise last_err
+
+
+def _try_split_ocr(p, w, h, name):
+    """Cut a dense page at a blank band and OCR top/bottom halves in parallel."""
+    y = _find_split_y(p)
+    if not y or not (0 < y < h):
+        return None
+    tmp_paths = []
+    t0 = time.perf_counter()
+    stem = Path(p).stem
+    try:
+        with Image.open(p) as im:
+            rgb = im.convert("RGB")
+            halves = [(rgb.crop((0, 0, w, y)), 0, y), (rgb.crop((0, y, w, h)), y, h - y)]
+        for idx, (chunk, oy, ch) in enumerate(halves):
+            cp = OUT / f"_split_{stem}_{idx}.jpg"
+            chunk.save(cp, format="JPEG", quality=95)
+            tmp_paths.append((cp, oy, ch))
+
+        def job(item):
+            cp, oy, ch = item
+            lines, r, content, finish, data = _ocr_chunk_with_retries(cp, w, ch)
+            return oy, ch, lines, r, content, finish, data
+
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            results = list(ex.map(job, tmp_paths))
+
+        all_lines, usage, chunks = [], {}, []
+        raw_parts = []
+        for oy, ch, lines, r, content, finish, data in sorted(results, key=lambda x: x[0]):
+            shifted = _shift_lines_to_page(lines, oy, w, h)
+            all_lines.extend(shifted)
+            _add_usage(usage, data.get("usage"))
+            chunks.append({
+                "y0": oy, "y1": oy + ch, "lines": len(shifted),
+                "seconds": r["seconds"], "finish": finish,
+                "usage": data.get("usage"), "raw_text": content,
+            })
+            raw_parts.append(content)
+        all_lines.sort(key=lambda ln: (ln["bbox_px"][1], ln["bbox_px"][0]))
+        secs = [float(c["seconds"] or 0.0) for c in chunks]
+        return dict(
+            engine="qwen3.5-ocr", mode="loc", image=name, width=w, height=h,
+            lines=all_lines, seconds=round(max(secs) if secs else 0.0, 3),
+            wall_seconds=round(time.perf_counter() - t0, 2), finish="stop",
+            usage=usage, request={"model": "qwen3.5-ocr", "split_accel": True,
+                                  "split_y": y, "chunks": chunks},
+            raw_text="\n".join(raw_parts), split=True, calls=len(chunks),
+        )
+    finally:
+        for cp, _, _ in tmp_paths:
+            try:
+                cp.unlink()
+            except Exception:
+                pass
 
 
 def run_page(ti, pi, name):
@@ -133,29 +223,27 @@ def run_page(ti, pi, name):
     p = INPUT / name; w, h = Image.open(p).size
     t0 = time.perf_counter(); content = ""
     last_err = None
-    last_finish = None
+    if SPLIT_ACCEL:
+        try:
+            split_doc = _try_split_ocr(p, w, h, name)
+            if split_doc:
+                dst.write_text(json.dumps(split_doc, ensure_ascii=False, indent=2), encoding="utf8")
+                return dict(task=ti, page=pi, tag=tag, lines=len(split_doc["lines"]),
+                            finish=split_doc["finish"], seconds=split_doc["seconds"], split=True)
+        except Exception:
+            # Any split failure falls back to the normal full-page OCR path.
+            pass
     for prompt in (PROMPT, RETRY_PROMPT):
         try:
             lines, r, content, finish, data = _ocr_image(p, w, h, prompt)
             doc = dict(engine="qwen3.5-ocr", mode="loc", image=name, width=w, height=h,
                        lines=lines, seconds=r["seconds"], wall_seconds=round(time.perf_counter() - t0, 2),
                        finish=finish, usage=data.get("usage"), request=r["request_meta"],
-                       raw_text=content)
+                       raw_text=content, calls=1)
             dst.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf8")
             return dict(task=ti, page=pi, tag=tag, lines=len(lines), finish=finish, seconds=r["seconds"])
         except Exception as e:
             last_err = e
-    # Whole-page retry still failed (often repetition/truncated JSON): split top/bottom and merge.
-    try:
-        lines, r, content, finish, data, seconds, mode_note = _split_ocr_fallback(p, w, h, tag)
-        doc = dict(engine="qwen3.5-ocr", mode="loc", image=name, width=w, height=h,
-                   lines=lines, seconds=seconds, wall_seconds=round(time.perf_counter() - t0, 2),
-                   finish=finish, usage=data.get("usage"), request=r["request_meta"],
-                   note=mode_note, raw_text=content)
-        dst.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf8")
-        return dict(task=ti, page=pi, tag=tag, lines=len(lines), finish=finish, seconds=seconds, note=mode_note)
-    except Exception as e:
-        last_err = e
     doc = dict(engine="qwen3.5-ocr", mode="loc", image=name, width=w, height=h,
                error=f"{type(last_err).__name__}: {last_err}", wall_seconds=round(time.perf_counter() - t0, 2),
                raw_text=content)

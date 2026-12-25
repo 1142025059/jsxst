@@ -23,7 +23,7 @@ DB_BACKEND = os.environ.get("JSXST_DB_BACKEND", "sqlite").strip().lower() or "sq
 # Worker loop / lease settings.
 WORKER_POLL_SECONDS = max(0.2, float(os.environ.get("JSXST_WORKER_POLL_SECONDS", "1.0")))
 WORKER_HEARTBEAT_SECONDS = max(1.0, float(os.environ.get("JSXST_WORKER_HEARTBEAT_SECONDS", "10.0")))
-WORKER_STALE_SECONDS = max(30.0, float(os.environ.get("JSXST_WORKER_STALE_SECONDS", "900.0")))
+WORKER_STALE_SECONDS = max(30.0, float(os.environ.get("JSXST_WORKER_STALE_SECONDS", "60.0")))
 WORKER_MAX_ATTEMPTS = max(1, int(os.environ.get("JSXST_WORKER_MAX_ATTEMPTS", "3")))
 # Number of runs one worker process may execute concurrently. Remote OCR/VLM/cloud
 # calls dominate wall time, so one process can safely wait on many runs at once;
@@ -79,6 +79,22 @@ STRATEGIES = {
         "name": "切题工作流",
         "description": "A1-67 + A1-68：qwen3.5-ocr 全页行级 OCR → 不分栏候选块与伪图示过滤 → deepseek-flash thinking 语义分组 → 空间聚类片段与全块 VLM 清洗 → 全局重复墨迹校验与擦除。",
         "cost_hint": "按页计费：qwen3.5-ocr 按 token 估算（输入 ¥0.5/M、输出 ¥2/M）；deepseek-flash 分组与清洗按 token 估算。",
+        "config_fields": [
+            {
+                "key": "deepseek_disable_thinking",
+                "label": "关闭 DeepSeek 思考模式",
+                "type": "checkbox",
+                "default": True,
+                "hint": "默认勾选：分组与清洗阶段关闭 deepseek-flash thinking，响应更快、推理 token 更少。仅用于实验时可取消勾选开启全局 thinking。",
+            },
+            {
+                "key": "ocr_split_accel",
+                "label": "开启 OCR 分块加速",
+                "type": "checkbox",
+                "default": False,
+                "hint": "文字密集页在中间空白带处切成上下两块并行 OCR，再合并坐标与文本，降低单页等待时间；找不到安全空白带时自动回退整页 OCR。",
+            },
+        ],
     },
 }
 

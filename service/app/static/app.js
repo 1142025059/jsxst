@@ -5,6 +5,8 @@ const state = {
   collections: [],
   currentCollection: null,
   tasks: [],
+  selectedTaskIds: new Set(),
+  taskSelectAnchorId: null,
   paperDetail: null,
   parseDetail: null,
   parseTaskId: null,
@@ -14,6 +16,7 @@ const state = {
   parseCollectionTasks: [],
   parseStrategies: [],
   selectedStrategy: null,
+  strategyConfigValues: {},
   parsing: false,
   parsingTaskId: null,
   parsingCollectionId: null,
@@ -31,9 +34,12 @@ const state = {
   uploadFiles: [],
   batchFiles: [],
   pendingDeleteTaskId: null,
+  pendingDeleteTaskIds: [],
   pendingDeleteCollectionId: null,
   pendingConfirmAction: null,
   pricingRows: null,
+  monitorTimer: null,
+  monitorData: null,
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -65,6 +71,30 @@ function fmtCost(cny) {
 function fmtLiveMs(ms) {
   const sec = Math.max(0, Number(ms || 0) / 1000);
   return sec < 60 ? `${sec.toFixed(1)} s` : `${Math.floor(sec / 60)}m ${(sec % 60).toFixed(1)}s`;
+}
+function fmtElapsedClock(ms) {
+  const total = Math.max(0, Math.floor(Number(ms || 0) / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = String(m).padStart(2, '0');
+  const ss = String(s).padStart(2, '0');
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+function runStartMs(last) {
+  if (!last) return 0;
+  const iso = last.status === 'queued'
+    ? (last.queued_at || last.started_at)
+    : (last.started_at || last.queued_at);
+  const t = iso ? Date.parse(iso) : 0;
+  return Number.isFinite(t) && t > 0 ? t : 0;
+}
+function tickTaskElapsed() {
+  $$('.task-elapsed').forEach(el => {
+    const startMs = Number(el.dataset.startMs || 0);
+    if (!startMs) return;
+    el.textContent = fmtElapsedClock(Date.now() - startMs);
+  });
 }
 function fmtNum(n) {
   return Number(n || 0).toLocaleString('zh-CN');
@@ -125,6 +155,7 @@ function setRoute(hash) {
 
 async function navigate(view) {
   state.view = view;
+  if (view !== 'monitor') stopMonitorAutoRefresh();
   if (view === 'collections') {
     state.currentCollection = null;
     setRoute('#/collections');
@@ -150,6 +181,12 @@ async function navigate(view) {
     setActiveNav('strategies');
     showView('strategiesView');
     await loadStrategiesPage();
+  } else if (view === 'monitor') {
+    setRoute('#/monitor');
+    setActiveNav('monitor');
+    showView('monitorView');
+    await loadMonitor();
+    if (state.view === 'monitor') startMonitorAutoRefresh();
   }
 }
 
@@ -166,6 +203,9 @@ async function restoreRoute() {
   } else if (hash === '#/strategies') {
     await navigate('strategies');
     return;
+  } else if (hash === '#/monitor') {
+    await navigate('monitor');
+    return;
   }
   await navigate('collections');
 }
@@ -180,6 +220,58 @@ function closeModal(selector) {
 }
 
 /* ---------- pricing modal ---------- */
+function openUsageModal() {
+  openModal('#usageModal');
+}
+
+function hyperParamRows(run) {
+  const cfg = (run && run.config) || {};
+  const meta = (run && run.meta) || {};
+  const usage = (run && run.usage) || [];
+  const modelsByOp = {};
+  usage.forEach(u => { if (u && u.operation && !modelsByOp[u.operation]) modelsByOp[u.operation] = u.model || ''; });
+  const rows = [['解析策略', run.strategy_label || run.strategy || '—']];
+  const isWorkflow = run.strategy === 'workflow_7bad'
+    || modelsByOp.page_line_ocr || cfg.ocr_split_accel !== undefined || cfg.deepseek_disable_thinking !== undefined;
+  if (isWorkflow) {
+    rows.push(['OCR 模型', modelsByOp.page_line_ocr || 'qwen3.5-ocr']);
+    rows.push(['语义分组模型', modelsByOp.semantic_grouping || 'deepseek-flash']);
+    rows.push(['VLM 清洗模型', modelsByOp.vlm_cleanup || 'deepseek-flash']);
+    const thinking = cfg.deepseek_disable_thinking !== undefined
+      ? !cfg.deepseek_disable_thinking
+      : (cfg.deepseek_thinking !== undefined ? cfg.deepseek_thinking : meta.deepseek_thinking);
+    rows.push(['DeepSeek 思考模式', thinking === undefined ? '—' : (thinking ? '开启' : '关闭')]);
+    const split = cfg.ocr_split_accel !== undefined ? cfg.ocr_split_accel : meta.ocr_split_accel;
+    rows.push(['OCR 分块加速', split === undefined ? '—' : (split ? '开启' : '关闭')]);
+    if (split || meta.ocr_split_pages !== undefined) {
+      const pages = meta.ocr_split_pages != null ? `${meta.ocr_split_pages} / ${run.total_pages ?? '—'} 页` : '—';
+      rows.push(['OCR 实际分块页数', pages]);
+    }
+  } else if (run.strategy === 'tencent_async') {
+    rows.push(['OCR / 切题接口', '腾讯云试卷切题 QuestionSplitJob']);
+  }
+  Object.entries(cfg).forEach(([k, v]) => {
+    if (k === 'deepseek_thinking' || k === 'deepseek_disable_thinking' || k === 'ocr_split_accel') return;
+    rows.push([`配置 ${k}`, typeof v === 'boolean' ? (v ? '开启' : '关闭') : String(v)]);
+  });
+  return rows;
+}
+
+function openParamsModal() {
+  const run = state.activeRun;
+  if (!run) return;
+  const rows = hyperParamRows(run);
+  $('#paramsModalSummary').textContent = `#${run.id} · ${run.strategy_label || run.strategy || ''}`;
+  $('#paramsModalBody').innerHTML = `
+    <div class="usage-box">
+      <table class="usage-table">
+        <thead><tr><th>配置项</th><th>当前值</th></tr></thead>
+        <tbody>${rows.map(([k, v]) => `<tr><td>${escapeHtml(k)}</td><td>${escapeHtml(v)}</td></tr>`).join('')}</tbody>
+      </table>
+    </div>`;
+  openModal('#paramsModal');
+}
+
 async function openPricingModal() {
   openModal('#pricingModal');
   const wrap = $('#pricingTableWrap');
@@ -266,9 +358,7 @@ function collectionRowHtml(c) {
       </div>
       <div class="task-row-status">${status}</div>
       <div class="task-row-actions" onclick="event.stopPropagation()">
-        <button class="btn btn-ghost-blue btn-sm" onclick="enterCollection(${c.id})">进入集合</button>
-        <button class="btn btn-primary btn-sm" onclick="openCollectionParseModal(${c.id})" ${!c.task_count ? 'disabled' : ''}>一键切题</button>
-        <button class="btn btn-danger-ghost btn-sm" onclick="askDeleteCollection(${c.id})" ${submitting ? 'disabled' : ''}>一键删除</button>
+        <button class="btn btn-danger-ghost btn-sm" onclick="askDeleteCollection(${c.id})" ${submitting ? 'disabled' : ''} title="${c.task_count ? '集合内仍有任务，清空后才可删除' : '删除空集合'}">删除</button>
       </div>
     </div>`;
 }
@@ -335,6 +425,8 @@ async function enterCollection(collectionId) {
     return;
   }
   state.currentCollection = c;
+  state.selectedTaskIds = new Set();
+  state.taskSelectAnchorId = null;
   state.view = 'tasks';
   setRoute(`#/collections/${collectionId}`);
   setActiveNav('collections');
@@ -357,6 +449,8 @@ async function loadTasks() {
   if (!state.currentCollection) return;
   try {
     state.tasks = await api(`/api/tasks?collection_id=${state.currentCollection.id}`);
+    const ids = new Set(state.tasks.map(t => t.id));
+    state.selectedTaskIds = new Set(Array.from(state.selectedTaskIds).filter(id => ids.has(id)));
     renderTaskList();
     scheduleTaskPoll();
   } catch (e) {
@@ -385,9 +479,14 @@ function taskStatusHtml(t) {
     return `<div class="task-status"><span class="task-status-unparsed">未解析</span></div>`;
   }
   if (last.status === 'queued' || last.status === 'running') {
+    const startMs = runStartMs(last);
+    const elapsedLabel = last.status === 'running' ? '已运行' : '已等待';
+    const elapsedHtml = startMs
+      ? `${elapsedLabel} <span class="task-elapsed" data-start-ms="${startMs}">${fmtElapsedClock(Date.now() - startMs)}</span>`
+      : (last.status === 'running' ? '运行中' : '排队中');
     return `<div class="task-status">
       ${statusPill(last.status)}
-      <div class="task-last-meta">${escapeHtml(last.strategy_label || last.strategy)} · 运行 #${last.id} · 后台处理中</div>
+      <div class="task-last-meta">${escapeHtml(last.strategy_label || last.strategy)} · 运行 #${last.id} · ${elapsedHtml}</div>
     </div>`;
   }
   return `<div class="task-status">
@@ -398,11 +497,97 @@ function taskStatusHtml(t) {
   </div>`;
 }
 
+function selectedTasks() {
+  const ids = state.selectedTaskIds || new Set();
+  return (state.tasks || []).filter(t => ids.has(t.id));
+}
+
+function updateTaskSelectionUi() {
+  const tasks = state.tasks || [];
+  const ids = state.selectedTaskIds || new Set();
+  $$('.task-check').forEach(cb => {
+    const row = cb.closest('.task-item-row');
+    const checked = ids.has(Number(cb.dataset.taskId));
+    cb.checked = checked;
+    if (row) row.classList.toggle('selected', checked);
+  });
+  const allBox = $('#selectAllTasks');
+  if (allBox) {
+    allBox.checked = tasks.length > 0 && tasks.every(t => ids.has(t.id));
+    allBox.indeterminate = ids.size > 0 && ids.size < tasks.length;
+  }
+  const countEl = $('#taskSelectionCount');
+  if (countEl) countEl.textContent = `已选 ${ids.size} 个任务`;
+  const none = ids.size === 0;
+  ['#batchParseBtn', '#batchEvalBtn', '#batchDeleteBtn'].forEach(sel => {
+    const btn = $(sel);
+    if (btn) btn.disabled = none;
+  });
+}
+
+function applyTaskRangeSelection(taskId, checked, anchorId) {
+  const tasks = state.tasks || [];
+  const anchorIdx = tasks.findIndex(t => t.id === Number(anchorId));
+  const targetIdx = tasks.findIndex(t => t.id === Number(taskId));
+  if (anchorIdx < 0 || targetIdx < 0) return false;
+  const lo = Math.min(anchorIdx, targetIdx);
+  const hi = Math.max(anchorIdx, targetIdx);
+  for (let i = lo; i <= hi; i++) {
+    const id = tasks[i].id;
+    if (checked) state.selectedTaskIds.add(id);
+    else state.selectedTaskIds.delete(id);
+  }
+  return true;
+}
+
+function toggleTaskSelection(event, taskId, checkbox) {
+  const id = Number(taskId);
+  const checked = checkbox.checked;
+  if (event && event.shiftKey && state.taskSelectAnchorId != null &&
+      applyTaskRangeSelection(id, checked, state.taskSelectAnchorId)) {
+    updateTaskSelectionUi();
+    return;
+  }
+  if (checked) state.selectedTaskIds.add(id);
+  else state.selectedTaskIds.delete(id);
+  state.taskSelectAnchorId = id;
+  updateTaskSelectionUi();
+}
+
+function onTaskRowClick(event, taskId) {
+  if (!event.shiftKey) return;
+  if (event.target.closest('button, input, a, label, .task-row-actions')) return;
+  event.preventDefault();
+  const id = Number(taskId);
+  const anchorId = state.taskSelectAnchorId;
+  if (anchorId != null && applyTaskRangeSelection(id, true, anchorId)) {
+    updateTaskSelectionUi();
+    return;
+  }
+  state.selectedTaskIds.add(id);
+  state.taskSelectAnchorId = id;
+  updateTaskSelectionUi();
+}
+
+function toggleSelectAllTasks(checked) {
+  state.selectedTaskIds = new Set(checked ? (state.tasks || []).map(t => t.id) : []);
+  state.taskSelectAnchorId = null;
+  updateTaskSelectionUi();
+}
+
+function clearTaskSelection() {
+  state.selectedTaskIds = new Set();
+  state.taskSelectAnchorId = null;
+  updateTaskSelectionUi();
+}
+
 function taskRowHtml(t) {
   const active = t.last_run && (t.last_run.status === 'queued' || t.last_run.status === 'running');
   const parseDisabled = active ? 'disabled' : '';
+  const selected = (state.selectedTaskIds || new Set()).has(t.id);
   return `
-    <div class="task-row">
+    <div class="task-row task-item-row ${selected ? 'selected' : ''}" onclick="onTaskRowClick(event, ${t.id})">
+      <input type="checkbox" class="task-check" data-task-id="${t.id}" onclick="toggleTaskSelection(event, ${t.id}, this)" ${selected ? 'checked' : ''} title="勾选任务（按住 Shift 可范围选择）" />
       <div class="task-row-icon">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3h7l4 4v14H7z"/><path d="M14 3v4h4M10 12h6M10 16h6"/></svg>
       </div>
@@ -427,6 +612,8 @@ function renderTaskList() {
   const el = $('#taskList');
   const count = state.tasks.length;
   renderTasksHeader();
+  const selectionBar = $('#taskSelectionBar');
+  if (selectionBar) selectionBar.classList.toggle('hidden', !count);
   const sub = $('#tasksSubtitle');
   if (sub) sub.textContent = count
     ? `集合内共 ${count} 个任务 · 按上传时间倒序，最新上传的任务排在最上面`
@@ -442,9 +629,12 @@ function renderTaskList() {
           <button class="btn btn-primary" onclick="openUpload()">＋ 上传任务</button>
         </div>
       </div>`;
+    updateTaskSelectionUi();
     return;
   }
   el.innerHTML = state.tasks.map(taskRowHtml).join('');
+  tickTaskElapsed();
+  updateTaskSelectionUi();
 }
 
 /* ---------- strategies info view ---------- */
@@ -567,11 +757,14 @@ async function openParseModal(taskId) {
   state.parseCollectionTasks = [];
   state.parseStrategies = [];
   state.selectedStrategy = null;
+  state.strategyConfigValues = {};
   state.collectionProgressText = '';
   openModal('#parseModal');
   $('#parseModalTitlePrefix').textContent = '解析任务';
   $('#parseTaskName').textContent = '加载中…';
   $('#strategyCards').innerHTML = '<div class="list-loading muted">加载中…</div>';
+  const cfgEl = $('#strategyConfig');
+  if (cfgEl) { cfgEl.innerHTML = ''; cfgEl.classList.add('hidden'); }
   $('#parseHint').textContent = '';
   try {
     const detail = await api(`/api/tasks/${taskId}`);
@@ -587,29 +780,32 @@ async function openParseModal(taskId) {
   }
 }
 
-async function openCollectionParseModal(collectionId) {
-  const coll = state.collections.find(c => c.id === collectionId);
-  if (!coll) return;
+async function openBatchParseModal() {
+  const coll = state.currentCollection;
+  if (!coll) { toast('请先进入任务集合', true); return; }
+  const selected = selectedTasks();
+  if (!selected.length) { toast('请先勾选任务', true); return; }
   state.parseMode = 'collection';
   state.parseTaskId = null;
-  state.parseCollectionId = collectionId;
+  state.parseCollectionId = coll.id;
   state.parseCollectionName = coll.name;
   state.parseCollectionTasks = [];
+  state.parseCollectionSelectedTotal = selected.length;
   state.parseStrategies = [];
   state.selectedStrategy = null;
+  state.strategyConfigValues = {};
   state.collectionProgressText = '';
   openModal('#parseModal');
-  $('#parseModalTitlePrefix').textContent = '一键切题';
-  $('#parseTaskName').textContent = coll.name;
+  $('#parseModalTitlePrefix').textContent = '批量切题';
+  $('#parseTaskName').textContent = `${coll.name}（已选 ${selected.length} 个任务）`;
   $('#strategyCards').innerHTML = '<div class="list-loading muted">加载中…</div>';
+  const cfgEl = $('#strategyConfig');
+  if (cfgEl) { cfgEl.innerHTML = ''; cfgEl.classList.add('hidden'); }
   $('#parseHint').textContent = '';
   try {
-    const [tasks, list] = await Promise.all([
-      api(`/api/tasks?collection_id=${collectionId}`),
-      api('/api/strategies'),
-    ]);
+    const list = await api('/api/strategies');
     state.parseStrategies = list || [];
-    const pending = (tasks || []).filter(t =>
+    const pending = selected.filter(t =>
       !(t.last_run && ['success', 'queued', 'running'].includes(t.last_run.status))
     );
     state.parseCollectionTasks = pending;
@@ -639,7 +835,78 @@ function renderStrategies() {
         ${missing}
       </div>`;
   }).join('');
+  renderStrategyConfig();
   updateParseControls();
+}
+
+function strategyById(id) {
+  return (state.parseStrategies || []).find(s => s.id === id) || null;
+}
+
+function ensureStrategyConfigValues(strategy) {
+  if (!strategy) return {};
+  const sid = strategy.id;
+  if (!state.strategyConfigValues[sid]) {
+    const vals = {};
+    (strategy.config_fields || []).forEach(f => {
+      vals[f.key] = f.default !== undefined ? f.default : (f.type === 'checkbox' ? false : '');
+    });
+    state.strategyConfigValues[sid] = vals;
+  }
+  return state.strategyConfigValues[sid];
+}
+
+function currentStrategyConfig() {
+  const s = strategyById(state.selectedStrategy);
+  if (!s) return {};
+  const vals = ensureStrategyConfigValues(s);
+  const cfg = {};
+  (s.config_fields || []).forEach(f => { cfg[f.key] = vals[f.key]; });
+  return cfg;
+}
+
+function updateStrategyConfig(key, value) {
+  const s = strategyById(state.selectedStrategy);
+  if (!s) return;
+  ensureStrategyConfigValues(s)[key] = value;
+  updateParseControls();
+}
+
+function renderStrategyConfig() {
+  const el = $('#strategyConfig');
+  if (!el) return;
+  const s = strategyById(state.selectedStrategy);
+  const fields = (s && s.config_fields) || [];
+  if (!fields.length) {
+    el.innerHTML = '';
+    el.classList.add('hidden');
+    return;
+  }
+  const vals = ensureStrategyConfigValues(s);
+  el.classList.remove('hidden');
+  el.innerHTML = `
+    <div class="strategy-config-title">工作流配置</div>
+    ${fields.map(f => {
+      const id = `strategyConfig_${escapeHtml(f.key)}`;
+      if (f.type === 'checkbox') {
+        return `
+          <div class="strategy-config-field">
+            <label class="checkbox-label">
+              <input type="checkbox" id="${id}" ${vals[f.key] ? 'checked' : ''}
+                     onchange="updateStrategyConfig('${escapeHtml(f.key)}', this.checked)" />
+              <span class="strategy-config-label">${escapeHtml(f.label || f.key)}</span>
+            </label>
+            ${f.hint ? `<div class="strategy-config-hint">${escapeHtml(f.hint)}</div>` : ''}
+          </div>`;
+      }
+      return `
+        <div class="strategy-config-field">
+          <label class="strategy-config-label" for="${id}">${escapeHtml(f.label || f.key)}</label>
+          <input type="text" id="${id}" class="strategy-config-input" value="${escapeHtml(vals[f.key] ?? '')}"
+                 oninput="updateStrategyConfig('${escapeHtml(f.key)}', this.value)" />
+          ${f.hint ? `<div class="strategy-config-hint">${escapeHtml(f.hint)}</div>` : ''}
+        </div>`;
+    }).join('')}`;
 }
 
 function chooseStrategy(id) {
@@ -693,17 +960,29 @@ function updateParseControls() {
   const noPending = isCollection && pendingCount === 0;
   btn.disabled = state.parsing || !s || noPending;
   btn.textContent = state.parsing
-    ? (isCollection ? '一键切题中…' : '解析中…')
-    : (isCollection ? `开始一键切题（${pendingCount}）` : '开始解析');
+    ? (isCollection ? '批量切题中…' : '解析中…')
+    : (isCollection ? `开始批量切题（${pendingCount}）` : '开始解析');
   if (state.parsing) {
     updateParseTimer();
   } else if (noPending) {
-    hint.textContent = '集合内没有待提交的任务（已成功或正在解析中）；如需重跑请在集合内对单个任务操作';
+    hint.textContent = '所选任务中没有待提交的任务（已成功或正在解析中）；如需重跑请在集合内对单个任务操作';
   } else if (s) {
     const name = (state.parseStrategies || []).find(x => x.id === s)?.name || s;
-    hint.textContent = isCollection
-      ? `当前选择：${name}；将依次解析 ${pendingCount} 个未成功解析的任务（已成功解析的自动跳过）`
-      : `当前选择：${name}`;
+    const skipped = Math.max(0, (state.parseCollectionSelectedTotal || pendingCount) - pendingCount);
+    const cfg = currentStrategyConfig();
+    const cfgBits = [];
+    if (Object.prototype.hasOwnProperty.call(cfg, 'deepseek_disable_thinking')) {
+      cfgBits.push(`DeepSeek 思考模式：${cfg.deepseek_disable_thinking ? '关闭' : '开启'}`);
+    } else if (Object.prototype.hasOwnProperty.call(cfg, 'deepseek_thinking')) {
+      cfgBits.push(`DeepSeek 思考模式：${cfg.deepseek_thinking ? '开启' : '关闭'}`);
+    }
+    if (Object.prototype.hasOwnProperty.call(cfg, 'ocr_split_accel')) {
+      cfgBits.push(`OCR 分块加速：${cfg.ocr_split_accel ? '开启' : '关闭'}`);
+    }
+    const cfgText = cfgBits.length ? `；${cfgBits.join('；')}` : '';
+    hint.textContent = (isCollection
+      ? `当前选择：${name}；将依次解析所选任务中 ${pendingCount} 个未成功解析的任务${skipped ? `（已跳过 ${skipped} 个已成功/进行中的任务）` : ''}`
+      : `当前选择：${name}`) + cfgText;
   } else {
     hint.textContent = '没有可用的解析策略，请先配置 API 环境变量';
   }
@@ -732,6 +1011,7 @@ async function startParse() {
   const taskId = state.parseTaskId;
   const strategy = state.selectedStrategy;
   const strategyName = (state.parseStrategies || []).find(x => x.id === strategy)?.name || strategy;
+  const config = currentStrategyConfig();
   state.parsing = true;
   state.parsingTaskId = taskId;
   updateParseControls();
@@ -740,7 +1020,7 @@ async function startParse() {
     const queued = await api(`/api/tasks/${taskId}/runs`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ strategy, config: {} }),
+      body: JSON.stringify({ strategy, config }),
     });
     toast(`解析任务已提交成功：运行 #${queued.id}（${strategyName}），后台处理中…`);
     if (state.view === 'tasks') await loadTasks();
@@ -761,9 +1041,13 @@ function askConfirmCollectionParse() {
   const strategyName = s ? s.name : strategyId;
   state.pendingConfirmAction = 'parse-collection';
   state.pendingDeleteTaskId = null;
+  state.pendingDeleteTaskIds = [];
   state.pendingDeleteCollectionId = null;
-  $('#confirmTitle').textContent = '确认一键切题';
-  $('#confirmMessage').textContent = `确定使用「${strategyName}」依次解析集合「${state.parseCollectionName}」内 ${tasks.length} 个未成功解析的任务吗？解析会调用外部 API/模型并产生费用。`;
+  const cfg = currentStrategyConfig();
+  const cfgText = Object.prototype.hasOwnProperty.call(cfg, 'deepseek_thinking')
+    ? `，DeepSeek 思考模式：${cfg.deepseek_thinking ? '开启' : '关闭'}` : '';
+  $('#confirmTitle').textContent = '确认批量切题';
+  $('#confirmMessage').textContent = `确定使用「${strategyName}」依次解析集合「${state.parseCollectionName}」中所选任务里 ${tasks.length} 个未成功解析的任务吗${cfgText}？解析会调用外部 API/模型并产生费用。`;
   const btn = $('#confirmOkBtn');
   btn.textContent = '确认切题';
   btn.className = 'btn btn-primary';
@@ -776,6 +1060,7 @@ async function startCollectionParse() {
   const cid = state.parseCollectionId;
   const cname = state.parseCollectionName;
   if (!tasks.length || !cid || !strategy) return;
+  const config = currentStrategyConfig();
   state.parsing = true;
   state.parsingCollectionId = cid;
   state.collectionProgressText = '';
@@ -796,7 +1081,7 @@ async function startCollectionParse() {
         await api(`/api/tasks/${t.id}/runs`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ strategy, config: {} }),
+          body: JSON.stringify({ strategy, config }),
         });
         queuedCount++;
       } catch (e) {
@@ -809,6 +1094,8 @@ async function startCollectionParse() {
     state.parsingTaskId = null;
     state.parsingCollectionId = null;
     state.collectionProgressText = '';
+    state.selectedTaskIds = new Set();
+    state.taskSelectAnchorId = null;
     updateParseControls();
     await loadCollections();
     if (state.currentCollection && state.currentCollection.id === cid) await loadTasks();
@@ -821,6 +1108,21 @@ async function startCollectionParse() {
 }
 
 /* ---------- result modal: latest run per strategy ---------- */
+const SELECTED_RUN_STORAGE_PREFIX = 'jsxst.selectedResultRun.';
+
+function getPreferredRunId(taskId) {
+  try {
+    const raw = localStorage.getItem(`${SELECTED_RUN_STORAGE_PREFIX}${taskId}`);
+    const id = raw ? Number(raw) : null;
+    return Number.isFinite(id) && id > 0 ? id : null;
+  } catch { return null; }
+}
+
+function setPreferredRunId(taskId, runId) {
+  if (taskId == null || runId == null) return;
+  try { localStorage.setItem(`${SELECTED_RUN_STORAGE_PREFIX}${taskId}`, String(runId)); } catch { /* ignore */ }
+}
+
 async function openResultModal(taskId) {
   state.activeRunId = null;
   state.activeRun = null;
@@ -836,9 +1138,7 @@ async function openResultModal(taskId) {
   $('#resultRunHint').textContent = '';
   $('#runDetailPanel').classList.add('hidden');
   $('#runErrorBox').classList.add('hidden');
-  const fold = $('#runDetailsFold');
-  if (fold) fold.open = false;
-  const search = $('#questionSearch');
+    const search = $('#questionSearch');
   if (search) search.value = '';
   try {
     const detail = await api(`/api/tasks/${taskId}`);
@@ -850,8 +1150,21 @@ async function openResultModal(taskId) {
       toast('该任务还没有解析结果', true);
       return;
     }
-    state.activeRunId = runs[0].id;
-    await loadResultRun(runs[0].id);
+    // Default to the latest run, but honor the user's last manually selected history run for this task.
+    let targetRunId = runs[0].id;
+    let targetRun = null;
+    const preferredRunId = getPreferredRunId(taskId);
+    if (preferredRunId) {
+      try {
+        const candidate = await api(`/api/runs/${preferredRunId}`);
+        if (candidate && Number(candidate.task_id) === Number(taskId)) {
+          targetRunId = candidate.id;
+          targetRun = candidate;
+        }
+      } catch { /* selected run no longer exists: fall back to latest */ }
+    }
+    state.activeRunId = targetRunId;
+    await loadResultRun(targetRunId, targetRun);
   } catch (e) {
     closeModal('#resultModal');
     toast(`加载解析结果失败: ${e.message}`, true);
@@ -924,12 +1237,16 @@ async function openResultHistory() {
 
 function selectHistoryRun(runId) {
   closeModal('#historyModal');
-  loadResultRun(runId);
+  loadResultRun(runId, null, { remember: true });
 }
 
-async function loadResultRun(runId) {
+async function loadResultRun(runId, preloadedRun = null, options = {}) {
   try {
-    const run = await api(`/api/runs/${runId}`);
+    const run = preloadedRun || await api(`/api/runs/${runId}`);
+    const currentTaskId = state.resultDetail?.task?.id;
+    if (currentTaskId != null && Number(run.task_id) !== Number(currentTaskId)) {
+      throw new Error('运行记录不属于当前任务');
+    }
     state.activeRunId = run.id;
     state.activeRun = run;
     state.selectedQuestionId = (run.questions && run.questions.length) ? run.questions[0].id : null;
@@ -938,9 +1255,14 @@ async function loadResultRun(runId) {
     if (search) search.value = '';
     const currentText = $('#resultCurrentText');
     if (currentText) currentText.textContent = currentRunSummary(run);
-    const isLatest = (state.resultDetail?.runs || []).some(r => Number(r.id) === Number(run.id));
+    const runs = state.resultDetail?.runs || [];
+    const latestRunId = runs.length ? Math.max(...runs.map(r => Number(r.id))) : null;
+    const isLatest = latestRunId != null && Number(run.id) === latestRunId;
     const hint = $('#resultRunHint');
     if (hint) hint.textContent = `${isLatest ? '最新' : '历史记录'} · ${run.total_pages} 页 · ${run.question_count ?? (run.questions || []).length} 题`;
+    if (options.remember && currentTaskId != null) {
+      setPreferredRunId(currentTaskId, run.id);
+    }
     renderRunDetail();
   } catch (e) {
     toast(`加载解析结果失败: ${e.message}`, true);
@@ -1014,9 +1336,9 @@ function renderRunDetail() {
   }
 
   const usage = run.usage || [];
-  const detailsSummary = $('#runDetailsSummary');
-  if (detailsSummary) {
-    detailsSummary.textContent = `${usage.length} 类调用 · LLM ${run.llm_calls ?? 0} 次 · 总 Token ${fmtNum(run.total_tokens)}`;
+  const usageSummary = $('#usageModalSummary');
+  if (usageSummary) {
+    usageSummary.textContent = `${usage.length} 类调用 · LLM ${run.llm_calls ?? 0} 次 · 总 Token ${fmtNum(run.total_tokens)}`;
   }
   const usageHtml = usage.length ? `
     <div class="usage-box">
@@ -1468,7 +1790,8 @@ function evalComparePane(runId, q, side) {
   if (!isRef && q.type === 'missing_pred') {
     return `<figure class="eval-compare-pane"><figcaption>${tag}${label}</figcaption><div class="eval-compare-placeholder">我们的结果中缺少该题</div></figure>`;
   }
-  const url = `/api/runs/${runId}/compare?question_no=${encodeURIComponent(q.question_no)}&occurrence=${occ}&side=${side}&v=20261225b`;
+  const orderParam = q.order_idx != null ? `&order_idx=${Number(q.order_idx)}` : '';
+  const url = `/api/runs/${runId}/compare?question_no=${encodeURIComponent(q.question_no)}&occurrence=${occ}&side=${side}${orderParam}&v=20261225c`;
   return `<figure class="eval-compare-pane">
     <figcaption>${tag}${label}</figcaption>
     <div class="eval-compare-body" data-src="${url}">
@@ -1529,28 +1852,34 @@ function renderEvalDetailHtml(res, meta) {
   }
   const s = res.summary || {};
   const llm = res.llm || {};
+  const totalRef = Number(s.total_ref_questions || 0);
+  const finalPassed = Number(s.passed || 0) + Number(llm.pass || 0);
+  const llmAllPass = !llm.error && totalRef > 0 && finalPassed >= totalRef && Number(s.extra_pred_questions || 0) === 0;
   const llmCard = llm.enabled ? `
-    <div class="eval-card"><div class="eval-card-label">LLM 复核</div>
-      <div class="eval-card-value">${llm.error ? escapeHtml(llm.error) : `${fmtNum(llm.pass)} pass / ${fmtNum(llm.fail)} fail${llm.errors ? ` / ${fmtNum(llm.errors)} 失败` : ''}`}</div>
+    <div class="eval-card ${llmAllPass ? 'pass' : ''}"><div class="eval-card-label">LLM 复测</div>
+      <div class="eval-card-value">${llm.error ? escapeHtml(llm.error) : `${fmtNum(finalPassed)} / ${fmtNum(totalRef)}`}</div>
       <div class="eval-card-sub">${llm.used != null ? `调用 ${fmtNum(llm.used)} 次 · ${escapeHtml(llm.model || 'deepseek-flash')}` : ''}</div>
+    </div>` : '';
+  const finalRate = totalRef ? (finalPassed / totalRef * 100) : 0;
+  const finalRateCard = llm.enabled ? `
+    <div class="eval-card ${!llm.error && llmAllPass ? 'pass' : ''}"><div class="eval-card-label">最终通过率</div>
+      <div class="eval-card-value">${llm.error ? '—' : `${finalRate.toFixed(2)}%`}</div>
+      <div class="eval-card-sub">含 LLM 复测结果</div>
     </div>` : '';
   return `
     <div class="eval-summary-strip">
       <div class="eval-card ${s.fully_passed ? 'pass' : 'flag'}"><div class="eval-card-label">严格通过</div>
-        <div class="eval-card-value">${fmtNum(s.passed)} / ${fmtNum(s.total_ref_questions)}</div>
+        <div class="eval-card-value">${fmtNum(s.passed)} / ${fmtNum(totalRef)}</div>
         <div class="eval-card-sub">题目完全匹配（0 容差）</div>
       </div>
       <div class="eval-card"><div class="eval-card-label">严格通过率</div>
         <div class="eval-card-value">${Number(s.pass_rate || 0).toFixed(2)}%</div>
         <div class="eval-card-sub">预测共 ${fmtNum(s.pred_questions)} 题</div>
       </div>
-      <div class="eval-card ${s.flagged ? 'flag' : 'pass'}"><div class="eval-card-label">严格未通过</div>
-        <div class="eval-card-value">${fmtNum(s.flagged)}</div>
-        <div class="eval-card-sub">缺失 ${fmtNum(s.missing_pred_questions)} · 多出 ${fmtNum(s.extra_pred_questions)}</div>
-      </div>
       ${llmCard}
+      ${finalRateCard}
     </div>
-    <div class="eval-section-title">逐题结果 <span class="eval-section-sub">点击任意题目展开：左侧标准标注（绿框），右侧我们的结果（红框）</span></div>
+    <div class="eval-section-title">逐题结果</div>
     ${renderEvalQuestionList(res)}`;
 }
 
@@ -1567,49 +1896,47 @@ function evalMetaLine(meta) {
 function updateEvalButtonState() {
   const ctx = state.evaluation;
   const btn = $('#evalStartBtn');
-  const toggle = $('#evalLlmToggle');
-  if (!ctx || !btn || !toggle) return;
-  const llm = !!toggle.checked;
+  const llmBtn = $('#evalLlmBtn');
+  const sel = $('#evalStrategySelect');
+  if (!ctx || !btn || !llmBtn) return;
+  btn.textContent = '评测';
+  llmBtn.textContent = 'LLM 复测';
+  if (ctx.mode === 'collection' && sel) sel.disabled = !!ctx.running;
   if (ctx.running) {
     btn.disabled = true;
-    btn.textContent = llm ? 'LLM 复核中…' : '评测中…';
+    llmBtn.disabled = true;
+    btn.textContent = ctx.runningAction === 'llm' ? '评测' : '评测中…';
+    llmBtn.textContent = ctx.runningAction === 'llm' ? 'LLM 复测中…' : 'LLM 复测';
     return;
   }
   if (ctx.mode === 'collection') {
+    const strictDone = !!ctx.strictCompleted;
     btn.disabled = false;
-    btn.textContent = llm ? '开始评测（复用缓存 + LLM 复核）' : '开始评测（复用缓存）';
+    const versionText = ctx.strategy ? `统一版本「${(ctx.options?.strategies || []).find(s => s.strategy === ctx.strategy)?.label || ctx.strategy}」` : '各任务最新一次成功解析结果';
+    btn.title = `对已勾选任务的${versionText}执行评测（复用已有缓存）`;
+    llmBtn.disabled = !strictDone;
+    llmBtn.title = strictDone ? '仅对严格未通过项执行 LLM 复测（deepseek-flash，会产生调用费用）' : '请先完成评测';
     return;
   }
-  const res = ctx.cached && ctx.cached.result;
-  if (!res) {
-    btn.disabled = false;
-    btn.textContent = llm ? '开始评测（含 LLM 复核）' : '开始严格评测';
-    return;
+  const rec = ctx.cached;
+  const res = rec && rec.result;
+  const strictDone = !!(rec && rec.status === 'completed' && res && res.available !== false);
+  btn.disabled = !!(res && res.available === false);
+  btn.title = btn.disabled ? '该任务没有可评测的标准标注' : '执行严格评测（已有缓存会直接复用）';
+  const s = (res && res.summary) || {};
+  const llmRes = (res && res.llm) || {};
+  const llmDone = !!(llmRes.enabled && !llmRes.error);
+  const hasFlags = (s.flagged || 0) > 0 || (s.missing_pred_questions || 0) > 0 || (s.extra_pred_questions || 0) > 0;
+  if (!strictDone) {
+    llmBtn.disabled = true;
+    llmBtn.title = '请先完成评测';
+  } else if (!hasFlags) {
+    llmBtn.disabled = true;
+    llmBtn.title = '严格评测已全部通过，无需 LLM 复测';
+  } else {
+    llmBtn.disabled = false;
+    llmBtn.title = llmDone ? 'LLM 复测已完成，点击复用缓存结果' : '仅对严格未通过项执行 LLM 复测（deepseek-flash，会产生调用费用）';
   }
-  if (res.available === false) {
-    btn.disabled = true;
-    btn.textContent = '无可评测的标准标注';
-    return;
-  }
-  const s = res.summary || {};
-  const llmRes = res.llm || {};
-  if (!llm) {
-    btn.disabled = true;
-    btn.textContent = '严格评测已完成（复用缓存）';
-    return;
-  }
-  if (llmRes.enabled && !llmRes.error) {
-    btn.disabled = true;
-    btn.textContent = 'LLM 复核已完成（复用缓存）';
-    return;
-  }
-  if ((s.flag_count || 0) === 0 && (s.extra_pred_questions || 0) === 0) {
-    btn.disabled = true;
-    btn.textContent = '严格已全部通过，无需 LLM 复核';
-    return;
-  }
-  btn.disabled = false;
-  btn.textContent = '对严格未通过项执行 LLM 复核';
 }
 
 function showEvaluationRecord(ev) {
@@ -1618,7 +1945,7 @@ function showEvaluationRecord(ev) {
   if (!wrap || !ev) return;
   if (ev.status === 'pending' || ev.status === 'running') {
     progress.classList.remove('hidden');
-    progress.textContent = ev.llm_enabled ? 'LLM 复核进行中（仅复核严格未通过项，可能需要数十秒）…' : '严格评测进行中…';
+    progress.textContent = ev.llm_enabled ? 'LLM 复测进行中（仅复核严格未通过项，可能需要数十秒）…' : '评测进行中…';
     if (ev.result) wrap.innerHTML = `<div class="eval-meta-line">${escapeHtml(evalMetaLine(ev))}</div>${renderEvalDetailHtml(ev.result, ev)}`;
     return;
   }
@@ -1628,13 +1955,21 @@ function showEvaluationRecord(ev) {
 }
 
 async function openEvaluateModal(mode) {
+  const strategyBox = $('#evalStrategyBox');
   if (mode === 'collection') {
     const c = state.currentCollection;
     if (!c) { toast('请先进入任务集合', true); return; }
-    state.evaluation = { mode: 'collection', collectionId: c.id, token: Date.now(), running: false };
-    $('#evalModalTitle').textContent = `一键评测 · ${c.name}`;
-    $('#evalTitleHint').textContent = '对集合内每个任务的最新一次成功解析结果进行评测（仅 Task1–Task99 有标准标注；已有严格评测会复用缓存）';
-    $('#evalTargetHint').textContent = '评测支持任务集合级别：逐任务输出严格通过数；LLM 默认关闭，可勾选开启（仅对缓存中尚未复核的严格未通过题调用）。';
+    const selected = selectedTasks();
+    if (!selected.length) { toast('请先勾选任务', true); return; }
+    const taskIds = selected.map(t => t.id);
+    state.evaluation = {
+      mode: 'collection', collectionId: c.id, taskIds, strategy: '', options: null,
+      token: Date.now(), running: false, strictCompleted: false, llmCompleted: false,
+    };
+    $('#evalModalTitle').textContent = `批量评测 · ${c.name}`;
+    $('#evalTargetHint').classList.remove('hidden');
+    $('#evalTargetHint').textContent = `已选 ${selected.length} 个任务：${selected.map(t => t.name).join('、')}`;
+    if (strategyBox) strategyBox.classList.remove('hidden');
   } else {
     const run = state.activeRun;
     const detail = state.resultDetail;
@@ -1642,18 +1977,19 @@ async function openEvaluateModal(mode) {
     if (run.status !== 'success') { toast('当前结果尚未解析成功，无法评测', true); return; }
     state.evaluation = { mode: 'run', runId: run.id, taskId: detail.task.id, token: Date.now(), running: false, cached: null };
     $('#evalModalTitle').textContent = `评测 · ${detail.task.name || ''}`;
-    $('#evalTitleHint').textContent = '严格评测与 LLM 复核分为两个阶段：严格评测结果会缓存复用，需要时可在同一份结果上继续 LLM 复核';
+    $('#evalTargetHint').classList.remove('hidden');
     $('#evalTargetHint').textContent = `当前结果：${currentRunSummary(run)}`;
+    if (strategyBox) strategyBox.classList.add('hidden');
   }
-  const toggle = $('#evalLlmToggle');
-  toggle.checked = false;
-  toggle.onchange = updateEvalButtonState;
   $('#evalProgress').classList.add('hidden');
   $('#evalProgress').textContent = '';
   $('#evalResult').innerHTML = '';
   updateEvalButtonState();
   openModal('#evalModal');
-  if (mode !== 'run') return;
+  if (mode !== 'run') {
+    await loadEvalStrategyOptions(state.evaluation);
+    return;
+  }
   const ctx = state.evaluation;
   try {
     const evs = await api(`/api/runs/${ctx.runId}/evaluations`);
@@ -1666,6 +2002,7 @@ async function openEvaluateModal(mode) {
       showEvaluationRecord(cached);
       if (cached.status === 'pending' || cached.status === 'running') {
         ctx.running = true;
+        ctx.runningAction = cached.llm_enabled ? 'llm' : 'strict';
         updateEvalButtonState();
         pollEvaluation(cached.id, ctx, !!cached.llm_enabled);
       } else {
@@ -1679,21 +2016,110 @@ async function openEvaluateModal(mode) {
   }
 }
 
-async function startEvaluation() {
+function updateEvalStrategyHint() {
+  const ctx = state.evaluation;
+  const hint = $('#evalStrategyHint');
+  const sel = $('#evalStrategySelect');
+  if (!ctx || ctx.mode !== 'collection' || !hint) return;
+  if (sel) sel.value = ctx.strategy || '';
+  const opts = ctx.options || { task_count: (ctx.taskIds || []).length, strategies: [] };
+  if (!ctx.strategy) {
+    hint.textContent = '默认沿用各任务最新一次成功解析结果（不同任务可能混用不同策略/版本）；也可以在这里统一选择一个版本。';
+    return;
+  }
+  const item = (opts.strategies || []).find(s => s.strategy === ctx.strategy);
+  if (!item) {
+    hint.textContent = '';
+    return;
+  }
+  const missing = Number(item.missing_count || 0);
+  hint.textContent = `已统一选择「${item.label}」：${item.task_count}/${opts.task_count || 0} 个任务有该版本结果`
+    + (missing ? `；其余 ${missing} 个任务将跳过。` : '。');
+}
+
+function renderEvalStrategyOptions(ctx) {
+  const sel = $('#evalStrategySelect');
+  const box = $('#evalStrategyBox');
+  if (!sel || !box) return;
+  box.classList.remove('hidden');
+  const opts = ctx.options || { task_count: (ctx.taskIds || []).length, strategies: [] };
+  const parts = ['<option value="">各任务最新成功结果（不统一版本）</option>'];
+  for (const s of (opts.strategies || [])) {
+    const label = `${s.label || s.strategy}（${s.task_count}/${opts.task_count} 个任务可用）`;
+    parts.push(`<option value="${escapeHtml(s.strategy)}">${escapeHtml(label)}</option>`);
+  }
+  sel.innerHTML = parts.join('');
+  sel.value = ctx.strategy || '';
+  sel.disabled = !!ctx.running;
+  updateEvalStrategyHint();
+}
+
+function updateEvalStrategy(value) {
+  const ctx = state.evaluation;
+  if (!ctx || ctx.mode !== 'collection') return;
+  const next = value || '';
+  if ((ctx.strategy || '') === next) {
+    updateEvalStrategyHint();
+    return;
+  }
+  ctx.strategy = next;
+  ctx.strictCompleted = false;
+  ctx.llmCompleted = false;
+  const wrap = $('#evalResult');
+  if (wrap) wrap.innerHTML = '';
+  const progress = $('#evalProgress');
+  if (progress) {
+    progress.classList.add('hidden');
+    progress.textContent = '';
+  }
+  updateEvalStrategyHint();
+  updateEvalButtonState();
+}
+
+async function loadEvalStrategyOptions(ctx) {
+  const sel = $('#evalStrategySelect');
+  const box = $('#evalStrategyBox');
+  if (!box || !sel) return;
+  box.classList.remove('hidden');
+  sel.innerHTML = '<option value="">加载可选版本…</option>';
+  sel.disabled = true;
+  try {
+    const opts = await api(`/api/collections/${ctx.collectionId}/evaluation-options?task_ids=${ctx.taskIds.join(',')}`);
+    if (state.evaluation !== ctx) return;
+    ctx.options = opts;
+  } catch (e) {
+    if (state.evaluation !== ctx) return;
+    ctx.options = { task_count: ctx.taskIds.length, strategies: [] };
+  }
+  renderEvalStrategyOptions(ctx);
+}
+
+async function startEvaluation(action = 'strict') {
   const ctx = state.evaluation;
   if (!ctx) return;
-  const llm = !!$('#evalLlmToggle').checked;
+  const llm = action === 'llm';
+  if (llm) {
+    const llmBtn = $('#evalLlmBtn');
+    if (!llmBtn || llmBtn.disabled) return;
+  }
   const progress = $('#evalProgress');
   progress.classList.remove('hidden');
-  progress.textContent = '正在提交评测任务…';
+  progress.textContent = llm ? '正在提交 LLM 复测任务…' : '正在提交评测任务…';
   ctx.running = true;
+  ctx.runningAction = action;
+  if (ctx.mode === 'collection' && !llm) {
+    ctx.strictCompleted = false;
+    ctx.llmCompleted = false;
+  }
   updateEvalButtonState();
   try {
     if (ctx.mode === 'collection') {
+      const payload = { llm, task_ids: ctx.taskIds };
+      if (ctx.strategy) payload.strategy = ctx.strategy;
       const batch = await api(`/api/collections/${ctx.collectionId}/evaluate`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ llm }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
       });
-      progress.textContent = `已提交 ${batch.count} 个任务的评测（复用缓存 ${batch.reused || 0} 个）…`;
+      progress.textContent = `已提交 ${batch.count} 个任务的${llm ? ' LLM 复测' : '评测'}（复用缓存 ${batch.reused || 0} 个）…`;
       await pollEvaluationBatch(batch.batch_id, ctx, llm);
     } else {
       const ev = await api(`/api/runs/${ctx.runId}/evaluate`, {
@@ -1730,9 +2156,75 @@ async function pollEvaluation(evalId, ctx, llm) {
   }
 }
 
+function batchEvalSummaryStats(batch) {
+  const items = (batch && batch.items) || [];
+  const completed = items.filter(it => it.status === 'completed' && it.result && it.result.summary);
+  let totalRef = 0, passed = 0, pred = 0, extra = 0;
+  let llmUsed = 0, llmPass = 0, llmError = '';
+  let llmEnabled = false;
+  for (const it of completed) {
+    const s = it.result.summary || {};
+    totalRef += Number(s.total_ref_questions || 0);
+    passed += Number(s.passed || 0);
+    pred += Number(s.pred_questions || 0);
+    extra += Number(s.extra_pred_questions || 0);
+  }
+  for (const it of items) {
+    const llm = it.result && it.result.llm;
+    if (!llm) continue;
+    if (llm.enabled) llmEnabled = true;
+    if (llm.error && !llmError) llmError = llm.error;
+    llmUsed += Number(llm.used || 0);
+    llmPass += Number(llm.pass || 0);
+  }
+  return {
+    doneCount: completed.length,
+    totalRef, passed, pred, extra,
+    llmEnabled, llmUsed, llmPass, llmError,
+    finalPassed: passed + llmPass,
+  };
+}
+
+function renderBatchEvalSummaryHtml(batch) {
+  const s = batchEvalSummaryStats(batch);
+  if (!s.doneCount) return '';
+  const strictAllPassed = s.totalRef > 0 && s.passed >= s.totalRef && s.extra === 0;
+  const passRate = s.totalRef ? (s.passed / s.totalRef * 100) : 0;
+  const finalRate = s.totalRef ? (s.finalPassed / s.totalRef * 100) : 0;
+  const llmAllPass = !s.llmError && s.totalRef > 0 && s.finalPassed >= s.totalRef && s.extra === 0;
+  const llmCard = s.llmEnabled ? `
+    <div class="eval-card ${llmAllPass ? 'pass' : ''}"><div class="eval-card-label">LLM 复测</div>
+      <div class="eval-card-value">${s.llmError ? escapeHtml(s.llmError) : `${fmtNum(s.finalPassed)} / ${fmtNum(s.totalRef)}`}</div>
+      <div class="eval-card-sub">调用 ${fmtNum(s.llmUsed)} 次 · deepseek-flash</div>
+    </div>` : '';
+  const finalRateCard = s.llmEnabled ? `
+    <div class="eval-card ${!s.llmError && llmAllPass ? 'pass' : ''}"><div class="eval-card-label">最终通过率</div>
+      <div class="eval-card-value">${s.llmError ? '—' : `${finalRate.toFixed(2)}%`}</div>
+      <div class="eval-card-sub">含 LLM 复测结果</div>
+    </div>` : '';
+  return `
+    <div class="eval-summary-strip">
+      <div class="eval-card ${strictAllPassed ? 'pass' : 'flag'}"><div class="eval-card-label">严格通过</div>
+        <div class="eval-card-value">${fmtNum(s.passed)} / ${fmtNum(s.totalRef)}</div>
+        <div class="eval-card-sub">题目完全匹配（0 容差）</div>
+      </div>
+      <div class="eval-card"><div class="eval-card-label">严格通过率</div>
+        <div class="eval-card-value">${passRate.toFixed(2)}%</div>
+        <div class="eval-card-sub">预测共 ${fmtNum(s.pred)} 题</div>
+      </div>
+      ${llmCard}
+      ${finalRateCard}
+    </div>`;
+}
+
 function renderBatchEvalHtml(batch) {
   const rows = batch.items || [];
-  return `<div class="eval-batch-list">${rows.map(it => {
+  const stats = batchEvalSummaryStats(batch);
+  const summaryHtml = renderBatchEvalSummaryHtml(batch);
+  const totalHtml = stats.doneCount
+    ? `<div class="eval-batch-total">合计：${stats.doneCount} 个任务可评测 · 严格通过 ${fmtNum(stats.passed)}/${fmtNum(stats.totalRef)}（${stats.totalRef ? (stats.passed / stats.totalRef * 100).toFixed(2) : '0.00'}%）</div>`
+    : '';
+  const listHtml = `<div class="eval-batch-list">${rows.map(it => {
     const s = it.result && it.result.summary || {};
     const llm = it.result && it.result.llm || {};
     const statusText = it.status === 'pending' ? '排队中' : it.status === 'running' ? '评测中…' : it.status === 'completed' ? '完成' : it.status === 'unavailable' ? '无标准标注' : '失败';
@@ -1748,6 +2240,7 @@ function renderBatchEvalHtml(batch) {
     }
     return `<div class="eval-batch-item">${head}</div>`;
   }).join('')}</div>`;
+  return `${summaryHtml}${totalHtml}${listHtml}`;
 }
 
 async function pollEvaluationBatch(batchId, ctx, llm) {
@@ -1756,15 +2249,15 @@ async function pollEvaluationBatch(batchId, ctx, llm) {
   while (state.evaluation === ctx) {
     const batch = await api(`/api/evaluation-batches/${batchId}`);
     wrap.innerHTML = renderBatchEvalHtml(batch);
-    const doneItems = (batch.items || []).filter(it => it.status === 'completed');
-    const sumPass = doneItems.reduce((a, it) => a + Number(it.result?.summary?.passed || 0), 0);
-    const sumTotal = doneItems.reduce((a, it) => a + Number(it.result?.summary?.total_ref_questions || 0), 0);
+    const stats = batchEvalSummaryStats(batch);
     progress.textContent = batch.finished
-      ? `评测完成：${batch.total} 个任务，已完成 ${doneItems.length} 个，合计严格通过 ${sumPass}/${sumTotal}`
-      : `评测中 ${batch.done}/${batch.total}${llm ? '（LLM 复核进行中）' : ''}…`;
+      ? `评测完成：${batch.total} 个任务，已完成 ${stats.doneCount} 个，合计严格通过 ${stats.passed}/${stats.totalRef}`
+      : `评测中 ${batch.done}/${batch.total}${llm ? '（LLM 复测进行中）' : ''}…`;
     if (batch.finished) {
-      wrap.insertAdjacentHTML('afterbegin', `<div class="eval-batch-total">合计：${doneItems.length} 个任务可评测 · 严格通过 ${sumPass}/${sumTotal}（${sumTotal ? (sumPass / sumTotal * 100).toFixed(2) : '0.00'}%）</div>`);
       ctx.running = false;
+      ctx.runningAction = null;
+      if (llm) ctx.llmCompleted = true;
+      else ctx.strictCompleted = true;
       updateEvalButtonState();
       return;
     }
@@ -1970,6 +2463,7 @@ function askDeleteTask(taskId) {
   if (!t) return;
   state.pendingConfirmAction = 'delete-task';
   state.pendingDeleteTaskId = taskId;
+  state.pendingDeleteTaskIds = [];
   state.pendingDeleteCollectionId = null;
   $('#confirmTitle').textContent = '确认删除任务';
   $('#confirmMessage').textContent = `确定删除任务「${t.name}」吗？其文件、解析记录和运行产物将一并删除。`;
@@ -1977,14 +2471,32 @@ function askDeleteTask(taskId) {
   openModal('#confirmModal');
 }
 
+function askBatchDeleteTasks() {
+  const tasks = selectedTasks();
+  if (!tasks.length) { toast('请先勾选任务', true); return; }
+  state.pendingConfirmAction = 'delete-tasks';
+  state.pendingDeleteTaskIds = tasks.map(t => t.id);
+  state.pendingDeleteTaskId = null;
+  state.pendingDeleteCollectionId = null;
+  $('#confirmTitle').textContent = '确认批量删除任务';
+  $('#confirmMessage').textContent = `确定删除已勾选的 ${tasks.length} 个任务吗？其文件、解析记录和运行产物将一并删除，不可恢复。`;
+  resetConfirmButton('确认删除', 'btn btn-danger');
+  openModal('#confirmModal');
+}
+
 function askDeleteCollection(collectionId) {
   const c = state.collections.find(x => x.id === collectionId);
   if (!c) return;
+  if (c.task_count > 0) {
+    toast(`集合内仍有 ${c.task_count} 个任务，请先清空后再删除集合`, true);
+    return;
+  }
   state.pendingConfirmAction = 'delete-collection';
   state.pendingDeleteCollectionId = collectionId;
   state.pendingDeleteTaskId = null;
+  state.pendingDeleteTaskIds = [];
   $('#confirmTitle').textContent = '确认删除任务集合';
-  $('#confirmMessage').textContent = `确定删除任务集合「${c.name}」吗？集合内 ${c.task_count} 个任务及其上传文件、解析记录和运行产物将一并删除，不可恢复。`;
+  $('#confirmMessage').textContent = `确定删除空的任务集合「${c.name}」吗？删除后不可恢复。`;
   resetConfirmButton('确认删除', 'btn btn-danger');
   openModal('#confirmModal');
 }
@@ -2002,7 +2514,46 @@ async function handleConfirmAction() {
     }
     return;
   }
+  if (state.pendingConfirmAction === 'delete-tasks') {
+    await confirmBatchDeleteTasks();
+    return;
+  }
   await confirmDeleteTask();
+}
+
+async function confirmBatchDeleteTasks() {
+  const taskIds = (state.pendingDeleteTaskIds || []).slice();
+  if (!taskIds.length) return;
+  const btn = $('#confirmOkBtn');
+  btn.disabled = true;
+  let ok = 0;
+  let fail = 0;
+  let lastErr = '';
+  try {
+    for (const taskId of taskIds) {
+      try {
+        await api(`/api/tasks/${taskId}`, { method: 'DELETE' });
+        ok++;
+      } catch (e) {
+        fail++;
+        lastErr = e.message;
+      }
+    }
+    state.pendingDeleteTaskIds = [];
+    state.pendingDeleteTaskId = null;
+    state.pendingConfirmAction = null;
+    closeModal('#confirmModal');
+    state.selectedTaskIds = new Set(Array.from(state.selectedTaskIds).filter(id => !taskIds.includes(id)));
+    state.taskSelectAnchorId = null;
+    await loadCollections();
+    await loadTasks();
+    if (fail) toast(`已删除 ${ok} 个任务，失败 ${fail} 个（${lastErr}）`, true);
+    else toast(`已删除 ${ok} 个任务`);
+  } catch (e) {
+    toast(`批量删除失败: ${e.message}`, true);
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function confirmDeleteTask() {
@@ -2013,18 +2564,19 @@ async function confirmDeleteTask() {
   btn.disabled = true;
   try {
     if (collectionId != null) {
-      const res = await api(`/api/collections/${collectionId}`, { method: 'DELETE' });
+      await api(`/api/collections/${collectionId}`, { method: 'DELETE' });
       state.pendingDeleteCollectionId = null;
       state.pendingConfirmAction = null;
       closeModal('#confirmModal');
       await loadCollections();
-      toast(`任务集合已删除（含 ${res.deleted_tasks || 0} 个任务）`);
+      toast('任务集合已删除');
       return;
     }
     await api(`/api/tasks/${taskId}`, { method: 'DELETE' });
     state.pendingDeleteTaskId = null;
     state.pendingConfirmAction = null;
     closeModal('#confirmModal');
+    await loadCollections();
     await loadTasks();
     toast('任务已删除');
   } catch (e) {
@@ -2043,6 +2595,260 @@ function openLightbox(url) {
   document.body.appendChild(div);
 }
 
+/* ---------- monitoring ---------- */
+function stopMonitorAutoRefresh() {
+  if (state.monitorTimer) {
+    clearInterval(state.monitorTimer);
+    state.monitorTimer = null;
+  }
+}
+
+function startMonitorAutoRefresh() {
+  stopMonitorAutoRefresh();
+  state.monitorTimer = setInterval(() => {
+    if (state.view === 'monitor' && !document.hidden) loadMonitor(false);
+  }, 5000);
+}
+
+function fmtCompact(n) {
+  const value = Number(n || 0);
+  const abs = Math.abs(value);
+  if (abs >= 1e8) return `${(value / 1e8).toFixed(2).replace(/\.?0+$/, '')} 亿`;
+  if (abs >= 1e4) return `${(value / 1e4).toFixed(1).replace(/\.0$/, '')} 万`;
+  return fmtNum(value);
+}
+
+function fmtShortTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function fmtClockTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function fmtRateText(success, failed) {
+  const done = Number(success || 0) + Number(failed || 0);
+  return done ? `${(Number(success || 0) / done * 100).toFixed(1)}%` : '—';
+}
+
+function monitorStatCard(label, value, sub, smallValue = false) {
+  return `<div class="monitor-stat-card">
+    <div class="monitor-stat-label">${escapeHtml(label)}</div>
+    <div class="monitor-stat-value${smallValue ? ' small-value' : ''}">${value}</div>
+    <div class="monitor-stat-sub">${sub}</div>
+  </div>`;
+}
+
+function renderMonitor(data) {
+  const s = data.summary || {};
+  const todayRate = fmtRateText(s.today_success, s.today_failed);
+  const totalRate = s.success_rate != null ? `${Number(s.success_rate).toFixed(1)}%` : '—';
+  const queueTotal = Number(s.running || 0) + Number(s.queued || 0);
+  const avgDuration = s.avg_duration_ms != null ? fmtMs(s.avg_duration_ms) : '—';
+
+  const updated = $('#monitorUpdated');
+  if (updated) {
+    const clock = fmtClockTime(data.generated_at);
+    updated.textContent = `${clock ? `更新于 ${clock}` : '已更新'} · 每 5 秒自动刷新`;
+  }
+
+  const summary = $('#monitorSummary');
+  if (summary) {
+    summary.innerHTML = [
+      monitorStatCard(
+        '今日外部调用',
+        fmtNum(s.today_api_calls),
+        `累计 ${fmtNum(s.api_calls)} 次 · LLM ${fmtNum(s.today_llm_calls)} / 其他 ${fmtNum(s.today_other_calls)}`
+      ),
+      monitorStatCard(
+        '今日任务数',
+        fmtNum(s.today_runs),
+        `成功 ${fmtNum(s.today_success)} · 失败 ${fmtNum(s.today_failed)} · 累计 ${fmtNum(s.runs)}`
+      ),
+      monitorStatCard(
+        '当前队列',
+        `${fmtNum(s.running)} / ${fmtNum(s.queued)}`,
+        `运行中 / 排队中 · 累计平均耗时 ${avgDuration}`,
+        true
+      ),
+      monitorStatCard(
+        '总成功率',
+        totalRate,
+        `今日成功率 ${todayRate} · 成功 ${fmtNum(s.success)} / 失败 ${fmtNum(s.failed)}`
+      ),
+      monitorStatCard(
+        '今日 Token',
+        fmtCompact(s.today_tokens),
+        `累计 ${fmtCompact(s.tokens)} tokens`
+      ),
+      monitorStatCard(
+        '今日预估成本',
+        `¥${Number(s.today_cost_cny || 0).toFixed(4)}`,
+        `累计 ¥${Number(s.cost_cny || 0).toFixed(2)} · 今日评测 LLM ${fmtNum(s.eval_llm_used_today)} 次`,
+        true
+      ),
+    ].join('');
+  }
+
+  const trendSub = $('#monitorTrendSub');
+  if (trendSub) trendSub.textContent = `近 ${data.days || 7} 天每日外部调用量、任务数与消耗`;
+
+  const daily = data.daily || [];
+  const maxCalls = Math.max(1, ...daily.map(d => Number(d.api_calls || 0)));
+  const trendWrap = $('#monitorTrend');
+  if (trendWrap) {
+    trendWrap.innerHTML = `<table class="monitor-table">
+      <thead><tr>
+        <th>日期</th>
+        <th class="num">任务</th>
+        <th>外部调用</th>
+        <th class="num">LLM</th>
+        <th class="num">其他</th>
+        <th class="num">Token</th>
+        <th class="num">成本</th>
+        <th class="num">平均耗时</th>
+      </tr></thead>
+      <tbody>${daily.map(d => {
+        const pct = Math.max(0, Math.round(Number(d.api_calls || 0) / maxCalls * 100));
+        const isToday = d.date === data.today;
+        return `<tr>
+          <td class="monitor-date">${escapeHtml(d.date)}${isToday ? '<span class="monitor-today-tag">今天</span>' : ''}</td>
+          <td class="num">${fmtNum(d.runs)}<span class="monitor-cell-sub">成 ${fmtNum(d.success)} / 败 ${fmtNum(d.failed)}</span></td>
+          <td>
+            <div class="monitor-bar-cell">
+              <div class="monitor-bar-track"><div class="monitor-bar-fill" style="width:${pct}%"></div></div>
+              <span class="monitor-bar-value">${fmtNum(d.api_calls)}</span>
+            </div>
+          </td>
+          <td class="num">${fmtNum(d.llm_calls)}</td>
+          <td class="num">${fmtNum(d.other_calls)}</td>
+          <td class="num" title="${fmtNum(d.tokens)} tokens">${fmtCompact(d.tokens)}</td>
+          <td class="num">¥${Number(d.cost_cny || 0).toFixed(4)}</td>
+          <td class="num">${fmtMs(d.avg_duration_ms)}</td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table>`;
+  }
+
+  const strategiesWrap = $('#monitorStrategies');
+  if (strategiesWrap) {
+    const rows = data.strategies || [];
+    if (!rows.length) {
+      strategiesWrap.innerHTML = '<div class="monitor-empty">暂无解析记录</div>';
+    } else {
+      strategiesWrap.innerHTML = `<table class="monitor-table">
+        <thead><tr>
+          <th>解析策略</th>
+          <th class="num">运行</th>
+          <th class="num">成功率</th>
+          <th class="num">外部调用</th>
+          <th class="num">LLM / 其他</th>
+          <th class="num">Token</th>
+          <th class="num">平均耗时</th>
+          <th class="num">成本</th>
+        </tr></thead>
+        <tbody>${rows.map(r => `<tr>
+          <td><span class="monitor-strategy-badge" title="${escapeHtml(r.label)}">${escapeHtml(r.label)}</span></td>
+          <td class="num">${fmtNum(r.runs)}<span class="monitor-cell-sub">成 ${fmtNum(r.success)} / 败 ${fmtNum(r.failed)}</span></td>
+          <td class="num">${fmtRateText(r.success, r.failed)}</td>
+          <td class="num">${fmtNum(r.api_calls)}</td>
+          <td class="num">${fmtNum(r.llm_calls)} / ${fmtNum(r.other_calls)}</td>
+          <td class="num" title="${fmtNum(r.tokens)} tokens">${fmtCompact(r.tokens)}</td>
+          <td class="num">${fmtMs(r.avg_duration_ms)}</td>
+          <td class="num">¥${Number(r.cost_cny || 0).toFixed(4)}</td>
+        </tr>`).join('')}</tbody>
+      </table>`;
+    }
+  }
+
+  const recentSub = $('#monitorRecentSub');
+  if (recentSub) recentSub.textContent = `最近 ${(data.recent_runs || []).length} 次解析运行，包含排队中与运行中的任务`;
+  const recentWrap = $('#monitorRecentRuns');
+  if (recentWrap) {
+    const runs = data.recent_runs || [];
+    if (!runs.length) {
+      recentWrap.innerHTML = '<div class="monitor-empty">暂无执行记录</div>';
+    } else {
+      recentWrap.innerHTML = `<table class="monitor-table">
+        <thead><tr>
+          <th>运行</th>
+          <th>任务</th>
+          <th>解析策略</th>
+          <th>状态</th>
+          <th>开始时间</th>
+          <th class="num">耗时</th>
+          <th class="num">题目</th>
+          <th class="num">外部调用</th>
+          <th class="num">Token</th>
+          <th class="num">预估成本</th>
+        </tr></thead>
+        <tbody>${runs.map(r => {
+          let durationHtml = '—';
+          if (r.status === 'running') {
+            const startIso = r.started_at || r.queued_at;
+            const startMs = startIso ? Date.parse(startIso) : 0;
+            durationHtml = startMs
+              ? `<span class="task-elapsed" data-start-ms="${startMs}">${fmtElapsedClock(Date.now() - startMs)}</span>`
+              : '—';
+          } else if (r.status === 'queued') {
+            durationHtml = '<span class="muted">等待中</span>';
+          } else if (r.duration_ms != null) {
+            durationHtml = fmtMs(r.duration_ms);
+          } else if (r.started_at && r.finished_at) {
+            const diff = Date.parse(r.finished_at) - Date.parse(r.started_at);
+            durationHtml = Number.isFinite(diff) ? fmtMs(diff) : '—';
+          }
+          const startIso = r.started_at || r.queued_at;
+          const live = r.status === 'running' || r.status === 'queued';
+          const errTitle = r.error ? ` title="${escapeHtml(r.error)}"` : '';
+          const taskName = r.task_name || `Task ${r.task_id ?? '—'}`;
+          return `<tr${live ? ' class="monitor-live-row"' : ''}>
+            <td><span class="monitor-run-id">#${escapeHtml(r.run_id)}</span></td>
+            <td>
+              <div class="monitor-task-name" title="${escapeHtml(taskName)}">${escapeHtml(taskName)}</div>
+              <span class="monitor-run-id">Task #${escapeHtml(r.task_id ?? '—')}</span>
+            </td>
+            <td><span class="monitor-strategy-badge" title="${escapeHtml(r.strategy_label || r.strategy || '')}">${escapeHtml(r.strategy_label || r.strategy || '—')}</span></td>
+            <td><span${errTitle}>${statusPill(r.status)}</span></td>
+            <td>${fmtShortTime(startIso)}</td>
+            <td class="num">${durationHtml}</td>
+            <td class="num">${r.question_count ? `${fmtNum(r.question_count)} 题` : '—'}</td>
+            <td class="num">${fmtNum(r.api_calls)}<span class="monitor-cell-sub">LLM ${fmtNum(r.llm_calls)} · 其他 ${fmtNum(r.other_calls)}</span></td>
+            <td class="num" title="${fmtNum(r.total_tokens)} tokens">${fmtCompact(r.total_tokens)}</td>
+            <td class="num">${fmtCost(r.cost_cny)}</td>
+          </tr>`;
+        }).join('')}</tbody>
+      </table>`;
+    }
+  }
+}
+
+async function loadMonitor(manual = false) {
+  if (state.view !== 'monitor') return;
+  try {
+    const data = await api('/api/monitor/overview?days=7&recent=20');
+    if (state.view !== 'monitor') return;
+    state.monitorData = data;
+    renderMonitor(data);
+  } catch (e) {
+    if (!state.monitorData) {
+      const summary = $('#monitorSummary');
+      if (summary) summary.innerHTML = `<div class="monitor-error">监控数据加载失败：${escapeHtml(e.message)}</div>`;
+    }
+    const updated = $('#monitorUpdated');
+    if (updated) updated.textContent = '刷新失败';
+    if (manual) toast(`监控数据加载失败: ${e.message}`, true);
+  }
+}
+
 /* ---------- init ---------- */
 document.addEventListener('DOMContentLoaded', () => {
   const modalCloseOnBackdrop = (sel) => {
@@ -2054,6 +2860,8 @@ document.addEventListener('DOMContentLoaded', () => {
   modalCloseOnBackdrop('#paperModal');
   modalCloseOnBackdrop('#parseModal');
   modalCloseOnBackdrop('#resultModal');
+  modalCloseOnBackdrop('#usageModal');
+  modalCloseOnBackdrop('#paramsModal');
   modalCloseOnBackdrop('#confirmModal');
   modalCloseOnBackdrop('#pricingModal');
   modalCloseOnBackdrop('#collectionModal');
@@ -2094,11 +2902,12 @@ document.addEventListener('DOMContentLoaded', () => {
       if (e.key === 'ArrowRight') { e.preventDefault(); stepPageGallery(1); return; }
     }
     if (e.key === 'Escape') {
-      ['#uploadModal', '#batchUploadModal', '#paperModal', '#parseModal', '#historyModal', '#resultModal', '#confirmModal', '#pricingModal', '#collectionModal']
+      ['#uploadModal', '#batchUploadModal', '#paperModal', '#parseModal', '#historyModal', '#resultModal', '#usageModal', '#paramsModal', '#confirmModal', '#pricingModal', '#collectionModal']
         .forEach(closeModal);
       $$('.image-lightbox').forEach(el => el.remove());
     }
   });
   loadHealth();
   restoreRoute();
+  setInterval(tickTaskElapsed, 1000);
 });
