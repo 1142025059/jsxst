@@ -30,8 +30,13 @@ const state = {
   questionSearch: '',
   showAllBoxes: false,
   pageGallery: null,
+  annotation: null,
+  annotationDrag: null,
+  annotationSpaceDown: false,
+  batchAnnotationFiles: [],
   evaluation: null,
   uploadFiles: [],
+  uploadNameAuto: true,
   batchFiles: [],
   pendingDeleteTaskId: null,
   pendingDeleteTaskIds: [],
@@ -328,7 +333,7 @@ async function loadCollections() {
     state.collections = await api('/api/collections');
     renderCollectionList();
   } catch (e) {
-    toast(`加载任务集合失败: ${e.message}`, true);
+    toast(`加载评测集失败: ${e.message}`, true);
   }
 }
 
@@ -344,7 +349,7 @@ function collectionRowHtml(c) {
     status = `<div class="task-status"><span class="status-pill status-running">部分已解析</span><div class="task-last-meta">${c.parsed_count} / ${c.task_count} 个任务成功</div></div>`;
   }
   return `
-    <div class="task-row collection-row" onclick="enterCollection(${c.id})" title="点击进入任务集合">
+    <div class="task-row collection-row" onclick="enterCollection(${c.id})" title="点击进入评测集">
       <div class="task-row-icon collection-icon">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 012-2h5l2 2h7a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/></svg>
       </div>
@@ -358,7 +363,7 @@ function collectionRowHtml(c) {
       </div>
       <div class="task-row-status">${status}</div>
       <div class="task-row-actions" onclick="event.stopPropagation()">
-        <button class="btn btn-danger-ghost btn-sm" onclick="askDeleteCollection(${c.id})" ${submitting ? 'disabled' : ''} title="${c.task_count ? '集合内仍有任务，清空后才可删除' : '删除空集合'}">删除</button>
+        <button class="btn btn-danger-ghost btn-sm" onclick="askDeleteCollection(${c.id})" ${submitting ? 'disabled' : ''} title="${c.task_count ? '评测集内仍有任务，清空后才可删除' : '删除空评测集'}">删除</button>
       </div>
     </div>`;
 }
@@ -370,16 +375,16 @@ function renderCollectionList() {
   if (navCount) navCount.textContent = count ? String(count) : '';
   const sub = $('#collectionsSubtitle');
   if (sub) sub.textContent = count
-    ? `共 ${count} 个任务集合 · 按创建时间倒序`
-    : '按创建时间倒序，点进集合查看和管理任务';
+    ? `共 ${count} 个评测集 · 按创建时间倒序`
+    : '按创建时间倒序，点进评测集查看和管理任务';
 
   if (!count) {
     el.innerHTML = `
       <div class="empty-list-card">
-        <h3>还没有任务集合</h3>
-        <p>先创建一个任务集合，再在集合里上传试卷或批量上传 PDF。</p>
+        <h3>还没有评测集</h3>
+        <p>先创建一个评测集，再在评测集里上传试卷或批量上传 PDF。</p>
         <div class="empty-actions">
-          <button class="btn btn-primary" onclick="openCollectionModal()">＋ 新建任务集合</button>
+          <button class="btn btn-primary" onclick="openCollectionModal()">＋ 新建评测集</button>
         </div>
       </div>`;
     return;
@@ -398,7 +403,7 @@ async function handleCollectionSubmit(ev) {
   ev.preventDefault();
   const name = $('#collectionName').value.trim();
   const description = $('#collectionDesc').value.trim();
-  if (!name) { toast('请填写集合名称', true); return; }
+  if (!name) { toast('请填写评测集名称', true); return; }
   const btn = $('#collectionSubmitBtn');
   btn.disabled = true;
   try {
@@ -409,7 +414,7 @@ async function handleCollectionSubmit(ev) {
     });
     closeModal('#collectionModal');
     await loadCollections();
-    toast(`任务集合「${created.name}」已创建`);
+    toast(`评测集「${created.name}」已创建`);
   } catch (e) {
     toast(`创建失败: ${e.message}`, true);
   } finally {
@@ -585,6 +590,9 @@ function taskRowHtml(t) {
   const active = t.last_run && (t.last_run.status === 'queued' || t.last_run.status === 'running');
   const parseDisabled = active ? 'disabled' : '';
   const selected = (state.selectedTaskIds || new Set()).has(t.id);
+  const annotationTitle = t.annotated
+    ? `已标注 ${t.annotation_question_count || 0} 题 · ${t.annotation_source_name || '标注'}（点击查看/修改）`
+    : '未标注 · 点击手动框选或从标注文件导入';
   return `
     <div class="task-row task-item-row ${selected ? 'selected' : ''}" onclick="onTaskRowClick(event, ${t.id})">
       <input type="checkbox" class="task-check" data-task-id="${t.id}" onclick="toggleTaskSelection(event, ${t.id}, this)" ${selected ? 'checked' : ''} title="勾选任务（按住 Shift 可范围选择）" />
@@ -602,6 +610,7 @@ function taskRowHtml(t) {
       <div class="task-row-status">${taskStatusHtml(t)}</div>
       <div class="task-row-actions">
         <button class="btn btn-ghost btn-sm" onclick="openPaperModal(${t.id})">试卷</button>
+        <button class="btn btn-sm ${t.annotated ? 'btn-annotate-done' : 'btn-annotate-none'}" onclick="openAnnotation(${t.id})" title="${escapeHtml(annotationTitle)}">标注</button>
         <button class="btn btn-ghost-blue btn-sm" onclick="openParseModal(${t.id})" ${parseDisabled}>解析</button>
         <button class="btn btn-danger-ghost btn-sm" onclick="askDeleteTask(${t.id})">删除</button>
       </div>
@@ -614,15 +623,11 @@ function renderTaskList() {
   renderTasksHeader();
   const selectionBar = $('#taskSelectionBar');
   if (selectionBar) selectionBar.classList.toggle('hidden', !count);
-  const sub = $('#tasksSubtitle');
-  if (sub) sub.textContent = count
-    ? `集合内共 ${count} 个任务 · 按上传时间倒序，最新上传的任务排在最上面`
-    : '按上传时间倒序，最新上传的任务排在最上面';
 
   if (!count) {
     el.innerHTML = `
       <div class="empty-list-card">
-        <h3>当前集合还没有任务</h3>
+        <h3>当前评测集还没有任务</h3>
         <p>普通上传：多个 PDF / 图片混合都会归属同一个任务，文件顺序即页面顺序；批量上传：每个 PDF 会创建独立任务。</p>
         <div class="empty-actions">
           <button class="btn btn-ghost-blue" onclick="openBatchUpload()">＋ 批量上传 PDF</button>
@@ -748,6 +753,75 @@ async function moveFile(index, delta) {
 }
 
 /* ---------- parse modal ---------- */
+const PARSE_PREFS_KEY = 'jsxst.parsePrefs.v1';
+
+function readLocalParsePrefs() {
+  try {
+    const raw = localStorage.getItem(PARSE_PREFS_KEY);
+    const data = raw ? JSON.parse(raw) : null;
+    if (data && typeof data === 'object') {
+      return {
+        strategy: typeof data.strategy === 'string' ? data.strategy : null,
+        configs: (data.configs && typeof data.configs === 'object') ? data.configs : {},
+      };
+    }
+  } catch { /* ignore */ }
+  return { strategy: null, configs: {} };
+}
+
+function normalizeStrategyConfig(strategy, raw) {
+  const out = {};
+  const vals = (raw && typeof raw === 'object') ? raw : {};
+  for (const f of (strategy.config_fields || [])) {
+    let v = vals[f.key];
+    if (v === undefined) {
+      if (f.key === 'deepseek_disable_thinking' && vals.deepseek_thinking !== undefined) {
+        v = !vals.deepseek_thinking;
+      } else {
+        v = f.default !== undefined ? f.default : (f.type === 'checkbox' ? false : '');
+      }
+    }
+    if (f.type === 'checkbox') v = !!v;
+    else if (v === null || v === undefined) v = '';
+    out[f.key] = v;
+  }
+  return out;
+}
+
+function applyParsePrefs(serverPrefs, fallbackStrategyId) {
+  const local = readLocalParsePrefs();
+  const serverConfigs = (serverPrefs && serverPrefs.configs) || {};
+  const mergedRaw = { ...serverConfigs };
+  for (const [sid, cfg] of Object.entries(local.configs || {})) {
+    mergedRaw[sid] = { ...(mergedRaw[sid] || {}), ...(cfg || {}) };
+  }
+  state.strategyConfigValues = {};
+  for (const s of (state.parseStrategies || [])) {
+    if (mergedRaw[s.id]) state.strategyConfigValues[s.id] = normalizeStrategyConfig(s, mergedRaw[s.id]);
+  }
+  const preferred = local.strategy || (serverPrefs && serverPrefs.strategy);
+  if (preferred && (state.parseStrategies || []).some(s => s.id === preferred && s.available)) {
+    return preferred;
+  }
+  return fallbackStrategyId;
+}
+
+function saveParsePrefs() {
+  try {
+    const cur = readLocalParsePrefs();
+    const configs = { ...(cur.configs || {}) };
+    for (const s of (state.parseStrategies || [])) {
+      const vals = state.strategyConfigValues && state.strategyConfigValues[s.id];
+      if (vals) configs[s.id] = { ...vals };
+    }
+    const payload = {
+      strategy: state.selectedStrategy || cur.strategy || null,
+      configs,
+    };
+    localStorage.setItem(PARSE_PREFS_KEY, JSON.stringify(payload));
+  } catch { /* ignore */ }
+}
+
 async function openParseModal(taskId) {
   state.parseMode = 'task';
   state.parseDetail = null;
@@ -767,12 +841,15 @@ async function openParseModal(taskId) {
   if (cfgEl) { cfgEl.innerHTML = ''; cfgEl.classList.add('hidden'); }
   $('#parseHint').textContent = '';
   try {
-    const detail = await api(`/api/tasks/${taskId}`);
+    const [detail, prefs] = await Promise.all([
+      api(`/api/tasks/${taskId}`),
+      api('/api/parse-preferences').catch(() => ({ strategy: null, configs: {} })),
+    ]);
     state.parseDetail = detail;
     $('#parseTaskName').textContent = detail.task.name;
     state.parseStrategies = detail.strategies || [];
     const firstAvailable = state.parseStrategies.find(s => s.available);
-    state.selectedStrategy = firstAvailable ? firstAvailable.id : null;
+    state.selectedStrategy = applyParsePrefs(prefs, firstAvailable ? firstAvailable.id : null);
     renderStrategies();
   } catch (e) {
     closeModal('#parseModal');
@@ -782,7 +859,7 @@ async function openParseModal(taskId) {
 
 async function openBatchParseModal() {
   const coll = state.currentCollection;
-  if (!coll) { toast('请先进入任务集合', true); return; }
+  if (!coll) { toast('请先进入评测集', true); return; }
   const selected = selectedTasks();
   if (!selected.length) { toast('请先勾选任务', true); return; }
   state.parseMode = 'collection';
@@ -803,18 +880,21 @@ async function openBatchParseModal() {
   if (cfgEl) { cfgEl.innerHTML = ''; cfgEl.classList.add('hidden'); }
   $('#parseHint').textContent = '';
   try {
-    const list = await api('/api/strategies');
+    const [list, prefs] = await Promise.all([
+      api('/api/strategies'),
+      api('/api/parse-preferences').catch(() => ({ strategy: null, configs: {} })),
+    ]);
     state.parseStrategies = list || [];
     const pending = selected.filter(t =>
       !(t.last_run && ['success', 'queued', 'running'].includes(t.last_run.status))
     );
     state.parseCollectionTasks = pending;
     const firstAvailable = state.parseStrategies.find(s => s.available);
-    state.selectedStrategy = firstAvailable ? firstAvailable.id : null;
+    state.selectedStrategy = applyParsePrefs(prefs, firstAvailable ? firstAvailable.id : null);
     renderStrategies();
   } catch (e) {
     closeModal('#parseModal');
-    toast(`加载集合任务失败: ${e.message}`, true);
+    toast(`加载评测集任务失败: ${e.message}`, true);
   }
 }
 
@@ -846,14 +926,14 @@ function strategyById(id) {
 function ensureStrategyConfigValues(strategy) {
   if (!strategy) return {};
   const sid = strategy.id;
-  if (!state.strategyConfigValues[sid]) {
-    const vals = {};
-    (strategy.config_fields || []).forEach(f => {
+  if (!state.strategyConfigValues[sid]) state.strategyConfigValues[sid] = {};
+  const vals = state.strategyConfigValues[sid];
+  for (const f of (strategy.config_fields || [])) {
+    if (!Object.prototype.hasOwnProperty.call(vals, f.key)) {
       vals[f.key] = f.default !== undefined ? f.default : (f.type === 'checkbox' ? false : '');
-    });
-    state.strategyConfigValues[sid] = vals;
+    }
   }
-  return state.strategyConfigValues[sid];
+  return vals;
 }
 
 function currentStrategyConfig() {
@@ -869,6 +949,7 @@ function updateStrategyConfig(key, value) {
   const s = strategyById(state.selectedStrategy);
   if (!s) return;
   ensureStrategyConfigValues(s)[key] = value;
+  saveParsePrefs();
   updateParseControls();
 }
 
@@ -911,6 +992,9 @@ function renderStrategyConfig() {
 
 function chooseStrategy(id) {
   state.selectedStrategy = id;
+  const s = strategyById(id);
+  if (s) ensureStrategyConfigValues(s);
+  saveParsePrefs();
   renderStrategies();
 }
 
@@ -965,7 +1049,7 @@ function updateParseControls() {
   if (state.parsing) {
     updateParseTimer();
   } else if (noPending) {
-    hint.textContent = '所选任务中没有待提交的任务（已成功或正在解析中）；如需重跑请在集合内对单个任务操作';
+    hint.textContent = '所选任务中没有待提交的任务（已成功或正在解析中）；如需重跑请在评测集内对单个任务操作';
   } else if (s) {
     const name = (state.parseStrategies || []).find(x => x.id === s)?.name || s;
     const skipped = Math.max(0, (state.parseCollectionSelectedTotal || pendingCount) - pendingCount);
@@ -1012,6 +1096,7 @@ async function startParse() {
   const strategy = state.selectedStrategy;
   const strategyName = (state.parseStrategies || []).find(x => x.id === strategy)?.name || strategy;
   const config = currentStrategyConfig();
+  saveParsePrefs();
   state.parsing = true;
   state.parsingTaskId = taskId;
   updateParseControls();
@@ -1047,7 +1132,7 @@ function askConfirmCollectionParse() {
   const cfgText = Object.prototype.hasOwnProperty.call(cfg, 'deepseek_thinking')
     ? `，DeepSeek 思考模式：${cfg.deepseek_thinking ? '开启' : '关闭'}` : '';
   $('#confirmTitle').textContent = '确认批量切题';
-  $('#confirmMessage').textContent = `确定使用「${strategyName}」依次解析集合「${state.parseCollectionName}」中所选任务里 ${tasks.length} 个未成功解析的任务吗${cfgText}？解析会调用外部 API/模型并产生费用。`;
+  $('#confirmMessage').textContent = `确定使用「${strategyName}」依次解析评测集「${state.parseCollectionName}」中所选任务里 ${tasks.length} 个未成功解析的任务吗${cfgText}？解析会调用外部 API/模型并产生费用。`;
   const btn = $('#confirmOkBtn');
   btn.textContent = '确认切题';
   btn.className = 'btn btn-primary';
@@ -1061,6 +1146,7 @@ async function startCollectionParse() {
   const cname = state.parseCollectionName;
   if (!tasks.length || !cid || !strategy) return;
   const config = currentStrategyConfig();
+  saveParsePrefs();
   state.parsing = true;
   state.parsingCollectionId = cid;
   state.collectionProgressText = '';
@@ -1693,7 +1779,7 @@ function renderPageGallery() {
   const boxLabel = isRef ? '标准标注框' : '识别框';
   const zoomMode = isRef && selectedItem;
   const zoomUrl = zoomMode
-    ? `/api/tasks/${g.reference.task_id}/reference/crop?question_no=${encodeURIComponent(selectedItem.number)}&occurrence=${selectedItem.occurrence || 0}&v=20261225a`
+    ? `/api/tasks/${g.reference.task_id}/reference/crop?question_no=${encodeURIComponent(selectedItem.number)}&occurrence=${selectedItem.occurrence || 0}&v=20261226a`
     : '';
   root = document.createElement('div');
   root.id = 'pageGallery';
@@ -1736,6 +1822,969 @@ function renderPageGallery() {
     const activeSide = root.querySelector('.ref-question-item.active');
     if (activeSide) activeSide.scrollIntoView({ block: 'nearest' });
   }
+}
+
+/* ---------- per-task annotation editor (manual boxes / import existing JSON) ---------- */
+function annotationQuestionsFromRef(ref) {
+  const out = [];
+  for (const q of (ref && ref.questions) || []) {
+    const frags = [];
+    for (const fr of q.fragments || []) {
+      if (!fr || !Array.isArray(fr.bbox) || fr.bbox.length !== 4) continue;
+      frags.push({ page: Number(fr.page), bbox: fr.bbox.map(Number) });
+    }
+    if (frags.length) out.push({ number: String(q.number ?? (out.length + 1)), fragments: frags });
+  }
+  return out;
+}
+
+function applyAnnotationReference(ref, preferNew = false) {
+  const a = state.annotation;
+  if (!a) return;
+  if (ref && ref.available) {
+    a.reference = ref;
+    a.questions = annotationQuestionsFromRef(ref);
+  } else {
+    a.reference = null;
+    a.questions = [];
+  }
+  if (preferNew) {
+    // 打开标注时默认停在“新题”，方便直接继续往后标注。
+    const no = nextAnnotationNo();
+    a.questions.push({ number: no, fragments: [] });
+    a.activeIndex = a.questions.length - 1;
+    a.currentNo = no;
+  } else {
+    a.activeIndex = a.questions.length ? 0 : -1;
+    a.currentNo = a.questions.length ? String(a.questions[0].number) : '1';
+  }
+  a.selected = null;
+  if (a.saveTimer) { clearTimeout(a.saveTimer); a.saveTimer = null; }
+  a.rev = 0;
+  a.saveAgain = false;
+  a.saving = false;
+  a.uiSeq = 0;
+  a.advanceAfterSave = false;
+  a.dirty = false;
+  a.pageIndex = Math.max(0, Math.min(a.pageIndex || 0, a.pages.length - 1));
+  renderAnnotation();
+  if (preferNew) {
+    const activeItem = document.querySelector('#annotationQuestionList .annotation-q-item.active');
+    if (activeItem) activeItem.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+async function openAnnotation(taskId) {
+  const task = (state.tasks || []).find(t => t.id === taskId);
+  openModal('#annotationModal');
+  $('#annotationTaskName').textContent = task ? task.name : `Task ${taskId}`;
+  const badge = $('#annotationStatusBadge');
+  if (badge) { badge.textContent = '加载中…'; badge.className = 'annotation-status-badge is-none'; }
+  const srcMeta = $('#annotationSourceMeta');
+  if (srcMeta) srcMeta.textContent = '';
+  const qList = $('#annotationQuestionList');
+  if (qList) qList.innerHTML = '<div class="annotation-empty">加载中…</div>';
+  const canvas = $('#annotationCanvas');
+  if (canvas) canvas.innerHTML = '<span class="muted">加载标注页面中…</span>';
+  state.annotation = null;
+  state.annotationDrag = null;
+  try {
+    const [detail, ref] = await Promise.all([
+      api(`/api/tasks/${taskId}`),
+      api(`/api/tasks/${taskId}/annotation`),
+    ]);
+    const pages = ((detail && detail.pages) || []).slice()
+      .sort((x, y) => Number(x.page_order) - Number(y.page_order))
+      .map(p => ({
+        page: Number(p.page_order),
+        width: Number(p.width || 0),
+        height: Number(p.height || 0),
+        preview_url: p.preview_url,
+      }));
+    if (!pages.length) {
+      toast('当前任务没有可标注的页面', true);
+      closeAnnotation(true);
+      return;
+    }
+    state.annotation = {
+      taskId: Number(taskId),
+      taskName: task ? task.name : `Task ${taskId}`,
+      pages,
+      questions: [],
+      activeIndex: -1,
+      currentNo: '1',
+      pageIndex: 0,
+      selected: null,
+      reference: null,
+      dirty: false,
+      zoom: 1,
+      rev: 0,
+      savedRev: 0,
+      saveTimer: null,
+      saving: false,
+      savingPromise: null,
+      saveAgain: false,
+      uiSeq: 0,
+      advanceAfterSave: false,
+    };
+    applyAnnotationReference(ref && ref.available ? ref : null, true);
+  } catch (e) {
+    toast(`加载标注失败: ${e.message}`, true);
+    closeAnnotation(true);
+  }
+}
+
+function closeAnnotation(force = false) {
+  const a = state.annotation;
+  // 自动同步模式下关闭时立即把待同步修改刷到服务端，不弹保存确认。
+  if (a && (a.dirty || a.saving || a.saveTimer)) {
+    if (a.saveTimer) { clearTimeout(a.saveTimer); a.saveTimer = null; }
+    runAnnotationSave(a, true);
+  }
+  if (state.annotationDrag && state.annotationDrag.temp) state.annotationDrag.temp.remove();
+  state.annotationDrag = null;
+  state.annotationSpaceDown = false;
+  state.annotation = null;
+  closeModal('#annotationModal');
+  const canvas = $('#annotationCanvas');
+  if (canvas) canvas.innerHTML = '';
+}
+
+function openBatchAnnotateModal() {
+  if (!state.currentCollection) { toast('请先进入评测集', true); return; }
+  state.batchAnnotationFiles = [];
+  const folderInput = $('#annotationFolderInput');
+  const filesInput = $('#annotationFilesInput');
+  if (folderInput) folderInput.value = '';
+  if (filesInput) filesInput.value = '';
+  const result = $('#batchAnnotationResult');
+  if (result) { result.classList.add('hidden'); result.innerHTML = ''; }
+  const hint = $('#batchAnnotationFootHint');
+  if (hint) hint.textContent = `当前评测集共 ${(state.tasks || []).length} 个任务`;
+  renderBatchAnnotationSelection();
+  openModal('#batchAnnotateModal');
+}
+
+function pickAnnotationFolder() {
+  const input = $('#annotationFolderInput');
+  if (input) input.click();
+}
+
+function pickAnnotationFiles() {
+  const input = $('#annotationFilesInput');
+  if (input) input.click();
+}
+
+function onBatchAnnotationInputChange(input, mode) {
+  const all = Array.from(input.files || []);
+  const jsons = all.filter(f => (f.name || '').toLowerCase().endsWith('.json'));
+  state.batchAnnotationFiles = jsons;
+  const result = $('#batchAnnotationResult');
+  if (result) { result.classList.add('hidden'); result.innerHTML = ''; }
+  renderBatchAnnotationSelection(all.length, mode);
+  if (input) input.value = '';
+}
+
+function renderBatchAnnotationSelection(totalPicked = null, mode = '') {
+  const files = state.batchAnnotationFiles || [];
+  const sel = $('#batchAnnotationSelection');
+  const btn = $('#runBatchAnnotateBtn');
+  if (btn) btn.disabled = !files.length;
+  if (!sel) return;
+  if (!files.length) {
+    sel.className = 'batch-annotate-selection muted';
+    sel.textContent = totalPicked ? `所选${mode === 'folder' ? '文件夹' : '文件中'}没有找到 .json 标注文件` : '尚未选择标注文件';
+    return;
+  }
+  const names = files.slice(0, 8).map(f => escapeHtml(f.webkitRelativePath || f.name));
+  const more = files.length > 8 ? ` 等 ${files.length} 个文件` : '';
+  sel.className = 'batch-annotate-selection';
+  sel.innerHTML = `<div class="batch-annotate-selected-title">已选择 <b>${files.length}</b> 个标注文件${totalPicked && totalPicked > files.length ? `（已自动忽略 ${totalPicked - files.length} 个非 JSON 文件）` : ''}</div><div class="batch-annotate-file-list">${names.join('、')}${more}</div>`;
+}
+
+function renderBatchAnnotationResult(res) {
+  const el = $('#batchAnnotationResult');
+  if (!el) return;
+  el.classList.remove('hidden');
+  const unmatched = res.unmatched_files || [];
+  const errors = res.errors || [];
+  const details = res.details || [];
+  const parts = [];
+  parts.push(`<div class="batch-annotate-summary"><span class="batch-annotate-ok">匹配成功 ${res.matched_files || 0} 个标注文件，导入 ${res.imported_tasks || 0} 个任务</span><span class="muted">当前评测集已标注 ${res.annotated_tasks || 0} / ${res.total_tasks || 0} 个任务</span></div>`);
+  if (unmatched.length) {
+    const shown = unmatched.slice(0, 20).map(escapeHtml).join('、');
+    parts.push(`<div class="batch-annotate-warn"><b>未匹配到 PDF 的标注文件（${unmatched.length}）：</b>${shown}${unmatched.length > 20 ? ' …' : ''}</div>`);
+  }
+  if (errors.length) {
+    const shown = errors.slice(0, 8).map(e => `${escapeHtml(e.file)}${e.task ? ` → ${escapeHtml(e.task)}` : ''}：${escapeHtml(e.error)}`).join('<br>');
+    parts.push(`<div class="batch-annotate-error"><b>导入失败（${errors.length}）：</b><br>${shown}${errors.length > 8 ? '<br>…' : ''}</div>`);
+  }
+  if (details.length) {
+    const shown = details.slice(0, 12).map(d => `${escapeHtml(d.file)} → ${escapeHtml(d.task_name)}（${d.question_count || 0} 题）`).join('；');
+    parts.push(`<div class="batch-annotate-detail muted small">已导入：${shown}${details.length > 12 ? ' …' : ''}</div>`);
+  }
+  el.innerHTML = parts.join('');
+}
+
+async function runBatchAnnotate() {
+  const cid = state.currentCollection && state.currentCollection.id;
+  if (!cid) { toast('请先进入评测集', true); return; }
+  const files = state.batchAnnotationFiles || [];
+  if (!files.length) { toast('请先选择标注文件夹或标注 JSON 文件', true); return; }
+  const btn = $('#runBatchAnnotateBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '标注中…'; }
+  try {
+    const fd = new FormData();
+    files.forEach(f => fd.append('files', f, f.webkitRelativePath || f.name));
+    const res = await api(`/api/collections/${cid}/annotations/batch-import`, { method: 'POST', body: fd });
+    renderBatchAnnotationResult(res);
+    await loadTasks();
+    toast(`批量标注完成：匹配 ${res.matched_files || 0} 个文件，导入 ${res.imported_tasks || 0} 个任务${(res.unmatched_files || []).length ? `，${res.unmatched_files.length} 个未匹配` : ''}`, (res.errors || []).length > 0);
+  } catch (e) {
+    toast(`批量标注失败：${e.message}`, true);
+  } finally {
+    if (btn) { btn.disabled = !(state.batchAnnotationFiles || []).length; btn.textContent = '开始批量标注'; }
+  }
+}
+
+function nextAnnotationBlockSameQuestion() {
+  const a = state.annotation;
+  if (!a) return;
+  a.uiSeq = (a.uiSeq || 0) + 1;
+  a.advanceAfterSave = false;
+  // 保持当前题，取消当前框的选中状态，下一次拖拽继续给同一题追加片段。
+  if (a.activeIndex < 0 || !a.questions[a.activeIndex]) {
+    const no = String(a.currentNo || '').trim() || nextAnnotationNo();
+    if (!a.questions.length) {
+      a.questions.push({ number: no, fragments: [] });
+      a.activeIndex = 0;
+    } else {
+      a.activeIndex = 0;
+    }
+    a.currentNo = String(a.questions[a.activeIndex].number);
+  }
+  a.selected = null;
+  renderAnnotation();
+}
+
+function nextAnnotationQuestion() {
+  const a = state.annotation;
+  if (!a) return;
+  a.uiSeq = (a.uiSeq || 0) + 1;
+  a.advanceAfterSave = false;
+  if (!a.questions.length) {
+    const no = String(a.currentNo || '').trim() || '1';
+    a.questions.push({ number: no, fragments: [] });
+    a.activeIndex = 0;
+    a.currentNo = no;
+    a.selected = null;
+    renderAnnotation();
+    return;
+  }
+  let qi = a.activeIndex;
+  if (qi < 0 || qi >= a.questions.length) qi = 0;
+  const cur = a.questions[qi];
+  // 已经是最后一个空的“待画”题时，不重复创建新题。
+  if (cur && !(cur.fragments || []).length && qi === a.questions.length - 1) {
+    a.selected = null;
+    renderAnnotation();
+    return;
+  }
+  let next = qi + 1;
+  if (next >= a.questions.length) {
+    const no = nextAnnotationNo();
+    a.questions.push({ number: no, fragments: [] });
+    next = a.questions.length - 1;
+    a.currentNo = no;
+  } else {
+    a.currentNo = String(a.questions[next].number);
+  }
+  a.activeIndex = next;
+  a.selected = null;
+  const fr = (a.questions[next].fragments || [])[0];
+  if (fr) {
+    a.pageIndex = Math.max(0, Math.min(Number(fr.page) - 1, a.pages.length - 1));
+  }
+  renderAnnotation();
+  if (fr) annotationScrollSelectedIntoView();
+}
+
+function nextAnnotationNo() {
+  const a = state.annotation;
+  let max = 0;
+  for (const q of (a && a.questions) || []) {
+    const m = String(q.number ?? '').match(/\d+/);
+    if (m) max = Math.max(max, parseInt(m[0], 10));
+  }
+  return String(max + 1);
+}
+
+function addAnnotationQuestion() {
+  const a = state.annotation;
+  if (!a) return;
+  a.uiSeq = (a.uiSeq || 0) + 1;
+  a.advanceAfterSave = false;
+  // 始终跳到末尾的空题；避免出现多个连续空题。
+  ensureAnnotationNewQuestion(a);
+}
+
+function setAnnotationCurrentNo(value) {
+  // 题号现在自动递增，不再支持手动选择题号。
+}
+
+function selectAnnotationQuestion(qi) {
+  const a = state.annotation;
+  if (!a || !a.questions[qi]) return;
+  a.uiSeq = (a.uiSeq || 0) + 1;
+  a.advanceAfterSave = false;
+  a.activeIndex = qi;
+  a.currentNo = String(a.questions[qi].number);
+  a.selected = null;
+  renderAnnotation();
+}
+
+function selectAnnotationFragment(qi, fi) {
+  const a = state.annotation;
+  const q = a && a.questions[qi];
+  const fr = q && q.fragments[fi];
+  if (!fr) return;
+  a.uiSeq = (a.uiSeq || 0) + 1;
+  a.advanceAfterSave = false;
+  a.activeIndex = qi;
+  a.currentNo = String(q.number);
+  a.selected = { qi, fi };
+  a.pageIndex = Math.max(0, Math.min(Number(fr.page) - 1, a.pages.length - 1));
+  renderAnnotation();
+  annotationScrollSelectedIntoView();
+}
+
+function annotationScrollSelectedIntoView() {
+  const a = state.annotation;
+  const stage = $('#annotationStage');
+  if (!a || !a.selected || !stage) return;
+  const el = document.querySelector(`.annotation-box[data-qi="${a.selected.qi}"][data-fi="${a.selected.fi}"]`);
+  if (!el) return;
+  const er = el.getBoundingClientRect();
+  const sr = stage.getBoundingClientRect();
+  if (er.left < sr.left || er.right > sr.right || er.top < sr.top || er.bottom > sr.bottom) {
+    stage.scrollLeft += (er.left + er.width / 2) - (sr.left + sr.width / 2);
+    stage.scrollTop += (er.top + er.height / 2) - (sr.top + sr.height / 2);
+  }
+}
+
+function ensureAnnotationNewQuestion(a = state.annotation) {
+  if (!a) return;
+  let qi = a.questions.length - 1;
+  const last = a.questions[qi];
+  if (!last || (last.fragments || []).length > 0) {
+    const no = nextAnnotationNo();
+    a.questions.push({ number: no, fragments: [] });
+    qi = a.questions.length - 1;
+    a.currentNo = no;
+  } else {
+    a.currentNo = String(last.number);
+  }
+  a.activeIndex = qi;
+  a.selected = null;
+  renderAnnotation();
+  const activeItem = document.querySelector('#annotationQuestionList .annotation-q-item.active');
+  if (activeItem) activeItem.scrollIntoView({ block: 'nearest' });
+}
+
+function deleteAnnotationQuestion(qi) {
+  const a = state.annotation;
+  if (!a || !a.questions[qi]) return;
+  a.questions.splice(qi, 1);
+  a.selected = null;
+  if (a.activeIndex >= a.questions.length) a.activeIndex = a.questions.length - 1;
+  if (a.activeIndex < 0 && a.questions.length) a.activeIndex = 0;
+  a.currentNo = a.activeIndex >= 0 ? String(a.questions[a.activeIndex].number) : '1';
+  renderAnnotation();
+  scheduleAnnotationSave();
+}
+
+function deleteSelectedAnnotationFragment() {
+  const a = state.annotation;
+  if (!a || !a.selected) return;
+  const { qi, fi } = a.selected;
+  const q = a.questions[qi];
+  if (!q || !q.fragments[fi]) { a.selected = null; renderAnnotation(); return; }
+  q.fragments.splice(fi, 1);
+  if (!q.fragments.length) a.questions.splice(qi, 1);
+  a.selected = null;
+  if (a.activeIndex >= a.questions.length) a.activeIndex = a.questions.length - 1;
+  if (a.activeIndex < 0 && a.questions.length) a.activeIndex = 0;
+  a.currentNo = a.activeIndex >= 0 ? String(a.questions[a.activeIndex].number) : '1';
+  renderAnnotation();
+  scheduleAnnotationSave();
+}
+
+function stepAnnotationPage(delta) {
+  const a = state.annotation;
+  if (!a) return;
+  const next = a.pageIndex + delta;
+  if (next < 0 || next >= a.pages.length) return;
+  if (state.annotationDrag && state.annotationDrag.temp) state.annotationDrag.temp.remove();
+  state.annotationDrag = null;
+  a.pageIndex = next;
+  a.selected = null;
+  renderAnnotation();
+  const stage = $('#annotationStage');
+  if (stage) { stage.scrollLeft = 0; stage.scrollTop = 0; }
+}
+
+function setAnnotationZoom(nextValue, anchorEvent = null) {
+  const a = state.annotation;
+  if (!a) return;
+  const prev = Number(a.zoom) || 1;
+  const next = Math.max(1, Math.min(5, Math.round(Number(nextValue) * 100) / 100));
+  if (!Number.isFinite(next) || Math.abs(next - prev) < 0.001) return;
+  const stage = $('#annotationStage');
+  let ratioX = 0.5;
+  let ratioY = 0.5;
+  let offsetX = 0;
+  let offsetY = 0;
+  if (stage) {
+    const rect = stage.getBoundingClientRect();
+    const sw = Math.max(1, stage.scrollWidth);
+    const sh = Math.max(1, stage.scrollHeight);
+    if (anchorEvent && anchorEvent.clientX != null) {
+      offsetX = anchorEvent.clientX - rect.left;
+      offsetY = anchorEvent.clientY - rect.top;
+    } else {
+      offsetX = stage.clientWidth / 2;
+      offsetY = stage.clientHeight / 2;
+    }
+    ratioX = (stage.scrollLeft + offsetX) / sw;
+    ratioY = (stage.scrollTop + offsetY) / sh;
+  }
+  a.zoom = next;
+  renderAnnotation();
+  if (stage) {
+    const sw = Math.max(1, stage.scrollWidth);
+    const sh = Math.max(1, stage.scrollHeight);
+    stage.scrollLeft = Math.max(0, ratioX * sw - offsetX);
+    stage.scrollTop = Math.max(0, ratioY * sh - offsetY);
+  }
+}
+
+function stepAnnotationZoom(delta) {
+  const a = state.annotation;
+  if (!a) return;
+  setAnnotationZoom((Number(a.zoom) || 1) + delta);
+}
+
+function resetAnnotationZoom() {
+  const a = state.annotation;
+  if (!a) return;
+  setAnnotationZoom(1);
+}
+
+function annotationStartPan(e) {
+  const stage = $('#annotationStage');
+  if (!stage) return;
+  e.preventDefault();
+  e.stopPropagation();
+  stage.classList.add('is-panning');
+  state.annotationDrag = {
+    mode: 'pan', stage,
+    startX: e.clientX, startY: e.clientY,
+    scrollLeft: stage.scrollLeft, scrollTop: stage.scrollTop,
+  };
+  annotationBindDragEvents();
+}
+
+function annotationNormPoint(e, rect) {
+  const x = rect.width ? (e.clientX - rect.left) / rect.width : 0;
+  const y = rect.height ? (e.clientY - rect.top) / rect.height : 0;
+  return { x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)) };
+}
+
+function annotationDragRect(drag) {
+  const x0 = Math.max(0, Math.min(drag.start.x, drag.cur.x));
+  const y0 = Math.max(0, Math.min(drag.start.y, drag.cur.y));
+  const x1 = Math.min(1, Math.max(drag.start.x, drag.cur.x));
+  const y1 = Math.min(1, Math.max(drag.start.y, drag.cur.y));
+  return { x0, y0, x1, y1 };
+}
+
+function annotationBindDragEvents() {
+  window.addEventListener('pointermove', annotationDragMove, { passive: false });
+  window.addEventListener('pointerup', annotationDragEnd);
+  window.addEventListener('pointercancel', annotationDragCancel);
+}
+
+function annotationUnbindDragEvents() {
+  window.removeEventListener('pointermove', annotationDragMove);
+  window.removeEventListener('pointerup', annotationDragEnd);
+  window.removeEventListener('pointercancel', annotationDragCancel);
+}
+
+function annotationUpdateTempBox(drag) {
+  const r = annotationDragRect(drag);
+  drag.temp.style.left = `${r.x0 * 100}%`;
+  drag.temp.style.top = `${r.y0 * 100}%`;
+  drag.temp.style.width = `${(r.x1 - r.x0) * 100}%`;
+  drag.temp.style.height = `${(r.y1 - r.y0) * 100}%`;
+  const a = state.annotation;
+  const page = a && a.pages[drag.pageIndex];
+  const sizeEl = drag.temp.querySelector('.annotation-drag-size');
+  if (sizeEl && page) {
+    const w = Math.round((r.x1 - r.x0) * Number(page.width || 0));
+    const h = Math.round((r.y1 - r.y0) * Number(page.height || 0));
+    sizeEl.textContent = `${w} × ${h}`;
+  }
+}
+
+function annotationStartDraw(e) {
+  const a = state.annotation;
+  if (!a) return;
+  if (e.button === 1 || state.annotationSpaceDown) { annotationStartPan(e); return; }
+  if (e.button !== undefined && e.button !== 0) return;
+  if (e.target && e.target.closest && e.target.closest('.annotation-box')) return;
+  const overlay = e.currentTarget;
+  const rect = overlay.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const temp = document.createElement('div');
+  temp.className = 'annotation-box annotation-box-temp';
+  temp.innerHTML = '<span class="annotation-drag-size"></span>';
+  overlay.appendChild(temp);
+  const p = annotationNormPoint(e, rect);
+  state.annotationDrag = {
+    mode: 'draw', overlay, rect, pointerId: e.pointerId,
+    start: p, cur: p, temp, pageIndex: a.pageIndex,
+  };
+  overlay.classList.add('is-drawing');
+  annotationBindDragEvents();
+  annotationUpdateTempBox(state.annotationDrag);
+  e.preventDefault();
+}
+
+function annotationStartBoxDrag(e, qi, fi, handle) {
+  const a = state.annotation;
+  if (!a) return;
+  if (e.button === 1 || state.annotationSpaceDown) { annotationStartPan(e); return; }
+  if (e.button !== undefined && e.button !== 0) return;
+  const q = a.questions[qi];
+  const fr = q && q.fragments && q.fragments[fi];
+  if (!fr) return;
+  a.uiSeq = (a.uiSeq || 0) + 1;
+  a.advanceAfterSave = false;
+  e.stopPropagation();
+  e.preventDefault();
+  a.activeIndex = qi;
+  a.currentNo = String(q.number);
+  a.selected = { qi, fi };
+  // Re-render first so the selected box shows resize handles immediately.
+  renderAnnotation();
+  const overlay = $('#annotationOverlay');
+  if (!overlay) return;
+  const rect = overlay.getBoundingClientRect();
+  const page = a.pages[a.pageIndex];
+  const W = Number(page && page.width) || 0;
+  const H = Number(page && page.height) || 0;
+  if (!W || !H) return;
+  const p = annotationNormPoint(e, rect);
+  state.annotationDrag = {
+    mode: handle === 'move' ? 'move' : 'resize',
+    handle,
+    overlay,
+    rect,
+    pointerId: e.pointerId,
+    start: p,
+    cur: p,
+    startPx: [p.x * W, p.y * H],
+    startBbox: fr.bbox.map(Number),
+    bbox: fr.bbox.map(Number),
+    pageIndex: a.pageIndex,
+    qi,
+    fi,
+    moved: false,
+  };
+  annotationBindDragEvents();
+}
+
+function annotationUpdateBoxElement(el, bbox, W, H) {
+  if (!el || !W || !H) return;
+  const x0 = Math.max(0, Math.min(1, bbox[0] / W));
+  const y0 = Math.max(0, Math.min(1, bbox[1] / H));
+  const x1 = Math.max(0, Math.min(1, bbox[2] / W));
+  const y1 = Math.max(0, Math.min(1, bbox[3] / H));
+  el.style.left = `${x0 * 100}%`;
+  el.style.top = `${y0 * 100}%`;
+  el.style.width = `${(x1 - x0) * 100}%`;
+  el.style.height = `${(y1 - y0) * 100}%`;
+}
+
+function annotationDragMove(e) {
+  const drag = state.annotationDrag;
+  if (!drag) return;
+  if (drag.mode === 'pan') {
+    drag.stage.scrollLeft = drag.scrollLeft - (e.clientX - drag.startX);
+    drag.stage.scrollTop = drag.scrollTop - (e.clientY - drag.startY);
+    e.preventDefault();
+    return;
+  }
+  const a = state.annotation;
+  const page = a && a.pages[drag.pageIndex];
+  const W = Number(page && page.width) || 0;
+  const H = Number(page && page.height) || 0;
+  if (!W || !H) return;
+  drag.cur = annotationNormPoint(e, drag.rect);
+  if (drag.mode === 'draw') {
+    annotationUpdateTempBox(drag);
+    e.preventDefault();
+    return;
+  }
+  const px = drag.cur.x * W;
+  const py = drag.cur.y * H;
+  const dx = px - drag.startPx[0];
+  const dy = py - drag.startPx[1];
+  if (Math.abs(dx) > 0.4 || Math.abs(dy) > 0.4) drag.moved = true;
+  if (drag.mode === 'move') {
+    const b = drag.startBbox;
+    const w = b[2] - b[0];
+    const h = b[3] - b[1];
+    const x1 = Math.max(0, Math.min(W - w, b[0] + dx));
+    const y1 = Math.max(0, Math.min(H - h, b[1] + dy));
+    drag.bbox = [x1, y1, x1 + w, y1 + h];
+  } else {
+    let [x1, y1, x2, y2] = drag.startBbox;
+    const handle = drag.handle || '';
+    const minSize = 4;
+    if (handle.includes('w')) x1 = Math.max(0, Math.min(x2 - minSize, x1 + dx));
+    if (handle.includes('e')) x2 = Math.min(W, Math.max(x1 + minSize, x2 + dx));
+    if (handle.includes('n')) y1 = Math.max(0, Math.min(y2 - minSize, y1 + dy));
+    if (handle.includes('s')) y2 = Math.min(H, Math.max(y1 + minSize, y2 + dy));
+    drag.bbox = [x1, y1, x2, y2];
+  }
+  const q = a.questions[drag.qi];
+  const fr = q && q.fragments && q.fragments[drag.fi];
+  if (!fr) return;
+  fr.bbox = drag.bbox.map(v => Math.round(v));
+  const boxEl = drag.overlay.querySelector(`.annotation-box[data-qi="${drag.qi}"][data-fi="${drag.fi}"]`);
+  annotationUpdateBoxElement(boxEl, fr.bbox, W, H);
+  e.preventDefault();
+}
+
+function annotationFinishDrawDrag(drag) {
+  state.annotationDrag = null;
+  drag.overlay.classList.remove('is-drawing');
+  const r = annotationDragRect(drag);
+  drag.temp.remove();
+  const a = state.annotation;
+  if (!a) return;
+  if (r.x1 - r.x0 < 0.004 || r.y1 - r.y0 < 0.004) return;
+  const page = a.pages[a.pageIndex];
+  if (!page) return;
+  const W = Number(page.width) || 0;
+  const H = Number(page.height) || 0;
+  if (!W || !H) return;
+  const bbox = [
+    Math.max(0, Math.min(W, Math.round(r.x0 * W))),
+    Math.max(0, Math.min(H, Math.round(r.y0 * H))),
+    Math.max(0, Math.min(W, Math.round(r.x1 * W))),
+    Math.max(0, Math.min(H, Math.round(r.y1 * H))),
+  ];
+  if (bbox[2] - bbox[0] < 2 || bbox[3] - bbox[1] < 2) return;
+  let qi = a.activeIndex;
+  if (qi < 0 || !a.questions[qi]) {
+    const no = String(a.currentNo || '').trim() || String(a.questions.length + 1);
+    a.questions.push({ number: no, fragments: [] });
+    qi = a.questions.length - 1;
+    a.activeIndex = qi;
+    a.currentNo = no;
+  }
+  a.questions[qi].fragments.push({ page: Number(page.page), bbox });
+  a.selected = { qi, fi: a.questions[qi].fragments.length - 1 };
+  a.advanceAfterSave = true;
+  renderAnnotation();
+  scheduleAnnotationSave();
+}
+
+function annotationDragEnd(e) {
+  const drag = state.annotationDrag;
+  if (!drag) return;
+  if (drag.mode === 'pan') {
+    annotationUnbindDragEvents();
+    drag.stage.classList.remove('is-panning');
+    state.annotationDrag = null;
+    return;
+  }
+  if (e && e.clientX != null) drag.cur = annotationNormPoint(e, drag.rect);
+  annotationUnbindDragEvents();
+  if (drag.mode === 'draw') {
+    annotationFinishDrawDrag(drag);
+    return;
+  }
+  state.annotationDrag = null;
+  const a = state.annotation;
+  if (a && drag.moved) scheduleAnnotationSave();
+  renderAnnotation();
+}
+
+function annotationDragCancel() {
+  const drag = state.annotationDrag;
+  if (!drag) return;
+  annotationUnbindDragEvents();
+  state.annotationDrag = null;
+  if (drag.mode === 'pan') {
+    drag.stage.classList.remove('is-panning');
+    return;
+  }
+  if (drag.mode === 'draw') {
+    drag.overlay.classList.remove('is-drawing');
+    drag.temp.remove();
+    return;
+  }
+  const a = state.annotation;
+  const q = a && a.questions[drag.qi];
+  const fr = q && q.fragments && q.fragments[drag.fi];
+  if (fr && drag.startBbox) fr.bbox = drag.startBbox.slice();
+  renderAnnotation();
+}
+
+function renderAnnotation() {
+  const a = state.annotation;
+  if (!a) return;
+  const page = a.pages[a.pageIndex] || a.pages[0];
+  if (!page) return;
+  const W = Number(page.width) || 1;
+  const H = Number(page.height) || 1;
+  const qLabel = $('#annotationCurrentNoLabel');
+  if (qLabel) {
+    qLabel.textContent = a.activeIndex >= 0 && a.questions[a.activeIndex]
+      ? String(a.questions[a.activeIndex].number)
+      : String(a.currentNo || '1');
+  }
+  refreshAnnotationMeta(a);
+  const countEl = $('#annotationQuestionCount');
+  const fragTotal = a.questions.reduce((n, q) => n + (q.fragments || []).length, 0);
+  const doneQuestions = a.questions.filter(q => (q.fragments || []).length > 0).length;
+  if (countEl) countEl.textContent = `${doneQuestions} 题 · ${fragTotal} 片`;
+  const list = $('#annotationQuestionList');
+  if (list) {
+    if (!a.questions.length) {
+      list.innerHTML = '<div class="annotation-empty">还没有题目。<br>在右侧页面拖拽框选即可创建当前题号。</div>';
+    } else {
+      list.innerHTML = a.questions.map((q, qi) => {
+        const frags = (q.fragments || []).map((fr, fi) => {
+          const selected = a.selected && a.selected.qi === qi && a.selected.fi === fi;
+          return `<button type="button" class="annotation-frag-item ${selected ? 'active' : ''}" onclick="selectAnnotationFragment(${qi}, ${fi})">第 ${escapeHtml(fr.page)} 页 · 片段 ${fi + 1}</button>`;
+        }).join('');
+        return `<div class="annotation-q-item ${qi === a.activeIndex ? 'active' : ''}">
+          <div class="annotation-q-head" onclick="selectAnnotationQuestion(${qi})">
+            <span class="annotation-q-no">Q${escapeHtml(q.number)}</span>
+            <span class="annotation-q-meta">${(q.fragments || []).length} 片</span>
+            <button type="button" class="annotation-q-del" onclick="event.stopPropagation();deleteAnnotationQuestion(${qi})" title="删除题目">×</button>
+          </div>
+          <div class="annotation-q-frags">${frags || '<span class="annotation-q-empty">尚无片段，在页面上框选</span>'}</div>
+        </div>`;
+      }).join('');
+    }
+  }
+  const prevBtn = $('#annotationPrevPageBtn');
+  const nextBtn = $('#annotationNextPageBtn');
+  if (prevBtn) prevBtn.disabled = a.pageIndex <= 0;
+  if (nextBtn) nextBtn.disabled = a.pageIndex >= a.pages.length - 1;
+  const delFragBtn = $('#annotationDeleteFragBtn');
+  if (delFragBtn) delFragBtn.disabled = !a.selected;
+  const pageMeta = $('#annotationPageMeta');
+  if (pageMeta) pageMeta.textContent = `第 ${page.page} 页 · ${a.pageIndex + 1} / ${a.pages.length} · ${page.width}×${page.height}`;
+  const canvas = $('#annotationCanvas');
+  if (!canvas) return;
+  const boxes = [];
+  a.questions.forEach((q, qi) => {
+    (q.fragments || []).forEach((fr, fi) => {
+      if (Number(fr.page) !== Number(page.page)) return;
+      const b = fr.bbox || [];
+      if (b.length !== 4) return;
+      const x0 = Math.max(0, Math.min(1, Number(b[0]) / W));
+      const y0 = Math.max(0, Math.min(1, Number(b[1]) / H));
+      const x1 = Math.max(0, Math.min(1, Number(b[2]) / W));
+      const y1 = Math.max(0, Math.min(1, Number(b[3]) / H));
+      if (x1 <= x0 || y1 <= y0) return;
+      const active = qi === a.activeIndex;
+      const selected = a.selected && a.selected.qi === qi && a.selected.fi === fi;
+      const handles = selected
+        ? ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'].map(h =>
+            `<span class="annotation-resize-handle handle-${h}" onpointerdown="event.stopPropagation();annotationStartBoxDrag(event, ${qi}, ${fi}, '${h}')"></span>`
+          ).join('')
+        : '';
+      boxes.push(`<div class="annotation-box ${active ? 'active' : ''} ${selected ? 'selected' : ''}" data-qi="${qi}" data-fi="${fi}" style="left:${x0 * 100}%;top:${y0 * 100}%;width:${(x1 - x0) * 100}%;height:${(y1 - y0) * 100}%" onpointerdown="annotationStartBoxDrag(event, ${qi}, ${fi}, 'move')" title="Q${escapeHtml(q.number)} · 第 ${escapeHtml(fr.page)} 页">
+        <span class="annotation-box-label">Q${escapeHtml(q.number)}</span>${handles}
+      </div>`);
+    });
+  });
+  const stage = $('#annotationStage');
+  const availW = Math.max(240, ((stage && stage.clientWidth) || 900) - 40);
+  const availH = Math.max(220, ((stage && stage.clientHeight) || 620) - 38);
+  const aspect = W / H;
+  const fitW = Math.max(120, Math.min(availW, availH * aspect));
+  const renderW = Math.max(80, Math.round(fitW * (Number(a.zoom) || 1)));
+  const renderH = Math.max(80, Math.round(renderW / aspect));
+  const zoomLabel = $('#annotationZoomLabel');
+  if (zoomLabel) zoomLabel.textContent = `${Math.round((Number(a.zoom) || 1) * 100)}%`;
+  canvas.innerHTML = `<div class="annotation-overlay-wrap" style="width:${renderW}px;height:${renderH}px">
+    <img id="annotationPageImg" src="${escapeHtml(page.preview_url)}" alt="第 ${escapeHtml(page.page)} 页" draggable="false" />
+    <div id="annotationOverlay" class="annotation-overlay ${state.annotationSpaceDown ? 'is-pan' : ''}">${boxes.join('')}</div>
+  </div>`;
+  const overlay = $('#annotationOverlay');
+  if (overlay) {
+    overlay.addEventListener('pointerdown', annotationStartDraw);
+  }
+}
+
+function triggerAnnotationImport() {
+  const input = $('#annotationImportFile');
+  if (input) input.click();
+}
+
+async function handleAnnotationImportFile(input) {
+  const a = state.annotation;
+  const file = input && input.files && input.files[0];
+  if (input) input.value = '';
+  if (!a || !file) return;
+  if (a.dirty && !window.confirm('导入标注文件会覆盖当前未保存的修改，继续吗？')) return;
+  const fd = new FormData();
+  fd.append('file', file, file.name);
+  try {
+    toast('正在导入标注文件…');
+    const ref = await api(`/api/tasks/${a.taskId}/annotation/import`, { method: 'POST', body: fd });
+    applyAnnotationReference(ref);
+    await loadTasks();
+    toast(`标注已导入：${ref.question_count || 0} 题 / ${ref.fragment_count || 0} 片${ref.import_note ? ` · ${ref.import_note}` : ''}`);
+  } catch (e) {
+    toast(`导入失败：${e.message}`, true);
+  }
+}
+
+function annotationPayloadQuestions(a) {
+  return (a.questions || [])
+    .map(q => ({
+      number: String(q.number || '').trim(),
+      fragments: (q.fragments || []).map(fr => ({ page: Number(fr.page), bbox: fr.bbox.map(Number) })),
+    }))
+    .filter(q => q.fragments.length);
+}
+
+function refreshAnnotationMeta(a = state.annotation) {
+  if (!a) return;
+  const badge = $('#annotationStatusBadge');
+  const saved = !!(a.reference && a.reference.available && (a.reference.question_count || 0) > 0);
+  if (badge) {
+    const syncing = !!(a.saving || a.saveTimer);
+    let text;
+    if (saved) text = syncing ? '已标注 · 同步中…' : '已标注';
+    else text = syncing ? '同步中…' : '未标注';
+    badge.textContent = text;
+    badge.className = `annotation-status-badge ${saved ? 'is-done' : 'is-none'}`;
+  }
+  const srcMeta = $('#annotationSourceMeta');
+  if (srcMeta) {
+    srcMeta.textContent = a.reference
+      ? `来源：${a.reference.source_name || a.reference.source || '标注'}${a.reference.updated_at ? ` · ${fmtTime(a.reference.updated_at)}` : ''}`
+      : '尚未标注';
+  }
+}
+
+function scheduleAnnotationSave(delay = 220) {
+  const a = state.annotation;
+  if (!a) return;
+  a.rev = (a.rev || 0) + 1;
+  a.dirty = true;
+  if (a.saveTimer) clearTimeout(a.saveTimer);
+  a.saveTimer = setTimeout(() => {
+    a.saveTimer = null;
+    runAnnotationSave(a, true);
+  }, delay);
+  refreshAnnotationMeta(a);
+}
+
+function saveAnnotation(silent = false) {
+  const a = state.annotation;
+  if (!a) return Promise.resolve();
+  if (!silent) a.advanceAfterSave = true;
+  return runAnnotationSave(a, silent);
+}
+
+function runAnnotationSave(a, silent = true) {
+  if (!a) return Promise.resolve();
+  if (a.saveTimer) { clearTimeout(a.saveTimer); a.saveTimer = null; }
+  if (a.saving) {
+    return a.savingPromise || Promise.resolve();
+  }
+  const questions = annotationPayloadQuestions(a);
+  const hadSaved = !!(a.reference && a.reference.available);
+  if (!questions.length && !hadSaved) {
+    a.dirty = false;
+    refreshAnnotationMeta(a);
+    return Promise.resolve();
+  }
+  const revAtStart = a.rev || 0;
+  const uiSeqAtStart = a.uiSeq || 0;
+  const taskId = a.taskId;
+  a.saving = true;
+  a.dirty = true;
+  refreshAnnotationMeta(a);
+  a.savingPromise = (async () => {
+    try {
+      let ref = null;
+      if (questions.length) {
+        ref = await api(`/api/tasks/${taskId}/annotation`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ questions }),
+        });
+      } else {
+        await api(`/api/tasks/${taskId}/annotation`, { method: 'DELETE' });
+      }
+      if (state.annotation === a) {
+        a.reference = ref && ref.available ? ref : null;
+        if ((a.rev || 0) === revAtStart) {
+          a.dirty = false;
+          if (a.advanceAfterSave) {
+            a.advanceAfterSave = false;
+            if ((a.uiSeq || 0) === uiSeqAtStart) {
+              // 新框同步完成后，默认落到末尾的空题，直接开始下一题。
+              ensureAnnotationNewQuestion(a);
+            } else {
+              refreshAnnotationMeta(a);
+            }
+          } else {
+            refreshAnnotationMeta(a);
+          }
+        } else {
+          refreshAnnotationMeta(a);
+        }
+        if (!silent) {
+          if (ref && ref.available) toast(`标注已同步：${ref.question_count || 0} 题 / ${ref.fragment_count || 0} 片`);
+          else toast('标注已清空并同步');
+        }
+      }
+      await loadTasks();
+    } catch (e) {
+      if (state.annotation === a) {
+        a.dirty = true;
+        refreshAnnotationMeta(a);
+        toast(`自动同步失败：${e.message}`, true);
+      }
+    } finally {
+      a.saving = false;
+      a.savingPromise = null;
+      if (state.annotation === a) refreshAnnotationMeta(a);
+      const needMore = (a.rev || 0) !== revAtStart || a.saveAgain;
+      a.saveAgain = false;
+      if (needMore) {
+        if (a.saveTimer) clearTimeout(a.saveTimer);
+        a.saveTimer = setTimeout(() => {
+          a.saveTimer = null;
+          runAnnotationSave(a, true);
+        }, 60);
+      }
+    }
+  })();
+  return a.savingPromise;
 }
 
 /* ---------- one-click strict evaluation (+ optional LLM judge) ---------- */
@@ -1791,7 +2840,7 @@ function evalComparePane(runId, q, side) {
     return `<figure class="eval-compare-pane"><figcaption>${tag}${label}</figcaption><div class="eval-compare-placeholder">我们的结果中缺少该题</div></figure>`;
   }
   const orderParam = q.order_idx != null ? `&order_idx=${Number(q.order_idx)}` : '';
-  const url = `/api/runs/${runId}/compare?question_no=${encodeURIComponent(q.question_no)}&occurrence=${occ}&side=${side}${orderParam}&v=20261225c`;
+  const url = `/api/runs/${runId}/compare?question_no=${encodeURIComponent(q.question_no)}&occurrence=${occ}&side=${side}${orderParam}&v=20261226a`;
   return `<figure class="eval-compare-pane">
     <figcaption>${tag}${label}</figcaption>
     <div class="eval-compare-body" data-src="${url}">
@@ -1958,7 +3007,7 @@ async function openEvaluateModal(mode) {
   const strategyBox = $('#evalStrategyBox');
   if (mode === 'collection') {
     const c = state.currentCollection;
-    if (!c) { toast('请先进入任务集合', true); return; }
+    if (!c) { toast('请先进入评测集', true); return; }
     const selected = selectedTasks();
     if (!selected.length) { toast('请先勾选任务', true); return; }
     const taskIds = selected.map(t => t.id);
@@ -2286,6 +3335,22 @@ function uploadTimestampName(date = new Date()) {
   return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}_${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
 }
 
+function uploadFileStem(filename) {
+  const s = String(filename || '').trim();
+  return s.replace(/\.[^.\\/]+$/, '');
+}
+
+function defaultUploadTaskName(files = state.uploadFiles) {
+  const first = (files || [])[0];
+  return first ? uploadFileStem(first.name) : '';
+}
+
+function syncUploadNameFromFiles() {
+  if (!state.uploadNameAuto) return;
+  const input = $('#uploadName');
+  if (input) input.value = defaultUploadTaskName(state.uploadFiles || []);
+}
+
 async function pickUploadFiles() {
   if (typeof window.showOpenFilePicker !== 'function') {
     $('#uploadFiles').click();
@@ -2307,14 +3372,15 @@ async function pickUploadFiles() {
 
 function openUpload() {
   state.uploadFiles = [];
+  state.uploadNameAuto = true;
   openModal('#uploadModal');
   $('#uploadForm').reset();
-  $('#uploadName').value = uploadTimestampName();
+  $('#uploadName').value = '';
   $('#uploadFilePreview').innerHTML = '';
   $('#uploadStatus').textContent = '';
   const hint = $('#uploadCollectionHint');
   if (hint) hint.textContent = state.currentCollection
-    ? `上传目标集合：${state.currentCollection.name}` : '未选择任务集合';
+    ? `上传目标评测集：${state.currentCollection.name}` : '未选择评测集';
   renderUploadPreview();
   $('#uploadName').focus();
 }
@@ -2323,6 +3389,7 @@ function closeUpload() {
 }
 function renderUploadPreview() {
   const files = state.uploadFiles || [];
+  syncUploadNameFromFiles();
   $('#uploadFilePreview').innerHTML = files.map((f, i) => `
     <div class="uf-item">${i + 1}. ${escapeHtml(f.name)}（${fmtBytes(f.size)}）</div>`).join('');
   const hint = $('#uploadPickHint');
@@ -2336,11 +3403,12 @@ async function handleUploadSubmit(ev) {
   const name = $('#uploadName').value.trim();
   const desc = $('#uploadDesc').value.trim();
   const files = state.uploadFiles.length ? state.uploadFiles : Array.from($('#uploadFiles').files || []);
-  if (!name) { toast('请填写任务名称', true); return; }
+  const finalName = name || defaultUploadTaskName(files);
+  if (!finalName) { toast('请填写任务名称或选择文件', true); return; }
   if (!files.length) { toast('请选择试卷文件', true); return; }
-  if (!state.currentCollection) { toast('请先进入一个任务集合', true); return; }
+  if (!state.currentCollection) { toast('请先进入一个评测集', true); return; }
   const fd = new FormData();
-  fd.append('name', name);
+  fd.append('name', finalName);
   fd.append('description', desc);
   fd.append('collection_id', String(state.currentCollection.id));
   for (const f of files) fd.append('files', f, f.name);
@@ -2375,7 +3443,7 @@ function openBatchUpload() {
   $('#batchStatus').textContent = '';
   const hint = $('#batchCollectionHint');
   if (hint) hint.textContent = state.currentCollection
-    ? `上传目标集合：${state.currentCollection.name}` : '未选择任务集合';
+    ? `上传目标评测集：${state.currentCollection.name}` : '未选择评测集';
   renderBatchPreview();
 }
 function closeBatchUpload() {
@@ -2428,7 +3496,7 @@ async function handleBatchSubmit(ev) {
   if (!files.length) { toast('请选择至少一个 PDF 文件', true); return; }
   const err = batchSelectionError(files);
   if (err) { toast(err, true); return; }
-  if (!state.currentCollection) { toast('请先进入一个任务集合', true); return; }
+  if (!state.currentCollection) { toast('请先进入一个评测集', true); return; }
   const fd = new FormData();
   fd.append('collection_id', String(state.currentCollection.id));
   for (const f of files) fd.append('files', f, f.name);
@@ -2488,15 +3556,15 @@ function askDeleteCollection(collectionId) {
   const c = state.collections.find(x => x.id === collectionId);
   if (!c) return;
   if (c.task_count > 0) {
-    toast(`集合内仍有 ${c.task_count} 个任务，请先清空后再删除集合`, true);
+    toast(`评测集内仍有 ${c.task_count} 个任务，请先清空后再删除评测集`, true);
     return;
   }
   state.pendingConfirmAction = 'delete-collection';
   state.pendingDeleteCollectionId = collectionId;
   state.pendingDeleteTaskId = null;
   state.pendingDeleteTaskIds = [];
-  $('#confirmTitle').textContent = '确认删除任务集合';
-  $('#confirmMessage').textContent = `确定删除空的任务集合「${c.name}」吗？删除后不可恢复。`;
+  $('#confirmTitle').textContent = '确认删除评测集';
+  $('#confirmMessage').textContent = `确定删除空的评测集「${c.name}」吗？删除后不可恢复。`;
   resetConfirmButton('确认删除', 'btn btn-danger');
   openModal('#confirmModal');
 }
@@ -2569,7 +3637,7 @@ async function confirmDeleteTask() {
       state.pendingConfirmAction = null;
       closeModal('#confirmModal');
       await loadCollections();
-      toast('任务集合已删除');
+      toast('评测集已删除');
       return;
     }
     await api(`/api/tasks/${taskId}`, { method: 'DELETE' });
@@ -2865,10 +3933,12 @@ document.addEventListener('DOMContentLoaded', () => {
   modalCloseOnBackdrop('#confirmModal');
   modalCloseOnBackdrop('#pricingModal');
   modalCloseOnBackdrop('#collectionModal');
+  modalCloseOnBackdrop('#batchAnnotateModal');
 
   $('#collectionForm').addEventListener('submit', handleCollectionSubmit);
 
   $('#uploadForm').addEventListener('submit', handleUploadSubmit);
+  $('#uploadName').addEventListener('input', () => { state.uploadNameAuto = false; });
   $('#uploadPickBtn').addEventListener('click', pickUploadFiles);
   $('#uploadFiles').addEventListener('change', () => {
     state.uploadFiles = Array.from($('#uploadFiles').files || []);
@@ -2891,11 +3961,50 @@ document.addEventListener('DOMContentLoaded', () => {
     renderBatchPreview();
   });
 
+  const annStage = $('#annotationStage');
+  if (annStage) {
+    annStage.addEventListener('wheel', (e) => {
+      if (!state.annotation) return;
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        setAnnotationZoom((Number(state.annotation.zoom) || 1) * (e.deltaY < 0 ? 1.15 : 1 / 1.15), e);
+      }
+    }, { passive: false });
+  }
+
   $('#runParseBtn').addEventListener('click', startParse);
   $('#confirmOkBtn').addEventListener('click', handleConfirmAction);
   $('#showAllBoxes').onchange = (e) => { state.showAllBoxes = e.target.checked; renderViewer(); };
 
   document.addEventListener('keydown', (e) => {
+    if (state.annotation) {
+      const typing = /^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement && document.activeElement.tagName) || '');
+      const key = String(e.key || '').toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && key === 's') {
+        e.preventDefault();
+        saveAnnotation();
+        return;
+      }
+      if (e.key === 'Escape') { e.preventDefault(); closeAnnotation(); return; }
+      if ((e.ctrlKey || e.metaKey) && e.code === 'Space') {
+        e.preventDefault();
+        nextAnnotationBlockSameQuestion();
+        return;
+      }
+      if (!typing && e.key === ' ') {
+        e.preventDefault();
+        nextAnnotationQuestion();
+        return;
+      }
+      if (!typing && (e.key === 'Delete' || e.key === 'Backspace') && state.annotation.selected) {
+        e.preventDefault(); deleteSelectedAnnotationFragment(); return;
+      }
+      if (!typing && (e.key === '+' || e.key === '=')) { e.preventDefault(); stepAnnotationZoom(0.25); return; }
+      if (!typing && e.key === '-') { e.preventDefault(); stepAnnotationZoom(-0.25); return; }
+      if (!typing && e.key === '0') { e.preventDefault(); resetAnnotationZoom(); return; }
+      if (!typing && e.key === 'ArrowLeft') { e.preventDefault(); stepAnnotationPage(-1); return; }
+      if (!typing && e.key === 'ArrowRight') { e.preventDefault(); stepAnnotationPage(1); return; }
+    }
     if (state.pageGallery) {
       if (e.key === 'Escape') { e.preventDefault(); closePageGallery(); return; }
       if (e.key === 'ArrowLeft') { e.preventDefault(); stepPageGallery(-1); return; }

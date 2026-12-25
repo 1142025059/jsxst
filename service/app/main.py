@@ -90,6 +90,10 @@ class RunEvalBody(BaseModel):
     llm: bool = False
 
 
+class AnnotationBody(BaseModel):
+    questions: list[dict[str, Any]]
+
+
 class CollectionEvalBody(BaseModel):
     llm: bool = False
     task_ids: list[int] | None = None
@@ -157,6 +161,31 @@ async def strategies():
     return out
 
 
+@app.get("/api/parse-preferences")
+async def parse_preferences():
+    """Last-used parsing hyperparameters (latest run per strategy + latest strategy)."""
+    from .db import db, loads
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT r.strategy, r.config_json
+               FROM parsing_runs r
+               WHERE r.id = (SELECT MAX(r2.id) FROM parsing_runs r2 WHERE r2.strategy = r.strategy)
+               ORDER BY r.id DESC"""
+        ).fetchall()
+    configs: dict[str, dict] = {}
+    latest_strategy = None
+    for row in rows:
+        sid = str(row["strategy"] or "")
+        if not sid:
+            continue
+        if latest_strategy is None:
+            latest_strategy = sid
+        cfg = loads(row["config_json"], {}) or {}
+        if isinstance(cfg, dict):
+            configs[sid] = cfg
+    return {"strategy": latest_strategy, "configs": configs}
+
+
 @app.get("/api/pricing")
 async def pricing():
     return {"rows": PRICING_ROWS}
@@ -194,17 +223,17 @@ async def _read_upload_payload(files: list[UploadFile], *, pdf_only: bool = Fals
 
 @app.post("/api/tasks")
 async def create_task(
-    name: str = Form(...),
+    name: str = Form(""),
     description: str = Form(""),
     collection_id: int | None = Form(None),
     files: list[UploadFile] = File(...),
 ):
-    name = name.strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="任务名称不能为空")
+    name = (name or "").strip()
     if not files:
         raise HTTPException(status_code=400, detail="请至少上传一个图片或 PDF 文件")
     payload = await _read_upload_payload(files)
+    if not name:
+        name = Path(payload[0][0]).stem.strip() or "未命名任务"
     try:
         return await get_repository().create_task(name, description.strip(), collection_id, payload)
     except NotFoundError:
@@ -300,7 +329,58 @@ async def get_run(run_id: int):
 async def get_task_reference_api(task_id: int):
     from .references import get_task_reference
     ref = await asyncio.to_thread(get_task_reference, task_id)
-    return ref or {"available": False, "task_id": task_id, "message": "该任务没有匹配的标准标注（仅 Task1–Task99 已录入）"}
+    return ref or {"available": False, "task_id": task_id, "message": "该任务尚未标注"}
+
+
+@app.get("/api/tasks/{task_id}/annotation")
+async def get_task_annotation_api(task_id: int):
+    from .references import get_task_reference
+    ref = await asyncio.to_thread(get_task_reference, task_id)
+    return ref or {"available": False, "task_id": task_id, "message": "该任务尚未标注"}
+
+
+@app.put("/api/tasks/{task_id}/annotation")
+async def save_task_annotation_api(task_id: int, body: AnnotationBody):
+    from .references import save_task_annotation
+    try:
+        return await asyncio.to_thread(save_task_annotation, task_id, body.questions, "manual", "手动框选")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/tasks/{task_id}/annotation")
+async def delete_task_annotation_api(task_id: int):
+    from .references import delete_task_annotation
+    return await asyncio.to_thread(delete_task_annotation, task_id)
+
+
+@app.post("/api/tasks/{task_id}/annotation/import")
+async def import_task_annotation_api(task_id: int, file: UploadFile = File(...)):
+    from .references import import_task_annotation
+    filename = file.filename or "annotation.json"
+    if not filename.lower().endswith(".json"):
+        raise HTTPException(status_code=400, detail="标注文件必须是 .json 文件")
+    raw = await file.read()
+    try:
+        return await asyncio.to_thread(import_task_annotation, task_id, raw, filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/collections/{collection_id}/annotations/batch-import")
+async def batch_import_collection_annotations_api(collection_id: int, files: list[UploadFile] = File(...)):
+    from .references import batch_import_annotations
+    if not files:
+        raise HTTPException(status_code=400, detail="请选择标注文件夹或标注 JSON 文件")
+    payload: list[tuple[str, bytes]] = []
+    for f in files:
+        name = f.filename or ""
+        raw = await f.read()
+        payload.append((name, raw))
+    try:
+        return await asyncio.to_thread(batch_import_annotations, collection_id, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/api/tasks/{task_id}/reference/crop")

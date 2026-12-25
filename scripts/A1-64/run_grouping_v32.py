@@ -38,6 +38,11 @@ MAX_TOKENS = 65536
 MAX_ATTEMPTS = 2
 TASKS = {int(k): v for k, v in json.loads((PROJ / "data/A1-36/tasks.json").read_text(encoding="utf8")).items()}
 PAD = (4, 3, 5, 4)
+# Service workflow enables this: retry grouping only when a *substantial* block
+# (real text line or large figure) is omitted from every question/ignored list.
+# Small residual fragments are recovered deterministically later, avoiding an
+# extra paid call for every tiny brace/superscript omission.
+SIGNIFICANT_MISSING_RETRY = False
 
 
 def sha256_file(p):
@@ -190,6 +195,40 @@ def parse_grouping(content_text, block_ids):
         return None, errors[:12], None
     missing = [x for x in block_ids if x not in seen]
     return dict(questions=parsed, ignored_blocks=list(ign), missing_blocks=missing), [], missing
+
+
+def _font_by_page(blocks):
+    """Fallback median text-line height for significance checks (no image I/O)."""
+    hs = {}
+    for b in blocks:
+        if b.get("kind") != "text":
+            continue
+        h = float(b.get("y1", 0)) - float(b.get("y0", 0))
+        if h > 0:
+            hs.setdefault(b.get("page"), []).append(h)
+    out = {}
+    for page, vals in hs.items():
+        vals.sort()
+        out[page] = vals[len(vals) // 2]
+    return out
+
+
+def _is_significant_missing(block, font):
+    """A missing candidate is worth a grouping retry only if it carries content.
+
+    Pure answer brackets like ``( )`` and tiny residual figure pieces can be
+    recovered deterministically (envelope rescue) or are harmless at业务口径; a
+    real text line or a large diagram/figure missing from every question is a
+    likely recall defect.
+    """
+    if not isinstance(block, dict):
+        return False
+    if block.get("kind") == "text":
+        txt = re.sub(r"[\s()（）\[\]【】.。,，、:：;；?？!！\-—_]+", "", str(block.get("text") or ""))
+        return len(txt) >= 2
+    w = float(block.get("x1", 0)) - float(block.get("x0", 0))
+    h = float(block.get("y1", 0)) - float(block.get("y0", 0))
+    return bool(font) and (w > 10.0 * font or h > 3.0 * font)
 
 
 _OPT_BLANK_RE = re.compile(r"[（(]\s*[）)]")
@@ -465,11 +504,14 @@ def main(argv=None):
     for ti, images in TASKS.items():
         blocks = json.loads((CANDS / f"t{ti}/blocks.json").read_text(encoding="utf8"))["blocks"]
         block_ids = {b["id"] for b in blocks}
+        by_block = {b["id"]: b for b in blocks}
+        font_by_page = _font_by_page(blocks)
         annotated = [CANDS / f"t{ti}/page{pi}_annot.jpg" for pi in range(1, len(images) + 1)]
         base_prompt = build_prompt(ti, blocks, images)
         t0 = time.perf_counter()
         attempts, grouping, err_final = [], None, None
         group_repairs = []
+        fallback = None
         prompt_used = base_prompt
         api_s = 0.0
         usage_total = {}
@@ -495,10 +537,16 @@ def main(argv=None):
                 continue
             parsed, errs, missing = parse_grouping(text, block_ids)
             repairs = []
+            sig_missing = []
             if not errs and parsed is not None:
                 parsed, repairs = repair_grouping(parsed, blocks)
+                sig_missing = [mid for mid in (missing or [])
+                               if _is_significant_missing(
+                                   by_block.get(mid),
+                                   font_by_page.get((by_block.get(mid) or {}).get("page"), 0))]
             entry["validation_errors"] = errs
             entry["missing_blocks"] = missing
+            entry["significant_missing_blocks"] = sig_missing
             entry["group_repairs"] = repairs
             save_new(raw_dir / f"t{ti}-attempt{k}.json", entry)
             attempts.append(dict(attempt=k, status=res.get("status"), error=None,
@@ -506,17 +554,35 @@ def main(argv=None):
                                  seconds=res.get("seconds"), usage=usage,
                                  validation=(len(errs) == 0), validation_errors=errs,
                                  missing_blocks=len(missing or []),
+                                 significant_missing_blocks=len(sig_missing),
                                  group_repairs=len(repairs),
                                  grouping_questions=len(parsed["questions"]) if parsed else 0))
             if not errs and parsed is not None:
-                grouping, err_final = parsed, None
-                group_repairs = repairs
-                break
+                # Keep the latest valid result as a fallback so a failed repair
+                # retry never discards an otherwise usable grouping.
+                fallback = (parsed, repairs)
+                should_retry_missing = bool(SIGNIFICANT_MISSING_RETRY and sig_missing
+                                            and k < MAX_ATTEMPTS)
+                if not should_retry_missing:
+                    grouping, err_final = parsed, None
+                    group_repairs = repairs
+                    break
+                miss_txt = "、".join((missing or [])[:12])
+                prompt_used = base_prompt + (
+                    f"\n\n上一次输出遗漏了候选块：{miss_txt}。每个候选块必须归入某个题目的 block_ids 或 ignored_blocks，"
+                    "不能遗漏；请重新只输出符合 JSON Schema 的完整分组结果，覆盖全部候选 ID 且不重复。")
+                time.sleep(1.0)
+                continue
             err_final = "; ".join(errs[:8]) if errs else "validation failed"
             if k < MAX_ATTEMPTS:
                 prompt_used = base_prompt + ("\n\n上一次输出未通过校验：" + "；".join(errs[:8]) +
                                              "。请重新只输出符合 JSON Schema 的完整分组结果，覆盖全部候选 ID 且不重复。")
                 time.sleep(1.0)
+        if grouping is None and fallback is not None:
+            # Retry for missing blocks failed schema validation / API; keep the
+            # valid previous grouping (recall-safe: clean + envelope rescue run).
+            grouping, group_repairs = fallback
+            err_final = None
         if grouping is None:
             qs = []
         else:

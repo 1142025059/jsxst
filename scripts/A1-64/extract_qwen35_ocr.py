@@ -1,5 +1,5 @@
 """A1-57: parallel qwen3.5-ocr line extraction for electronic_v6 (10 Task / 30 pages)."""
-import json, re, sys, time
+import json, re, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from PIL import Image
@@ -24,6 +24,11 @@ SPLIT_MIN_INK_RATIO = 0.025
 SPLIT_MIN_GAP_PX = 8
 SPLIT_CENTRAL_LO = 0.32
 SPLIT_CENTRAL_HI = 0.68
+SPLIT_COL_MARGIN = 0.15
+SPLIT_COL_MIN_GAP_PX = 10
+SPLIT_COL_MAX_CUTS = 2
+SPLIT_COL_MIN_WIDTH_RATIO = 0.18
+SPLIT_MAX_CHUNKS = 6
 
 
 RETRY_PROMPT = (PROMPT + " 注意：每个文字行只输出一次，禁止重复输出同一行；"
@@ -74,8 +79,21 @@ def parse_loc(content, w, h):
     return _dedupe_lines(lines)
 
 
+_OCR_SEM = None
+_OCR_SEM_LOCK = threading.Lock()
+
+
+def _ocr_semaphore():
+    global _OCR_SEM
+    with _OCR_SEM_LOCK:
+        if _OCR_SEM is None:
+            _OCR_SEM = threading.BoundedSemaphore(max(2, WORKERS * 2))
+    return _OCR_SEM
+
+
 def _ocr_image(p, w, h, prompt):
-    r = chat_images("qwen3.5-ocr", [p], prompt, max_tokens=MAX_TOKENS)
+    with _ocr_semaphore():
+        r = chat_images("qwen3.5-ocr", [p], prompt, max_tokens=MAX_TOKENS)
     content = extract_chat_text(r)
     data = r.get("data")
     if not isinstance(data, dict):
@@ -85,6 +103,19 @@ def _ocr_image(p, w, h, prompt):
     finish = (data.get("choices") or [{}])[0].get("finish_reason")
     lines = parse_loc(content, w, h)
     return lines, r, content, finish, data
+
+
+def _blank_runs(mask):
+    runs, start = [], None
+    for i, is_blank in enumerate(mask):
+        if is_blank and start is None:
+            start = i
+        elif not is_blank and start is not None:
+            runs.append((start, i - 1))
+            start = None
+    if start is not None:
+        runs.append((start, len(mask) - 1))
+    return runs
 
 
 def _find_split_y(p):
@@ -98,6 +129,12 @@ def _find_split_y(p):
         a = np.asarray(Image.open(p).convert("L"))
     except Exception:
         return None
+    return _find_horizontal_split_y(a)
+
+
+def _find_horizontal_split_y(a):
+    """Full-page horizontal blank-band y near page middle (legacy fallback)."""
+    import numpy as np
     h, w = a.shape[:2]
     if h < 1000 or w < 400:
         return None
@@ -106,20 +143,122 @@ def _find_split_y(p):
     blank = (a < 180).sum(axis=1) == 0
     lo, hi = int(h * SPLIT_CENTRAL_LO), int(h * SPLIT_CENTRAL_HI)
     runs = []
-    start = None
-    for y in range(lo, hi):
-        if blank[y] and start is None:
-            start = y
-        elif not blank[y] and start is not None:
-            runs.append((start, y - 1))
-            start = None
-    if start is not None:
-        runs.append((start, hi - 1))
-    cand = [r for r in runs if r[1] - r[0] + 1 >= SPLIT_MIN_GAP_PX]
+    for s, e in _blank_runs(blank):
+        cs, ce = max(s, lo), min(e, hi)
+        if ce >= cs and ce - cs + 1 >= SPLIT_MIN_GAP_PX:
+            runs.append((cs, ce))
+    if not runs:
+        return None
+    best = min(runs, key=lambda r: abs((r[0] + r[1]) / 2 - h / 2))
+    return int(round((best[0] + best[1]) / 2))
+
+
+def _find_column_bounds(a):
+    """Detect 2-3 clean full-height vertical columns by near-blank gutters.
+
+    Returns column x-bounds ``[0, cut1, ..., w]`` or ``None``. A gutter must
+    be nearly ink-free over the full page height, so no glyph/figure crosses it.
+    """
+    import numpy as np
+    h, w = a.shape[:2]
+    if h < 800 or w < 800:
+        return None
+    ink = a < 180
+    total_ink = int(ink.sum())
+    if total_ink <= 0:
+        return None
+    col_ink = ink.sum(axis=0)
+    # Tolerate a few stray scan-noise pixels inside a gutter, but never a stroke.
+    tol = max(1, int(round(h * 0.0005)))
+    near_blank = col_ink <= tol
+    min_gap = max(SPLIT_COL_MIN_GAP_PX, int(round(w * 0.005)))
+    lo, hi = int(w * SPLIT_COL_MARGIN), int(w * (1 - SPLIT_COL_MARGIN))
+    cand = []
+    for s, e in _blank_runs(near_blank):
+        cs, ce = max(s, lo), min(e, hi)
+        if ce - cs + 1 < min_gap:
+            continue
+        c = (cs + ce) / 2.0
+        left_ink = int(ink[:, :int(c)].sum())
+        right_ink = total_ink - left_ink
+        # A real gutter separates substantial content on both sides.
+        if left_ink < total_ink * 0.1 or right_ink < total_ink * 0.1:
+            continue
+        cand.append((ce - cs + 1, c))
     if not cand:
         return None
-    best = min(cand, key=lambda r: abs((r[0] + r[1]) / 2 - h / 2))
-    return int(round((best[0] + best[1]) / 2))
+    cand.sort(reverse=True)
+    cuts = []
+    for _width, c in cand:
+        if any(abs(c - x) < w * SPLIT_COL_MIN_WIDTH_RATIO for x in cuts):
+            continue
+        cuts.append(c)
+        if len(cuts) >= SPLIT_COL_MAX_CUTS:
+            break
+    if not cuts:
+        return None
+    cuts.sort()
+    bounds = [0] + [int(round(c)) for c in cuts] + [w]
+    for xa, xb in zip(bounds, bounds[1:]):
+        if xb - xa < w * SPLIT_COL_MIN_WIDTH_RATIO:
+            return None
+        if int(ink[:, xa:xb].sum()) < max(50, total_ink * 0.02):
+            return None
+    return bounds if len(bounds) >= 3 else None
+
+
+def _find_strip_split_y(ink, xa, xb):
+    """Horizontal blank band inside one column strip, or None."""
+    import numpy as np
+    h, w = ink.shape
+    sub = ink[:, xa:xb]
+    tot = int(sub.sum())
+    if tot <= 0:
+        return None
+    row_blank = sub.sum(axis=1) == 0
+    lo, hi = int(h * 0.25), int(h * 0.75)
+    runs = []
+    for s, e in _blank_runs(row_blank):
+        cs, ce = max(s, lo), min(e, hi)
+        if ce >= cs and ce - cs + 1 >= SPLIT_MIN_GAP_PX:
+            runs.append((cs, ce))
+    if not runs:
+        return None
+    ys, _xs = np.where(sub)
+    target = float(ys.mean()) if len(ys) else h / 2.0
+    target = max(h * 0.3, min(h * 0.7, target))
+    best = min(runs, key=lambda r: abs((r[0] + r[1]) / 2 - target))
+    y = int(round((best[0] + best[1]) / 2))
+    top = int(sub[:y, :].sum())
+    bot = tot - top
+    if top < tot * 0.15 or bot < tot * 0.15:
+        return None
+    return y
+
+
+def _plan_split_chunks(a):
+    """Plan vertical + horizontal OCR chunks; return [(x0,y0,x1,y1), ...]."""
+    h, w = a.shape[:2]
+    if h < 800 or w < 400:
+        return None
+    if float((a < 180).mean()) < SPLIT_MIN_INK_RATIO:
+        return None
+    ink = a < 180
+    bounds = _find_column_bounds(a)
+    if bounds:
+        chunks = []
+        for xa, xb in zip(bounds, bounds[1:]):
+            y = _find_strip_split_y(ink, xa, xb)
+            if y and 0 < y < h:
+                chunks.extend([(xa, 0, xb, y), (xa, y, xb, h)])
+            else:
+                chunks.append((xa, 0, xb, h))
+        if 2 <= len(chunks) <= SPLIT_MAX_CHUNKS:
+            return chunks
+    y = _find_horizontal_split_y(a)
+    if y and 0 < y < h:
+        return [(0, 0, w, y), (0, y, w, h)]
+    return None
 
 
 def _add_usage(dst, src):
@@ -134,13 +273,13 @@ def _add_usage(dst, src):
                 _add_usage(sub, v)
 
 
-def _shift_lines_to_page(lines, oy, full_w, full_h):
+def _shift_lines_to_page(lines, ox, oy, full_w, full_h):
     out = []
     for ln in lines:
         x0, y0, x1, y1 = ln["bbox_px"]
-        px = [x0, y0 + oy, x1, y1 + oy]
-        norm = [x0 / full_w * 1000.0, (y0 + oy) / full_h * 1000.0,
-                x1 / full_w * 1000.0, (y1 + oy) / full_h * 1000.0]
+        px = [x0 + ox, y0 + oy, x1 + ox, y1 + oy]
+        norm = [(x0 + ox) / full_w * 1000.0, (y0 + oy) / full_h * 1000.0,
+                (x1 + ox) / full_w * 1000.0, (y1 + oy) / full_h * 1000.0]
         out.append(dict(ln, bbox_px=[round(v, 1) for v in px],
                         bbox_norm=[round(v, 3) for v in norm]))
     return out
@@ -159,54 +298,62 @@ def _ocr_chunk_with_retries(cp, w, h):
 
 
 def _try_split_ocr(p, w, h, name):
-    """Cut a dense page at a blank band and OCR top/bottom halves in parallel."""
-    y = _find_split_y(p)
-    if not y or not (0 < y < h):
+    """Cut a dense page along clean gutters/blank bands and OCR chunks in parallel.
+
+    Prefers full-height column gutters (2-3 column exam pages), and optionally
+    adds one horizontal blank-band cut inside each column. Falls back to the
+    legacy whole-page top/bottom horizontal cut when no clean vertical gutter exists.
+    """
+    import numpy as np
+    with Image.open(p) as im:
+        rgb = im.convert("RGB")
+        gray = np.asarray(im.convert("L"))
+    chunks_plan = _plan_split_chunks(gray)
+    if not chunks_plan or len(chunks_plan) < 2:
         return None
     tmp_paths = []
     t0 = time.perf_counter()
     stem = Path(p).stem
     try:
-        with Image.open(p) as im:
-            rgb = im.convert("RGB")
-            halves = [(rgb.crop((0, 0, w, y)), 0, y), (rgb.crop((0, y, w, h)), y, h - y)]
-        for idx, (chunk, oy, ch) in enumerate(halves):
+        for idx, (x0, y0, x1, y1) in enumerate(chunks_plan):
+            chunk = rgb.crop((x0, y0, x1, y1))
             cp = OUT / f"_split_{stem}_{idx}.jpg"
             chunk.save(cp, format="JPEG", quality=95)
-            tmp_paths.append((cp, oy, ch))
+            tmp_paths.append((cp, x0, y0, x1 - x0, y1 - y0))
 
         def job(item):
-            cp, oy, ch = item
-            lines, r, content, finish, data = _ocr_chunk_with_retries(cp, w, ch)
-            return oy, ch, lines, r, content, finish, data
+            cp, ox, oy, cw, ch = item
+            lines, r, content, finish, data = _ocr_chunk_with_retries(cp, cw, ch)
+            return ox, oy, cw, ch, lines, r, content, finish, data
 
-        with ThreadPoolExecutor(max_workers=2) as ex:
+        with ThreadPoolExecutor(max_workers=min(SPLIT_MAX_CHUNKS, len(tmp_paths))) as ex:
             results = list(ex.map(job, tmp_paths))
 
         all_lines, usage, chunks = [], {}, []
         raw_parts = []
-        for oy, ch, lines, r, content, finish, data in sorted(results, key=lambda x: x[0]):
-            shifted = _shift_lines_to_page(lines, oy, w, h)
+        for ox, oy, cw, ch, lines, r, content, finish, data in sorted(results, key=lambda x: (x[1], x[0])):
+            shifted = _shift_lines_to_page(lines, ox, oy, w, h)
             all_lines.extend(shifted)
             _add_usage(usage, data.get("usage"))
             chunks.append({
-                "y0": oy, "y1": oy + ch, "lines": len(shifted),
+                "x0": ox, "x1": ox + cw, "y0": oy, "y1": oy + ch, "lines": len(shifted),
                 "seconds": r["seconds"], "finish": finish,
                 "usage": data.get("usage"), "raw_text": content,
             })
             raw_parts.append(content)
         all_lines.sort(key=lambda ln: (ln["bbox_px"][1], ln["bbox_px"][0]))
         secs = [float(c["seconds"] or 0.0) for c in chunks]
+        split_mode = "grid" if len(chunks) > 2 else "horizontal"
         return dict(
             engine="qwen3.5-ocr", mode="loc", image=name, width=w, height=h,
             lines=all_lines, seconds=round(max(secs) if secs else 0.0, 3),
             wall_seconds=round(time.perf_counter() - t0, 2), finish="stop",
             usage=usage, request={"model": "qwen3.5-ocr", "split_accel": True,
-                                  "split_y": y, "chunks": chunks},
+                                  "split_mode": split_mode, "split_chunks": chunks},
             raw_text="\n".join(raw_parts), split=True, calls=len(chunks),
         )
     finally:
-        for cp, _, _ in tmp_paths:
+        for cp, *_ in tmp_paths:
             try:
                 cp.unlink()
             except Exception:

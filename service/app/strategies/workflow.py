@@ -229,6 +229,7 @@ def _run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] |
         m_group.TASKS = tasks
         m_group.PARAMS = {"thinking": {"type": "enabled" if deepseek_thinking else "disabled"}}
         m_group.MAX_TOKENS = 65536
+        m_group.SIGNIFICANT_MISSING_RETRY = True
         # A1-67 direct blocks prompt: no column number in the candidate table.
         m_group.build_prompt = lambda ti, blks, imgs, _m=m_group: build_prompt_no_columns(
             _m.PROMPT_FILE, _m.SCHEMA_FILE, blks, imgs)
@@ -483,6 +484,7 @@ def _run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] |
             "clean_questions": c_called_questions,
             "clean_errors": c_errors,
             "dup_check": dup_stats,
+            "reliability": post_pred.get("reliability"),
             "deepseek_thinking": deepseek_thinking,
             "ocr_split_accel": ocr_split_accel,
             "ocr_split_pages": q_split_pages,

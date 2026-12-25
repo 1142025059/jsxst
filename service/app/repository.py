@@ -79,7 +79,7 @@ class SqliteTaskRepository:
         ts = now_iso()
         cur = conn.execute(
             "INSERT INTO task_collections (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
-            ("默认任务集合", "", ts, ts),
+            ("默认评测集", "", ts, ts),
         )
         return int(cur.lastrowid)
 
@@ -89,7 +89,7 @@ class SqliteTaskRepository:
             return cls._default_collection_id(conn)
         row = conn.execute("SELECT id FROM task_collections WHERE id=?", (int(collection_id),)).fetchone()
         if not row:
-            raise NotFoundError("任务集合不存在")
+            raise NotFoundError("评测集不存在")
         return int(row["id"])
 
     def _list_collections(self) -> list[dict[str, Any]]:
@@ -100,7 +100,7 @@ class SqliteTaskRepository:
     def _create_collection(self, name: str, description: str) -> dict[str, Any]:
         name = name.strip()
         if not name:
-            raise ValueError("任务集合名称不能为空")
+            raise ValueError("评测集名称不能为空")
         with db() as conn:
             ts = now_iso()
             cur = conn.execute(
@@ -115,7 +115,7 @@ class SqliteTaskRepository:
         with db() as conn:
             row = conn.execute("SELECT * FROM task_collections WHERE id=?", (collection_id,)).fetchone()
             if not row:
-                raise NotFoundError("任务集合不存在")
+                raise NotFoundError("评测集不存在")
             out = self._collection_summary(conn, row)
             out["tasks"] = self._task_list_rows(conn, collection_id)
             return out
@@ -124,12 +124,12 @@ class SqliteTaskRepository:
         with db() as conn:
             row = conn.execute("SELECT id FROM task_collections WHERE id=?", (collection_id,)).fetchone()
             if not row:
-                raise NotFoundError("任务集合不存在")
+                raise NotFoundError("评测集不存在")
             task_count = int(conn.execute(
                 "SELECT COUNT(*) AS n FROM tasks WHERE collection_id=?", (collection_id,)
             ).fetchone()["n"])
             if task_count > 0:
-                raise ValueError(f"集合内仍有 {task_count} 个任务，请先清空后再删除集合")
+                raise ValueError(f"评测集内仍有 {task_count} 个任务，请先清空后再删除评测集")
             conn.execute("DELETE FROM task_collections WHERE id=?", (collection_id,))
         return {"ok": True, "deleted_tasks": 0}
 
@@ -227,6 +227,7 @@ class SqliteTaskRepository:
                 (collection_id,),
             ).fetchall()
         out = []
+        from .references import get_task_annotation_status
         for r in rows:
             d = dict(r)
             d["file_count"] = conn.execute(
@@ -241,6 +242,7 @@ class SqliteTaskRepository:
                 "FROM parsing_runs WHERE task_id=? ORDER BY id DESC LIMIT 1", (r["id"],)
             ).fetchone()
             d["last_run"] = dict(last) if last else None
+            d.update(get_task_annotation_status(int(r["id"])))
             out.append(d)
         return out
 
@@ -249,7 +251,7 @@ class SqliteTaskRepository:
             if collection_id is not None:
                 exists = conn.execute("SELECT id FROM task_collections WHERE id=?", (collection_id,)).fetchone()
                 if not exists:
-                    raise NotFoundError("任务集合不存在")
+                    raise NotFoundError("评测集不存在")
             return self._task_list_rows(conn, collection_id)
 
     def _get_task(self, task_id: int) -> dict[str, Any]:

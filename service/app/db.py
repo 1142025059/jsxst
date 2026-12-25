@@ -90,6 +90,13 @@ CREATE TABLE IF NOT EXISTS run_questions (
     crop_path TEXT,
     raw_json TEXT
 );
+CREATE TABLE IF NOT EXISTS task_annotations (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    questions_json TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'manual',
+    source_name TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS run_evaluations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     batch_id TEXT,
@@ -167,7 +174,7 @@ def init_db() -> None:
             else:
                 cur = conn.execute(
                     "INSERT INTO task_collections (name, description, created_at, updated_at) VALUES (?, ?, ?, ?)",
-                    ("默认任务集合", "系统自动创建的默认集合", ts, ts),
+                    ("默认评测集", "系统自动创建的默认评测集", ts, ts),
                 )
                 cid = int(cur.lastrowid)
             conn.execute("UPDATE tasks SET collection_id=? WHERE collection_id IS NULL", (cid,))

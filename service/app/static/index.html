@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>jsxst 试卷切题工作台</title>
   <link rel="icon" href="/static/favicon.ico" />
-  <link rel="stylesheet" href="/static/style.css?v=20261225i" />
+  <link rel="stylesheet" href="/static/style.css?v=20261226r" />
 </head>
 <body>
   <aside class="sidebar">
@@ -18,10 +18,10 @@
     </div>
 
     <nav class="side-nav">
-      <div class="nav-section-label">内容</div>
+      <div class="nav-section-label">评测</div>
       <button class="nav-item active" data-nav="collections" onclick="navigate('collections')">
         <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 012-2h5l2 2h7a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/></svg>
-        <span>任务集合</span>
+        <span>评测集</span>
         <span id="navCollectionCount" class="nav-count"></span>
       </button>
 
@@ -45,15 +45,15 @@
   <main class="main" id="main">
     <div id="toast" class="toast hidden"></div>
 
-    <!-- 任务集合列表 -->
+    <!-- 评测集列表 -->
     <section id="collectionsView" class="view">
       <div class="page-head">
         <div>
-          <h1>我的任务集合</h1>
-          <p id="collectionsSubtitle" class="page-sub">按创建时间倒序，点进集合查看和管理任务</p>
+          <h1>我的评测集</h1>
+          <p id="collectionsSubtitle" class="page-sub">按创建时间倒序，点进评测集查看和管理任务</p>
         </div>
         <div class="page-actions">
-          <button class="btn btn-primary" onclick="openCollectionModal()">＋ 新建任务集合</button>
+          <button class="btn btn-primary" onclick="openCollectionModal()">＋ 新建评测集</button>
         </div>
       </div>
       <div id="collectionList" class="task-rows">
@@ -61,16 +61,16 @@
       </div>
     </section>
 
-    <!-- 集合内的任务列表 -->
+    <!-- 评测集内的任务列表 -->
     <section id="tasksView" class="view hidden">
       <div class="page-head">
         <div>
-          <button class="back-link" onclick="backToCollections()">← 返回任务集合</button>
+          <button class="back-link" onclick="backToCollections()">← 返回评测集</button>
           <h1 id="tasksTitle">任务</h1>
-          <p id="tasksSubtitle" class="page-sub">按上传时间倒序，最新上传的任务排在最上面</p>
         </div>
         <div class="page-actions">
           <button class="btn btn-ghost-blue" onclick="openBatchUpload()">＋ 批量上传 PDF</button>
+          <button class="btn btn-ghost-blue" id="batchAnnotateBtn" onclick="openBatchAnnotateModal()">批量标注</button>
           <button class="btn btn-primary" onclick="openUpload()">＋ 上传任务</button>
         </div>
       </div>
@@ -155,27 +155,27 @@
     </section>
   </main>
 
-  <!-- 新建任务集合 -->
+  <!-- 新建评测集 -->
   <div id="collectionModal" class="modal hidden">
     <div class="modal-card modal-confirm">
       <div class="modal-head">
-        <h2>新建任务集合</h2>
+        <h2>新建评测集</h2>
         <button class="btn btn-ghost btn-sm" onclick="closeModal('#collectionModal')">✕</button>
       </div>
       <form id="collectionForm">
         <label class="field">
-          <span>集合名称 *</span>
+          <span>评测集名称 *</span>
           <input id="collectionName" type="text" required placeholder="例如：2026 年 12 月试卷" />
         </label>
         <label class="field">
           <span>备注（可选）</span>
-          <textarea id="collectionDesc" rows="2" placeholder="集合说明"></textarea>
+          <textarea id="collectionDesc" rows="2" placeholder="评测集说明"></textarea>
         </label>
         <div class="modal-foot">
           <span id="collectionStatus" class="muted small"></span>
           <div class="modal-actions">
             <button type="button" class="btn btn-ghost" onclick="closeModal('#collectionModal')">取消</button>
-            <button id="collectionSubmitBtn" type="submit" class="btn btn-primary">创建集合</button>
+            <button id="collectionSubmitBtn" type="submit" class="btn btn-primary">创建评测集</button>
           </div>
         </div>
       </form>
@@ -192,8 +192,8 @@
       <form id="uploadForm">
         <div id="uploadCollectionHint" class="collection-target-hint"></div>
         <label class="field">
-          <span>任务名称 *</span>
-          <input id="uploadName" type="text" required placeholder="例如：20261222_184512" />
+          <span>任务名称（默认使用上传文件的名字，可修改）</span>
+          <input id="uploadName" type="text" placeholder="选择文件后自动填入文件名" />
         </label>
         <label class="field">
           <span>备注（可选）</span>
@@ -443,6 +443,85 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261225v"></script>
+  <!-- 标注：手动框选 / 从标注文件导入 -->
+  <div id="annotationModal" class="modal hidden">
+    <div class="annotation-shell">
+      <div class="annotation-bar">
+        <div class="annotation-bar-title">
+          <span class="annotation-title">标注</span>
+          <span id="annotationTaskName" class="annotation-task-name"></span>
+          <span id="annotationStatusBadge" class="annotation-status-badge is-none">未标注</span>
+          <span id="annotationSourceMeta" class="annotation-source-meta"></span>
+        </div>
+        <div class="annotation-bar-actions">
+          <input id="annotationImportFile" type="file" accept=".json,application/json" hidden onchange="handleAnnotationImportFile(this)" />
+          <button type="button" class="btn btn-ghost btn-sm" onclick="triggerAnnotationImport()">从标注文件导入</button>
+          <button type="button" class="page-gallery-close" onclick="closeAnnotation()" title="关闭">✕</button>
+        </div>
+      </div>
+      <div class="annotation-body">
+        <aside class="annotation-side">
+          <div class="annotation-side-head">
+            <span>题目列表</span>
+            <span id="annotationQuestionCount" class="ref-question-count">0 题</span>
+          </div>
+          <div class="annotation-side-tools">
+            <div class="annotation-current-label">当前题号 <span id="annotationCurrentNoLabel" class="annotation-no-static">1</span></div>
+            <button type="button" class="btn btn-ghost btn-sm annotation-add-btn" onclick="addAnnotationQuestion()">＋ 新题</button>
+          </div>
+          <div id="annotationQuestionList" class="annotation-question-list"></div>
+        </aside>
+        <main class="annotation-main">
+          <div class="annotation-toolbar">
+            <button type="button" class="btn btn-ghost btn-sm" onclick="stepAnnotationPage(-1)" id="annotationPrevPageBtn">‹ 上一页</button>
+            <span id="annotationPageMeta" class="annotation-page-meta">—</span>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="stepAnnotationPage(1)" id="annotationNextPageBtn">下一页 ›</button>
+            <span class="annotation-zoom-group" title="缩放：Ctrl/⌘ + 滚轮；平移：鼠标中键拖拽">
+              <button type="button" class="btn btn-ghost btn-sm" onclick="stepAnnotationZoom(-0.25)" title="缩小">－</button>
+              <span id="annotationZoomLabel" class="annotation-zoom-label">100%</span>
+              <button type="button" class="btn btn-ghost btn-sm" onclick="stepAnnotationZoom(0.25)" title="放大">＋</button>
+              <button type="button" class="btn btn-ghost btn-sm" onclick="resetAnnotationZoom()" title="适应页面">适应</button>
+            </span>
+            <span class="annotation-spacer"></span>
+            <button type="button" class="btn btn-danger-ghost btn-sm" id="annotationDeleteFragBtn" onclick="deleteSelectedAnnotationFragment()" disabled>删除选中框</button>
+          </div>
+          <div class="annotation-stage" id="annotationStage">
+            <div id="annotationCanvas" class="annotation-canvas">
+              <span class="muted">加载标注页面中…</span>
+            </div>
+          </div>
+          <div class="annotation-hint">在页面上按住鼠标拖拽，将框选区域加入当前题目；所有修改会自动同步；<b>空格</b>=下一题，<b>Ctrl/⌘ + 空格</b>=同题下一块；Ctrl/⌘ + 滚轮缩放，鼠标中键拖拽平移。</div>
+        </main>
+      </div>
+    </div>
+  </div>
+
+  <!-- 批量标注：选择一个标注文件夹或多个标注 JSON，按文件名匹配 PDF -->
+  <div id="batchAnnotateModal" class="modal hidden">
+    <div class="modal-card modal-batch-annotate">
+      <div class="modal-head">
+        <h2>批量标注</h2>
+        <button class="btn btn-ghost btn-sm" onclick="closeModal('#batchAnnotateModal')">✕</button>
+      </div>
+      <p class="muted batch-annotate-desc">选择一个标注文件夹（自动读取文件夹内全部 <code>.json</code>），或直接选择多个标注 JSON 文件。系统会按文件名与当前评测集内任务对应的 PDF 文件名（去掉扩展名）一一匹配并导入标注。</p>
+      <div class="batch-annotate-pickers">
+        <button type="button" class="btn btn-primary" onclick="pickAnnotationFolder()">选择标注文件夹</button>
+        <button type="button" class="btn btn-ghost-blue" onclick="pickAnnotationFiles()">选择标注 JSON 文件</button>
+        <input id="annotationFolderInput" type="file" webkitdirectory directory multiple hidden onchange="onBatchAnnotationInputChange(this, 'folder')" />
+        <input id="annotationFilesInput" type="file" accept=".json,application/json" multiple hidden onchange="onBatchAnnotationInputChange(this, 'files')" />
+      </div>
+      <div id="batchAnnotationSelection" class="batch-annotate-selection muted">尚未选择标注文件</div>
+      <div id="batchAnnotationResult" class="batch-annotate-result hidden"></div>
+      <div class="modal-foot">
+        <span id="batchAnnotationFootHint" class="muted small"></span>
+        <div class="modal-head-actions">
+          <button type="button" class="btn btn-ghost" onclick="closeModal('#batchAnnotateModal')">关闭</button>
+          <button type="button" class="btn btn-primary" id="runBatchAnnotateBtn" onclick="runBatchAnnotate()" disabled>开始批量标注</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=20261226r"></script>
 </body>
 </html>

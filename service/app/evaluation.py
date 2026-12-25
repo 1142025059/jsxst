@@ -18,7 +18,7 @@ from PIL import Image, ImageDraw
 
 from .config import DATA_DIR, SERVICE_DIR, get_env
 from .db import dumps, loads, now_iso
-from .references import get_task_reference, get_task_reference_raw
+from .references import get_task_reference
 
 INK = 170
 JUDGE_HOST = "api.deepseek.com"
@@ -449,7 +449,7 @@ def evaluate_run_strict(run_id: int) -> dict[str, Any]:
 
 # ---------------- optional LLM judge (deepseek-flash) ----------------
 
-def _crop_question(imgs: list[Image.Image], frags: list[dict[str, Any]], pad: int = 4) -> Image.Image:
+def _crop_question(imgs: list[Image.Image], frags: list[dict[str, Any]], pad: int = 0) -> Image.Image:
     chunks = []
     # Keep fragment order within each page (cross-column continuation, e.g. a
     # question's options at the top of the next column, must stay after its stem).
@@ -754,7 +754,7 @@ def _open_preview_pages(task_id: int) -> tuple[dict[str, Any] | None, list[Image
 
 
 def _crop_with_boxes(imgs: list[Image.Image], frags: list[dict[str, Any]], color: tuple[int, int, int] | None = None,
-                    upscale_to: int | None = None) -> Image.Image | None:
+                    upscale_to: int | None = None, pad: int = 0) -> Image.Image | None:
     chunks = []
     # Keep fragment order within each page (cross-column continuation, e.g. a
     # question's options at the top of the next column, must stay after its stem).
@@ -765,9 +765,7 @@ def _crop_with_boxes(imgs: list[Image.Image], frags: list[dict[str, Any]], color
         im = imgs[idx]
         W, H = im.size
         x1, y1, x2, y2 = _clip_box(f["bbox"], W, H)
-        pad = 8
-        # Expand by pad even when the box touches the page edge: areas outside
-        # the page become white canvas so the crop never touches the image edge.
+        # 展示裁图默认严格等于框选区域（pad=0），不额外扩入相邻题墨迹。
         cx1, cy1 = x1 - pad, y1 - pad
         cx2, cy2 = x2 + pad, y2 + pad
         crop = Image.new("RGB", (cx2 - cx1, cy2 - cy1), "white")

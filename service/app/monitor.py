@@ -56,6 +56,15 @@ _AGG_SELECT = """
     AVG(CASE WHEN status = 'success' AND duration_ms IS NOT NULL THEN duration_ms END) AS avg_duration_ms
 """
 
+# 已废弃方案不纳入运行监控统计：Agent 视觉提取、旧版 7 bad case 验证工作流。
+# 当前“切题工作流”的 strategy 同为 workflow_7bad，但 label 为“切题工作流”，因此按 label 区分旧验证版。
+_ACTIVE_RUN_FILTER = """
+    NOT (
+        strategy = 'agent_vision'
+        OR (strategy = 'workflow_7bad' AND COALESCE(strategy_label, '') LIKE '%7 bad case%')
+    )
+"""
+
 
 def _query_overview(days: int, recent: int) -> dict[str, Any]:
     today = datetime.now().astimezone().date()
@@ -64,13 +73,14 @@ def _query_overview(days: int, recent: int) -> dict[str, Any]:
 
     with db() as conn:
         total = _normalize_aggregate(conn.execute(
-            f"SELECT {_AGG_SELECT} FROM parsing_runs"
+            f"SELECT {_AGG_SELECT} FROM parsing_runs WHERE {_ACTIVE_RUN_FILTER}"
         ).fetchone())
         today_row = _normalize_aggregate(conn.execute(
             f"""
             SELECT {_AGG_SELECT}
             FROM parsing_runs
-            WHERE substr(COALESCE(queued_at, started_at, finished_at), 1, 10) = ?
+            WHERE {_ACTIVE_RUN_FILTER}
+              AND substr(COALESCE(queued_at, started_at, finished_at), 1, 10) = ?
             """,
             (today_text,),
         ).fetchone())
@@ -81,7 +91,8 @@ def _query_overview(days: int, recent: int) -> dict[str, Any]:
                 substr(COALESCE(queued_at, started_at, finished_at), 1, 10) AS day,
                 {_AGG_SELECT}
             FROM parsing_runs
-            WHERE substr(COALESCE(queued_at, started_at, finished_at), 1, 10) >= ?
+            WHERE {_ACTIVE_RUN_FILTER}
+              AND substr(COALESCE(queued_at, started_at, finished_at), 1, 10) >= ?
               AND substr(COALESCE(queued_at, started_at, finished_at), 1, 10) <= ?
             GROUP BY day
             ORDER BY day ASC
@@ -97,13 +108,14 @@ def _query_overview(days: int, recent: int) -> dict[str, Any]:
                 strategy,
                 {_AGG_SELECT}
             FROM parsing_runs
+            WHERE {_ACTIVE_RUN_FILTER}
             GROUP BY strategy, COALESCE(strategy_label, strategy)
             ORDER BY runs DESC, strategy ASC
             """
         ).fetchall()
 
         recent_rows = conn.execute(
-            """
+            f"""
             SELECT
                 r.id AS run_id,
                 r.task_id,
@@ -126,6 +138,10 @@ def _query_overview(days: int, recent: int) -> dict[str, Any]:
                 r.error
             FROM parsing_runs r
             LEFT JOIN tasks t ON t.id = r.task_id
+            WHERE NOT (
+                r.strategy = 'agent_vision'
+                OR (r.strategy = 'workflow_7bad' AND COALESCE(r.strategy_label, '') LIKE '%7 bad case%')
+            )
             ORDER BY COALESCE(r.queued_at, r.started_at, r.finished_at) DESC, r.id DESC
             LIMIT ?
             """,

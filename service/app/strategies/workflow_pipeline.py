@@ -484,16 +484,135 @@ def _cluster_blocks(bs, font, W):
     return list(groups.values())
 
 
-def _make_fragments(selected_blocks, pages, pe, page_number_ids, all_blocks=None):
-    """Build tight spatial fragments with neighbor-aware vertical expansion.
+def _page_ink_bounds(ctx):
+    """Cached block id -> tight ink bbox inside each block on one page.
 
-    Fixed EY=1.5*font is useful for catching superscripts/fraction tails, but on
-    dense fill-in pages (font ~17px, line pitch ~28-32px) it makes a 20px line
-    box 80-95px tall and swallows the neighboring questions.  Expansion is now
-    capped at the midpoint to the nearest x-overlapping text block on the same
-    page, so the rectangle never crosses into another line's core.
+    Neighbor-aware expansion must stop at the neighbor's *ink*, not at its loose
+    OCR box.  We only need a tight bound inside the neighbor's own box, which
+    can be computed with cheap per-block mask slicing (no connected-components
+    ownership) and cached once per page.  Full CC ownership stays in clean stage
+    only where it is actually needed for erasing removed blocks.
+    """
+    cached = getattr(ctx, "_wf_ink_bounds", None)
+    if cached is not None:
+        return cached
+    out: dict[str, list[int]] = {}
+    ink = ctx.ink
+    H, W = ctx.H, ctx.W
+    # OCR text boxes can miss a glyph's protruding top/bottom by a few pixels
+    # (superscripts, accents, bracket tips).  Pad the search window slightly so
+    # the neighbor's real ink edge is respected instead of leaking into the gap.
+    pad = max(2, int(round(0.25 * ctx.font)))
+    for b in ctx.blocks:
+        x0 = max(0, int(b["x0"]) - pad)
+        y0 = max(0, int(b["y0"]) - pad)
+        x1 = min(W, int(b["x1"]) + pad)
+        y1 = min(H, int(b["y1"]) + pad)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        crop = ink[y0:y1, x0:x1]
+        ys, xs = np.nonzero(crop)
+        if xs.size == 0:
+            continue
+        out[b["id"]] = [x0 + int(xs.min()), y0 + int(ys.min()),
+                        x0 + int(xs.max()) + 1, y0 + int(ys.max()) + 1]
+    ctx._wf_ink_bounds = out
+    return out
+
+
+def _plan_missing_rescue(grouping_qs, missing_ids, by_id, pages, pe, page_number_ids):
+    """Assign VLM-missing blocks to the question whose expansion envelope owns them.
+
+    Grouping occasionally leaves candidate blocks out of every question
+    (``missing_blocks``).  Such ink cannot be recovered by clean/blanking, so we
+    deterministically look for a question whose normal PAD + EX/EY envelope
+    contains the block and whose own union does not overlap it.
+
+    - small figure fragments (brace tops, superscript pieces, etc.) may be
+      assigned to the geometrically nearest matching question, as before;
+    - whole text lines or large figures are only rescued when exactly one
+      question envelope matches (ambiguous blocks are left to grouping retry /
+      VLM clean instead of guessing a wrong owner).
+
+    This does not alter grouping membership; it only picks which fragment may
+    expand over an otherwise unowned block.  Returns
+    ``({qi: set(bid)}, {bid: qi})`` with qi keeping the 1-based grouping order.
+    """
+    events = []
+    for qi, g in enumerate(grouping_qs, 1):
+        by_page: dict[int, list[dict]] = {}
+        for bid in g.get("block_ids") or []:
+            if bid in page_number_ids:
+                continue
+            b = by_id.get(bid)
+            if b:
+                by_page.setdefault(b["page"], []).append(b)
+        for pi, bs in by_page.items():
+            ctx = pages[pi]
+            u = [min(b["x0"] for b in bs), min(b["y0"] for b in bs),
+                 max(b["x1"] for b in bs), max(b["y1"] for b in bs)]
+            ex = max(pe.EXP_X_MIN, int(round(pe.EXP_X_RATIO * ctx.font)))
+            ey = max(pe.EXP_Y_MIN, int(round(pe.EXP_Y_RATIO * ctx.font)))
+            env = [max(0, u[0] - pe.PAD[0] - ex), max(0, u[1] - pe.PAD[1] - ey),
+                   min(ctx.W, u[2] + pe.PAD[2] + ex), min(ctx.H, u[3] + pe.PAD[3] + ey)]
+            events.append((qi, pi, u, env))
+    rescue_by_q: dict[int, set[str]] = {}
+    owner: dict[str, int] = {}
+    for mid in sorted(missing_ids):
+        b = by_id.get(mid)
+        if not b or mid in page_number_ids:
+            continue
+        ctx = pages.get(b["page"])
+        if ctx is None:
+            continue
+        w = b["x1"] - b["x0"]
+        h = b["y1"] - b["y0"]
+        small_fig = (b.get("kind") == "figure" and
+                     w <= 10.0 * ctx.font and h <= 3.0 * ctx.font)
+        candidates = []
+        for qi, pi, u, env in events:
+            if pi != b["page"]:
+                continue
+            # Must lie outside this question's own block union; a block already
+            # overlapping its core text box is handled by normal expansion/clean.
+            if not (b["x1"] <= u[0] or b["x0"] >= u[2] or b["y1"] <= u[1] or b["y0"] >= u[3]):
+                continue
+            if not (b["x0"] >= env[0] - 2 and b["x1"] <= env[2] + 2 and
+                    b["y0"] >= env[1] - 2 and b["y1"] <= env[3] + 2):
+                continue
+            dist = max(u[0] - b["x1"], b["x0"] - u[2], u[1] - b["y1"], b["y0"] - u[3], 0)
+            cdiff = abs((b["x0"] + b["x1"]) - (u[0] + u[2]))
+            candidates.append(((dist, cdiff), qi))
+        if not candidates:
+            continue
+        if not small_fig and len(candidates) != 1:
+            # A missing text line / large figure inside two overlapping envelopes
+            # is ambiguous; do not guess an owner (a wrong owner is worse than
+            # leaving it clean-able).  Grouping retry handles significant misses.
+            continue
+        candidates.sort(key=lambda item: item[0])
+        qi = candidates[0][1]
+        rescue_by_q.setdefault(qi, set()).add(mid)
+        owner[mid] = qi
+    return rescue_by_q, owner
+
+
+def _make_fragments(selected_blocks, pages, pe, page_number_ids, all_blocks=None,
+                    rescue_ids=None, foreign_ids=None):
+    """Build spatial fragments with recall-first, neighbor-ink-aware expansion.
+
+    Base expansion is the full EX/EY envelope.  It is capped only by the actual
+    ink bounds of neighboring *text* lines (plus missing blocks rescued for
+    another question), minus a small safety margin.  Earlier ``gap//2 - 1``
+    midpoint truncation protected against extras but repeatedly clipped
+    superscripts / brace tops; since the later VLM clean stage can erase
+    block-covered extras, recall wins: text-line ink still prevents swallowing
+    a whole neighboring question, while figure fragments never block expansion.
     """
     all_blocks = all_blocks or []
+    all_by_id = {b["id"]: b for b in all_blocks}
+    rescue_ids = set(rescue_ids or ())
+    blocker_ids = set(foreign_ids or ()) - rescue_ids
     frags = []
     for pi in sorted({b["page"] for b in selected_blocks}):
         bs = [b for b in selected_blocks if b["page"] == pi]
@@ -501,8 +620,17 @@ def _make_fragments(selected_blocks, pages, pe, page_number_ids, all_blocks=None
         comps = _cluster_blocks(bs, ctx.font, ctx.W)
         comps.sort(key=lambda c: (min(b["x0"] for b in c), min(b["y0"] for b in c)))
         neighbors = [b for b in all_blocks
-                     if b.get("page") == pi and b.get("kind") == "text"
-                     and b.get("id") not in page_number_ids]
+                     if b.get("page") == pi and b.get("id") not in page_number_ids
+                     and (b.get("kind") == "text" or b.get("id") in blocker_ids)]
+        ink_by_block = _page_ink_bounds(ctx) if neighbors else {}
+        neighbor_boxes = []
+        for t in neighbors:
+            ib = ink_by_block.get(t["id"])
+            if ib:
+                neighbor_boxes.append(dict(t, x0=ib[0], y0=ib[1], x1=ib[2], y1=ib[3]))
+            else:
+                neighbor_boxes.append(t)
+        used_rescues: set[str] = set()
         for comp in comps:
             comp_ids = {b["id"] for b in comp}
             U = [min(b["x0"] for b in comp), min(b["y0"] for b in comp),
@@ -512,7 +640,7 @@ def _make_fragments(selected_blocks, pages, pe, page_number_ids, all_blocks=None
             ex = max(pe.EXP_X_MIN, int(round(pe.EXP_X_RATIO * ctx.font)))
             ey = max(pe.EXP_Y_MIN, int(round(pe.EXP_Y_RATIO * ctx.font)))
             gap_above = gap_below = gap_left = gap_right = None
-            for t in neighbors:
+            for t in neighbor_boxes:
                 if t["id"] in comp_ids:
                     continue
                 xov = min(orig[2], t["x1"]) - max(orig[0], t["x0"])
@@ -543,12 +671,41 @@ def _make_fragments(selected_blocks, pages, pe, page_number_ids, all_blocks=None
                             gap_left = 0
                         else:
                             gap_right = 0
-            ey_top = min(ey, max(0, gap_above // 2 - 1)) if gap_above is not None else ey
-            ey_bot = min(ey, max(0, gap_below // 2 - 1)) if gap_below is not None else ey
-            ex_left = min(ex, max(0, gap_left // 2 - 1)) if gap_left is not None else ex
-            ex_right = min(ex, max(0, gap_right // 2 - 1)) if gap_right is not None else ex
+            safe = max(2, int(round(0.15 * ctx.font)))
+            ey_top = min(ey, max(0, gap_above - safe)) if gap_above is not None else ey
+            ey_bot = min(ey, max(0, gap_below - safe)) if gap_below is not None else ey
+            ex_left = min(ex, max(0, gap_left - safe)) if gap_left is not None else ex
+            ex_right = min(ex, max(0, gap_right - safe)) if gap_right is not None else ex
             frag = [max(0, orig[0] - ex_left), max(0, orig[1] - ey_top),
                     min(ctx.W, orig[2] + ex_right), min(ctx.H, orig[3] + ey_bot)]
+            # Rescue a VLM-missing block inside this component's normal EX/EY
+            # envelope, unless doing so would touch any neighbor text block.
+            env = [max(0, U[0] - pe.PAD[0] - ex), max(0, U[1] - pe.PAD[1] - ey),
+                   min(ctx.W, U[2] + pe.PAD[2] + ex), min(ctx.H, U[3] + pe.PAD[3] + ey)]
+            for rid in rescue_ids - used_rescues:
+                rb = all_by_id.get(rid)
+                if not rb or rb.get("page") != pi:
+                    continue
+                if not (rb["x0"] >= env[0] - 2 and rb["x1"] <= env[2] + 2 and
+                        rb["y0"] >= env[1] - 2 and rb["y1"] <= env[3] + 2):
+                    continue
+                prop = [min(frag[0], rb["x0"]), min(frag[1], rb["y0"]),
+                        max(frag[2], rb["x1"]), max(frag[3], rb["y1"])]
+                blocked = False
+                for t in neighbor_boxes:
+                    if t["id"] in comp_ids or t["id"] in rescue_ids:
+                        continue
+                    if not (t["x1"] <= frag[0] or t["x0"] >= frag[2] or
+                            t["y1"] <= frag[1] or t["y0"] >= frag[3]):
+                        continue
+                    if not (t["x1"] <= prop[0] or t["x0"] >= prop[2] or
+                            t["y1"] <= prop[1] or t["y0"] >= prop[3]):
+                        blocked = True
+                        break
+                if blocked:
+                    continue
+                frag = prop
+                used_rescues.add(rid)
             frag = [int(v) for v in frag]
             frags.append(dict(page=pi, column=1, bbox=frag,
                               members=[b["id"] for b in comp]))
@@ -619,12 +776,29 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
     jobs = []
     states = []
     qs_out = []
-    for qi, g in enumerate(grouping.get("questions", []), 1):
+    grouping_qs = grouping.get("questions", [])
+    raw_missing_ids = set(grouping.get("missing_blocks") or [])
+    missing_ids = raw_missing_ids - set(page_number_ids)
+    rescue_by_q, rescue_owner = _plan_missing_rescue(
+        grouping_qs, missing_ids, by_id, pages, pe, page_number_ids)
+    reliability = {
+        "grouping_missing_blocks": len(raw_missing_ids),
+        "grouping_missing_ids": sorted(raw_missing_ids),
+        "rescued_missing_blocks": len(rescue_owner),
+        "rescued_missing_ids": sorted(rescue_owner),
+        "unrescued_missing_ids": sorted(missing_ids - set(rescue_owner)),
+        "recall_first_expansion": True,
+    }
+    for qi, g in enumerate(grouping_qs, 1):
         num = g["number"]
         ids = [bid for bid in g.get("block_ids", []) if bid in by_id and bid not in page_number_ids]
         kept = set(ids)
         selected = [by_id[bid] for bid in ids if bid in by_id]
-        frags_meta = _make_fragments(selected, pages, pe, page_number_ids, all_blocks=blocks)
+        rescue_ids = rescue_by_q.get(qi, set())
+        foreign_ids = {mid for mid, oqi in rescue_owner.items() if oqi != qi}
+        frags_meta = _make_fragments(selected, pages, pe, page_number_ids,
+                                     all_blocks=blocks, rescue_ids=rescue_ids,
+                                     foreign_ids=foreign_ids)
         frags = [dict(page=f["page"], column=f["column"], bbox=f["bbox"]) for f in frags_meta]
         used_pages = sorted({f["page"] for f in frags})
         q_pages = {pi: pages[pi].img.copy() for pi in used_pages}
@@ -804,6 +978,7 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
     out = dict(experiment="service_sync",
                variant="a1_67_no_columns_plus_a1_68_dup_clean",
                source_group=str(group_dir / "predictions.json"),
+               reliability=reliability,
                tasks=[dict(task=task_id, images=list(images), questions=qs_out, grouping=grouping)])
     (clean_dir / "predictions.json").write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf8")
     return out
