@@ -1193,23 +1193,15 @@ async function startCollectionParse() {
   }
 }
 
-/* ---------- result modal: latest run per strategy ---------- */
-const SELECTED_RUN_STORAGE_PREFIX = 'jsxst.selectedResultRun.';
-
-function getPreferredRunId(taskId) {
-  try {
-    const raw = localStorage.getItem(`${SELECTED_RUN_STORAGE_PREFIX}${taskId}`);
-    const id = raw ? Number(raw) : null;
-    return Number.isFinite(id) && id > 0 ? id : null;
-  } catch { return null; }
-}
-
-function setPreferredRunId(taskId, runId) {
-  if (taskId == null || runId == null) return;
-  try { localStorage.setItem(`${SELECTED_RUN_STORAGE_PREFIX}${taskId}`, String(runId)); } catch { /* ignore */ }
+/* ---------- result modal: default to latest completed run ---------- */
+function pickDefaultResultRun(runs) {
+  const sorted = [...runs].sort((a, b) => Number(b.id) - Number(a.id));
+  return sorted.find(r => r.status === 'success') || sorted[0];
 }
 
 async function openResultModal(taskId) {
+  // Clear legacy per-task history-run preference so reopening never restores a stale run.
+  try { localStorage.removeItem(`jsxst.selectedResultRun.${taskId}`); } catch { /* ignore */ }
   state.activeRunId = null;
   state.activeRun = null;
   state.resultDetail = null;
@@ -1236,21 +1228,9 @@ async function openResultModal(taskId) {
       toast('该任务还没有解析结果', true);
       return;
     }
-    // Default to the latest run, but honor the user's last manually selected history run for this task.
-    let targetRunId = runs[0].id;
-    let targetRun = null;
-    const preferredRunId = getPreferredRunId(taskId);
-    if (preferredRunId) {
-      try {
-        const candidate = await api(`/api/runs/${preferredRunId}`);
-        if (candidate && Number(candidate.task_id) === Number(taskId)) {
-          targetRunId = candidate.id;
-          targetRun = candidate;
-        }
-      } catch { /* selected run no longer exists: fall back to latest */ }
-    }
-    state.activeRunId = targetRunId;
-    await loadResultRun(targetRunId, targetRun);
+    const target = pickDefaultResultRun(runs);
+    state.activeRunId = target.id;
+    await loadResultRun(target.id, null);
   } catch (e) {
     closeModal('#resultModal');
     toast(`加载解析结果失败: ${e.message}`, true);
@@ -1323,10 +1303,10 @@ async function openResultHistory() {
 
 function selectHistoryRun(runId) {
   closeModal('#historyModal');
-  loadResultRun(runId, null, { remember: true });
+  loadResultRun(runId);
 }
 
-async function loadResultRun(runId, preloadedRun = null, options = {}) {
+async function loadResultRun(runId, preloadedRun = null) {
   try {
     const run = preloadedRun || await api(`/api/runs/${runId}`);
     const currentTaskId = state.resultDetail?.task?.id;
@@ -1344,11 +1324,10 @@ async function loadResultRun(runId, preloadedRun = null, options = {}) {
     const runs = state.resultDetail?.runs || [];
     const latestRunId = runs.length ? Math.max(...runs.map(r => Number(r.id))) : null;
     const isLatest = latestRunId != null && Number(run.id) === latestRunId;
+    const newest = runs.slice().sort((a, b) => Number(b.id) - Number(a.id))[0];
+    const runningNote = newest && Number(newest.id) !== Number(run.id) && (newest.status === 'running' || newest.status === 'queued') ? ' · 有更新解析正在运行' : '';
     const hint = $('#resultRunHint');
-    if (hint) hint.textContent = `${isLatest ? '最新' : '历史记录'} · ${run.total_pages} 页 · ${run.question_count ?? (run.questions || []).length} 题`;
-    if (options.remember && currentTaskId != null) {
-      setPreferredRunId(currentTaskId, run.id);
-    }
+    if (hint) hint.textContent = `${isLatest ? '最新' : '历史记录'} · ${run.total_pages} 页 · ${run.question_count ?? (run.questions || []).length} 题${runningNote}`;
     renderRunDetail();
   } catch (e) {
     toast(`加载解析结果失败: ${e.message}`, true);
