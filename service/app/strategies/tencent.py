@@ -1,12 +1,14 @@
 """Tencent Cloud async question-split strategy.
 
 Post-processing on top of the raw API response is deliberately limited to:
-1. merging all Coord entries inside the same ResultList item into fragments of
+1. flattening grouped `Question[].ResultList` containers when the outer item has
+   no direct text/option/figure/table, while keeping nested sub-questions of a
+   normal parent question attached to that parent;
+2. merging all Coord entries inside the same ResultList item into fragments of
    that question (the API representation for cross-column / cross-page items);
-2. merging a standalone option-only ResultList item into its overlapping /
-   adjacent host question (some responses emit an extra item containing only
-   one option, with coordinates duplicating or continuing a neighbouring item);
-3. numbering questions sequentially 1..N in recognition order.
+3. merging duplicate overlapping partial items, then merging a standalone
+   option-only ResultList item into its overlapping / adjacent host question;
+4. numbering questions sequentially 1..N in recognition order.
 
 No box expansion, blanking, or other heuristic geometry post-processing is done.
 """
@@ -141,8 +143,363 @@ def _request_pdf_base64(page_previews: list[Path]) -> tuple[str, int, bytes]:
 def _element_text(elements: list[dict] | None) -> str:
     if not elements:
         return ""
-    parts = [(e.get("Text") or "").strip() for e in elements]
+    parts = [(e.get("Text") or "").strip() for e in elements if isinstance(e, dict)]
     return "\n".join(p for p in parts if p).strip()
+
+
+def _join_texts(*parts: str) -> str:
+    return "\n".join(p.strip() for p in parts if p and p.strip()).strip()
+
+
+def _item_direct_texts(item: dict[str, Any]) -> tuple[str, str, str, str]:
+    return (
+        _element_text(item.get("Question")),
+        _element_text(item.get("Option")),
+        _element_text(item.get("Figure")),
+        _element_text(item.get("Table")),
+    )
+
+
+def _nested_result_nodes(item: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return nested ResultList items carried by Question[] nodes."""
+    nested: list[dict[str, Any]] = []
+    for qnode in item.get("Question") or []:
+        if not isinstance(qnode, dict):
+            continue
+        for sub in qnode.get("ResultList") or []:
+            if isinstance(sub, dict):
+                nested.append(sub)
+    return nested
+
+
+def _collect_nested_texts(nodes: list[dict[str, Any]], depth: int = 0) -> tuple[str, str, str, str]:
+    if not nodes or depth > 8:
+        return "", "", "", ""
+    q_parts: list[str] = []
+    o_parts: list[str] = []
+    f_parts: list[str] = []
+    t_parts: list[str] = []
+    for node in nodes:
+        q, o, f, t = _item_direct_texts(node)
+        q_parts.append(q)
+        o_parts.append(o)
+        f_parts.append(f)
+        t_parts.append(t)
+        dq, do, df, dt = _collect_nested_texts(_nested_result_nodes(node), depth + 1)
+        q_parts.append(dq)
+        o_parts.append(do)
+        f_parts.append(df)
+        t_parts.append(dt)
+    return (
+        _join_texts(*q_parts),
+        _join_texts(*o_parts),
+        _join_texts(*f_parts),
+        _join_texts(*t_parts),
+    )
+
+
+def _quad_bounds(quad: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    try:
+        xs = [float(quad[p]["X"]) for p in ("LeftTop", "RightTop", "RightBottom", "LeftBottom")]
+        ys = [float(quad[p]["Y"]) for p in ("LeftTop", "RightTop", "RightBottom", "LeftBottom")]
+    except Exception:
+        return None
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _make_fragment(
+    quad: dict[str, Any],
+    page: int,
+    page_meta: dict[int, dict[str, Any]],
+    coord_index: int,
+) -> dict[str, Any] | None:
+    bounds = _quad_bounds(quad)
+    if bounds is None:
+        return None
+    x0, y0, x1, y1 = bounds
+    meta = page_meta.get(page) or next(iter(page_meta.values()), {"Width": 1000.0, "Height": 1.0})
+    W = max(1.0, float(meta["Width"]))
+    H = max(1.0, float(meta["Height"]))
+    return {
+        "page": page,
+        "bbox_norm": [round(x0 / W, 6), round(y0 / H, 6), round(x1 / W, 6), round(y1 / H, 6)],
+        "bbox_api": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
+        "coord_page_index": page,
+        "coord_index": coord_index,
+    }
+
+
+def _quads_to_fragments(
+    quads: list[dict[str, Any]] | None,
+    coord_pages: list[Any] | None,
+    default_page: int,
+    page_meta: dict[int, dict[str, Any]],
+    coord_index_start: int = 0,
+) -> list[dict[str, Any]]:
+    fragments: list[dict[str, Any]] = []
+    pages = coord_pages or []
+    for k, quad in enumerate(quads or []):
+        if not isinstance(quad, dict):
+            continue
+        cp = int(pages[k]) if k < len(pages) and pages[k] is not None else default_page
+        frag = _make_fragment(quad, cp, page_meta, coord_index_start + k)
+        if frag is not None:
+            fragments.append(frag)
+    fragments.sort(key=lambda f: (f["page"], f["bbox_norm"][1], f["bbox_norm"][0]))
+    return fragments
+
+
+def _figure_fragments(
+    item: dict[str, Any],
+    default_page: int,
+    page_meta: dict[int, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for idx, fig in enumerate(item.get("Figure") or []):
+        if not isinstance(fig, dict):
+            continue
+        quad = fig.get("Coord")
+        if not isinstance(quad, dict):
+            continue
+        cp = int(fig.get("PageIndex") or default_page)
+        frag = _make_fragment(quad, cp, page_meta, idx)
+        if frag is not None:
+            out.append(frag)
+    out.sort(key=lambda f: (f["page"], f["bbox_norm"][1], f["bbox_norm"][0]))
+    return out
+
+
+def _fragment_covered_by_any(src: dict[str, Any], hosts: list[dict[str, Any]], threshold: float = 0.75) -> bool:
+    sb = src.get("bbox_norm") or []
+    if len(sb) != 4:
+        return False
+    area = _box_area(sb)
+    if area <= 0:
+        return False
+    for host in hosts or []:
+        if int(host.get("page") or 0) != int(src.get("page") or 0):
+            continue
+        hb = host.get("bbox_norm") or []
+        if len(hb) != 4:
+            continue
+        if _intersection_area(sb, hb) / area >= threshold:
+            return True
+    return False
+
+
+def _append_fragment_if_uncovered(host_frags: list[dict[str, Any]], frag: dict[str, Any], threshold: float = 0.75) -> bool:
+    if _fragment_covered_by_any(frag, host_frags, threshold):
+        return False
+    host_frags.append(dict(frag))
+    return True
+
+
+def _extend_group_left_margin(
+    children: list[dict[str, Any]],
+    parent_frags: list[dict[str, Any]],
+    page_meta: dict[int, dict[str, Any]],
+) -> None:
+    """Nested Question coords omit the printed question-number margin; reuse the
+    empty parent container's left edge for children in the same column."""
+    parent_left: dict[int, float] = {}
+    for pf in parent_frags:
+        page = int(pf.get("page") or 0)
+        if page not in parent_left or pf["bbox_norm"][0] < parent_left[page]:
+            parent_left[page] = float(pf["bbox_norm"][0])
+    if not parent_left:
+        return
+    for child in children:
+        for frag in child.get("fragments") or []:
+            page = int(frag.get("page") or 0)
+            if page not in parent_left:
+                continue
+            left = float(parent_left[page])
+            delta = float(frag["bbox_norm"][0]) - left
+            if 0.0 <= delta <= 0.08:
+                frag["bbox_norm"][0] = round(left, 6)
+                meta = page_meta.get(page) or {}
+                if meta and "bbox_api" in frag:
+                    frag["bbox_api"][0] = round(left * max(1.0, float(meta.get("Width") or 1000)), 2)
+
+
+_FIGURE_TEXT_RE = re.compile(r"(如图|图中|图示|图所示|见图|图\s*[0-9一二三四五六])")
+
+
+def _text_mentions_figure(text: str) -> bool:
+    return bool(_FIGURE_TEXT_RE.search(text or ""))
+
+
+def _assign_group_figures(children: list[dict[str, Any]]) -> None:
+    """Flattened container children carry only their own text Coord. Figures are
+    sometimes attached to the last nested item; reassign such a figure when the
+    original owner does not mention a figure and a sibling that does owns the
+    overlapping vertical range."""
+    pending: list[list[dict[str, Any]]] = [list(c.get("figure_fragments") or []) for c in children]
+    if not any(pending):
+        for child in children:
+            child.pop("figure_fragments", None)
+        return
+    moves: list[tuple[int, int, int]] = []
+    for owner_idx, figs in enumerate(pending):
+        for fi, fig in enumerate(figs):
+            owner_text = str(children[owner_idx].get("text") or "")
+            if _text_mentions_figure(owner_text):
+                continue
+            best_idx = owner_idx
+            best_score = 0.0
+            owner_score = 0.0
+            fb = fig.get("bbox_norm") or []
+            if len(fb) != 4:
+                continue
+            for ci, child in enumerate(children):
+                if not child.get("fragments"):
+                    continue
+                mentions = _text_mentions_figure(str(child.get("text") or ""))
+                score = 0.0
+                for cf in child.get("fragments") or []:
+                    if int(cf.get("page") or 0) != int(fig.get("page") or 0):
+                        continue
+                    cb = cf.get("bbox_norm") or []
+                    if len(cb) != 4:
+                        continue
+                    v_overlap = max(0.0, min(fb[3], cb[3]) - max(fb[1], cb[1]))
+                    h_gap = max(0.0, fb[0] - cb[2], cb[0] - fb[2])
+                    h_factor = 1.0 if h_gap <= 0.08 else 0.1
+                    score = max(score, v_overlap * h_factor * (2.0 if mentions else 1.0))
+                if ci == owner_idx:
+                    owner_score = score
+                if score > best_score:
+                    best_score = score
+                    best_idx = ci
+            best_mentions = _text_mentions_figure(str(children[best_idx].get("text") or ""))
+            if best_idx != owner_idx and best_mentions and best_score > owner_score:
+                moves.append((owner_idx, fi, best_idx))
+    for owner_idx, fi, target_idx in sorted(moves, key=lambda m: (m[0], m[1]), reverse=True):
+        if fi < len(pending[owner_idx]):
+            pending[target_idx].append(pending[owner_idx].pop(fi))
+    for idx, child in enumerate(children):
+        frags = child.setdefault("fragments", [])
+        for fig in sorted(pending[idx], key=lambda f: (f["page"], f["bbox_norm"][1], f["bbox_norm"][0])):
+            _append_fragment_if_uncovered(frags, fig, 0.75)
+        child.pop("figure_fragments", None)
+
+
+def _parse_result_item(
+    item: dict[str, Any],
+    qi_page: int,
+    page_meta: dict[int, dict[str, Any]],
+    source: dict[str, Any],
+    depth: int = 0,
+) -> list[dict[str, Any]]:
+    q_text, opt_text, fig_text, table_text = _item_direct_texts(item)
+    nested_nodes = _nested_result_nodes(item)
+    has_direct = any((q_text, opt_text, fig_text, table_text)) or bool(item.get("Figure"))
+
+    # Empty outer wrapper around nested ResultList items: flatten children instead
+    # of turning the outer bounding box into one empty question.
+    if nested_nodes and not has_direct and depth <= 8:
+        parent_frags = _quads_to_fragments(
+            item.get("Coord"), item.get("CoordPageIndex"), qi_page, page_meta
+        )
+        children: list[dict[str, Any]] = []
+        base_path = list(source.get("nested_path") or [])
+        for ni, sub in enumerate(nested_nodes, 1):
+            child_source = dict(source)
+            child_source["nested_path"] = base_path + [ni]
+            children.extend(_parse_result_item(sub, qi_page, page_meta, child_source, depth + 1))
+        if children:
+            _extend_group_left_margin(children, parent_frags, page_meta)
+            _assign_group_figures(children)
+            return children
+
+    if nested_nodes:
+        sq, so, sf, st = _collect_nested_texts(nested_nodes)
+        q_text = _join_texts(q_text, sq)
+        opt_text = _join_texts(opt_text, so)
+        fig_text = _join_texts(fig_text, sf)
+        table_text = _join_texts(table_text, st)
+
+    combined_text = _join_texts(q_text, opt_text, fig_text, table_text)
+    fragments = _quads_to_fragments(
+        item.get("Coord"), item.get("CoordPageIndex"), qi_page, page_meta
+    )
+    if not fragments and nested_nodes:
+        for sub in nested_nodes:
+            fragments.extend(_quads_to_fragments(
+                sub.get("Coord"), sub.get("CoordPageIndex"), qi_page, page_meta
+            ))
+        fragments.sort(key=lambda f: (f["page"], f["bbox_norm"][1], f["bbox_norm"][0]))
+
+    raw = {
+        "page": fragments[0]["page"] if fragments else qi_page,
+        "fragments": fragments,
+        "figure_fragments": _figure_fragments(item, qi_page, page_meta),
+        "text": combined_text,
+        "question_text": q_text,
+        "option_text": opt_text,
+        "figure_text": fig_text,
+        "table_text": table_text,
+        "source": source,
+    }
+    return [raw]
+
+
+def _center_text_key(text: str) -> str:
+    return re.sub(r"[\W_]+", "", text or "", flags=re.UNICODE)
+
+
+def _item_total_area(item: dict[str, Any]) -> float:
+    return sum(_box_area(f.get("bbox_norm") or []) for f in item.get("fragments") or [])
+
+
+def _is_duplicate_pair(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    if _is_option_only_item(a) or _is_option_only_item(b):
+        return False
+    ta = _center_text_key(str(a.get("text") or ""))
+    tb = _center_text_key(str(b.get("text") or ""))
+    if not ta or not tb:
+        return False
+    shorter, longer = (ta, tb) if len(ta) <= len(tb) else (tb, ta)
+    if len(shorter) < 8 or shorter not in longer:
+        return False
+    cov_ab = _fragment_coverage(a.get("fragments") or [], b.get("fragments") or [])
+    cov_ba = _fragment_coverage(b.get("fragments") or [], a.get("fragments") or [])
+    return max(cov_ab, cov_ba) >= 0.75
+
+
+def _merge_duplicate_items(raw_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    kept: list[dict[str, Any]] = []
+    for item in raw_items:
+        match_idx: int | None = None
+        for idx in range(len(kept) - 1, -1, -1):
+            host = kept[idx]
+            if int(host.get("page") or 0) != int(item.get("page") or 0):
+                continue
+            if _is_duplicate_pair(host, item):
+                match_idx = idx
+                break
+        if match_idx is None:
+            kept.append(item)
+            continue
+
+        host = kept[match_idx]
+        ht = _center_text_key(str(host.get("text") or ""))
+        it = _center_text_key(str(item.get("text") or ""))
+        host_score = (len(ht), _item_total_area(host), len(host.get("fragments") or []))
+        item_score = (len(it), _item_total_area(item), len(item.get("fragments") or []))
+        if item_score > host_score:
+            keep_cur, absorb = item, host
+        else:
+            keep_cur, absorb = host, item
+        frags = keep_cur.setdefault("fragments", [])
+        for frag in absorb.get("fragments") or []:
+            _append_fragment_if_uncovered(frags, frag, 0.8)
+        frags.sort(key=lambda f: (f["page"], f["bbox_norm"][1], f["bbox_norm"][0]))
+        keep_cur.setdefault("merged_duplicate_sources", []).append(absorb.get("source"))
+        if absorb.get("merged_duplicate_sources"):
+            keep_cur["merged_duplicate_sources"].extend(absorb["merged_duplicate_sources"])
+        kept[match_idx] = keep_cur
+    return kept
 
 
 _LEADING_QUESTION_NO_RE = re.compile(r"^\s*\d{1,2}\s*[\.、．]")
@@ -274,7 +631,8 @@ def _merge_option_into_host(host: dict[str, Any], opt: dict[str, Any]) -> None:
 
 
 def normalize_result_items(raw_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Merge option-only shards into host questions and assign sequential numbers."""
+    """Merge duplicate/option-only shards into host questions and assign sequential numbers."""
+    raw_items = _merge_duplicate_items(raw_items)
     option_flags = [_is_option_only_item(item) for item in raw_items]
     merged_into: dict[int, list[tuple[int, dict[str, Any]]]] = {}
     dropped: set[int] = set()
@@ -337,15 +695,20 @@ def normalize_result_items(raw_items: list[dict[str, Any]]) -> list[dict[str, An
         }
         if item.get("merged_option_sources"):
             q["merged_option_sources"] = item["merged_option_sources"]
+        if item.get("merged_duplicate_sources"):
+            q["merged_duplicate_sources"] = item["merged_duplicate_sources"]
         questions.append(q)
     return questions
 
 
 def normalize_response(resp: dict[str, Any]) -> list[dict[str, Any]]:
-    """Turn Tencent Response into sequential questions with option-shard merging.
+    """Turn Tencent Response into sequential questions with nested/option normalization.
 
     A ResultList item may carry several Coord quads with CoordPageIndex; all of them
     are kept as fragments of that same question (simple cross-column / cross-page rule).
+    Nested Question[].ResultList entries are merged into their parent when the parent
+    has its own content, but an empty outer wrapper is flattened into its nested
+    children so its big bounding box never swallows multiple questions.
     Sequential question_no is assigned after merging so numbering is always 1..N in
     recognition order (not derived from fragile OCR-recognized printed numbers).
     """
@@ -361,45 +724,10 @@ def normalize_response(resp: dict[str, Any]) -> list[dict[str, Any]]:
     raw_items: list[dict[str, Any]] = []
     for qi_page, qi in enumerate(qinfos, 1):
         for rl_idx, item in enumerate(qi.get("ResultList") or [], 1):
-            q_text = _element_text(item.get("Question"))
-            opt_text = _element_text(item.get("Option"))
-            fig_text = _element_text(item.get("Figure"))
-            table_text = _element_text(item.get("Table"))
-            combined_text = "\n".join(t for t in (q_text, opt_text, fig_text, table_text) if t).strip()
-
-            coords = item.get("Coord") or []
-            coord_pages = item.get("CoordPageIndex") or []
-            fragments: list[dict[str, Any]] = []
-            for k, quad in enumerate(coords):
-                cp = int(coord_pages[k]) if k < len(coord_pages) and coord_pages[k] is not None else qi_page
-                meta = page_meta.get(cp) or page_meta[qi_page]
-                try:
-                    xs = [float(quad[p]["X"]) for p in ("LeftTop", "RightTop", "RightBottom", "LeftBottom")]
-                    ys = [float(quad[p]["Y"]) for p in ("LeftTop", "RightTop", "RightBottom", "LeftBottom")]
-                except Exception:
-                    continue
-                x0, x1 = min(xs), max(xs)
-                y0, y1 = min(ys), max(ys)
-                W = max(1.0, float(meta["Width"]))
-                H = max(1.0, float(meta["Height"]))
-                fragments.append({
-                    "page": cp,
-                    "bbox_norm": [round(x0 / W, 6), round(y0 / H, 6), round(x1 / W, 6), round(y1 / H, 6)],
-                    "bbox_api": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
-                    "coord_page_index": cp,
-                    "coord_index": k,
-                })
-            fragments.sort(key=lambda f: (f["page"], f["bbox_norm"][1], f["bbox_norm"][0]))
-            raw_items.append({
-                "page": fragments[0]["page"] if fragments else qi_page,
-                "fragments": fragments,
-                "text": combined_text,
-                "question_text": q_text,
-                "option_text": opt_text,
-                "figure_text": fig_text,
-                "table_text": table_text,
-                "source": {"qi_page": qi_page, "result_index": rl_idx},
-            })
+            if not isinstance(item, dict):
+                continue
+            source = {"qi_page": qi_page, "result_index": rl_idx}
+            raw_items.extend(_parse_result_item(item, qi_page, page_meta, source))
     return normalize_result_items(raw_items)
 
 
@@ -549,6 +877,6 @@ def _run_tencent_async_locked(page_rows: list[dict], run_dir: Path, config: dict
             "submit_elapsed_ms": submit_elapsed_ms,
             "poll_count": len(polls),
             "java_api_calls": api_calls,
-            "strategy_note": "同一 ResultList 内的多个 Coord 合并为一道题的多个片段；仅选项碎片按坐标重叠/相邻规则合并到所属题；题号按切题顺序 1..N 编号。",
+            "strategy_note": "同一 ResultList 内的多个 Coord 合并为一道题的多个片段；空的嵌套 Question[].ResultList 外层容器自动展开为子题并重新归属图示，非空父题合并子题文本；重叠的重复/仅选项碎片合并到所属题；题号按切题顺序 1..N 编号。",
         },
     )

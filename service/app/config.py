@@ -74,7 +74,7 @@ STRATEGIES = {
     "tencent_async": {
         "id": "tencent_async",
         "name": "腾讯云异步试卷切题",
-        "description": "腾讯云 OCR SubmitQuestionSplitJob / DescribeQuestionSplitJob；同一 ResultList 内的多 Coord 合并为一道题的多片段，仅选项碎片按坐标重叠/相邻规则合并到所属题，题号按切题顺序 1..N 编号，不做扩框/涂白等额外后处理。",
+        "description": "腾讯云 OCR SubmitQuestionSplitJob / DescribeQuestionSplitJob；同一 ResultList 内的多 Coord 合并为一道题的多片段；空的嵌套 Question[].ResultList 外层容器自动展开为子题并重归属图示，非空父题合并子题文本；重叠的重复/仅选项碎片合并到所属题；题号按切题顺序 1..N 编号，不做扩框/涂白等额外后处理。",
         "cost_hint": "按页计费，刊例价 ¥0.24/页；首次开通可能有 1,000 页共享免费包，实际现金可能为 0。",
     },
     "workflow_7bad": {
