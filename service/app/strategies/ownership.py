@@ -1523,7 +1523,115 @@ def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[
             bt_s["rehome_reason"] = f"shell_text_ink_partner_bound_from_q{qj_old}"
             block_trace[fid] = bt_s
 
+    # G1: Narrow bracket-stroke figure fragments (e.g. detached '(' or ')' strokes emitted as
+    # column corridor. If such a narrow fragment is separated by a blank corridor from its current
+    # owner qi's retained text blocks, hand it to the nearest question on its OWN corridor side
+    # whose text line overlaps (or sits immediately next to) the bracket's vertical band.
+    n_qs_total = len(states)
+    for pg_g1, ctx_g1 in pages.items():
+        ink_g = ctx_g1.ink
+        Hg, Wg = ink_g.shape
+        font_g = float(ctx_g1.font)
+        y_lo_g, y_hi_g = int(0.12 * Hg), int(0.92 * Hg)
+        if y_hi_g <= y_lo_g:
+            continue
+        col_cnt = ink_g[y_lo_g:y_hi_g].sum(axis=0)
+        is_blank_col = col_cnt <= 2
+        corridors: list[tuple[int, int]] = []
+        c_start = None
+        min_corr_w = max(8.0, 0.45 * font_g)
+        for xx in range(Wg):
+            if is_blank_col[xx] and c_start is None:
+                c_start = xx
+            elif not is_blank_col[xx] and c_start is not None:
+                if xx - c_start >= min_corr_w:
+                    corridors.append((c_start, xx))
+                c_start = None
+        if c_start is not None and Wg - c_start >= min_corr_w:
+            corridors.append((c_start, Wg))
+        if not corridors:
+            continue
+
+        for fb in blocks:
+            if fb.get("kind") != "figure" or fb["id"] in page_number_ids or int(fb["page"]) != int(pg_g1):
+                continue
+            fid = fb["id"]
+            fw = fb["x1"] - fb["x0"]
+            fh = fb["y1"] - fb["y0"]
+            if fw > max(6.0, 0.35 * font_g) or fh < 0.35 * font_g or fh > 1.6 * font_g:
+                continue
+            qi_cur = final_owner.get(fid)
+            if qi_cur is None:
+                continue
+            cur_txts = [
+                by_id[x] for x in final_blocks.get(qi_cur, [])
+                if x in by_id and by_id[x].get("kind") == "text" and int(by_id[x].get("page")) == int(pg_g1)
+            ]
+            if not cur_txts:
+                continue
+            for gx0, gx1 in corridors:
+                fb_left_side = (fb["x1"] <= gx0 + 2) and all(t["x0"] >= gx1 - 2 for t in cur_txts)
+                fb_right_side = (fb["x0"] >= gx1 - 2) and all(t["x1"] <= gx0 + 2 for t in cur_txts)
+                if not (fb_left_side or fb_right_side):
+                    continue
+                best_qj, best_score = None, 1e18
+                for qj in range(1, n_qs_total + 1):
+                    if qj == qi_cur:
+                        continue
+                    cand_t = []
+                    for cbid in final_blocks.get(qj, []):
+                        cb = by_id.get(cbid)
+                        if not cb or cb.get("kind") != "text" or int(cb.get("page")) != int(pg_g1):
+                            continue
+                        if cbid in clean_removed_by_qi.get(qj, set()):
+                            continue
+                        if fb_left_side and cb["x1"] > gx0 + 4:
+                            continue
+                        if fb_right_side and cb["x0"] < gx1 - 4:
+                            continue
+                        yov = min(cb["y1"], fb["y1"]) - max(cb["y0"], fb["y0"])
+                        vg = max(0.0, max(fb["y0"] - cb["y1"], cb["y0"] - fb["y1"]))
+                        if yov <= 0 and vg > max(12.0, 0.7 * font_g):
+                            continue
+                        if fb_left_side:
+                            hdist = max(0.0, fb["x0"] - cb["x1"])
+                        else:
+                            hdist = max(0.0, cb["x0"] - fb["x1"])
+                        score = hdist + (0.0 if yov > 0 else 60.0 + 2.0 * vg)
+                        cand_t.append(score)
+                    if cand_t and min(cand_t) < best_score:
+                        best_score = min(cand_t)
+                        best_qj = qj
+                if best_qj is not None:
+                    if fid in final_blocks.get(qi_cur, []):
+                        final_blocks[qi_cur] = [x for x in final_blocks[qi_cur] if x != fid]
+                    lst_b = final_blocks.setdefault(best_qj, [])
+                    if fid not in lst_b:
+                        lst_b.append(fid)
+                    final_owner[fid] = best_qj
+                    shell_bound_keep.setdefault(best_qj, set()).add(fid)
+                    bt_g = dict(block_trace.get(fid) or {})
+                    bt_g["final_owner_qi"] = best_qj
+                    bt_g["rehome_reason"] = f"bracket_stroke_corridor_reassigned_from_q{qi_cur}_to_q{best_qj}"
+                    block_trace[fid] = bt_g
+                break
+
     num_pages = len(base_imgs)
+    shell_text_ids_global: set[str] = set()
+    for b in blocks:
+        if b.get("kind") != "text" or b["id"] in page_number_ids:
+            continue
+        ctx_s = pages.get(int(b["page"]))
+        if ctx_s is None:
+            continue
+        iw_s, ih_s = ctx_s.ink.shape[1], ctx_s.ink.shape[0]
+        ix0, iy0 = max(0, min(iw_s, int(b["x0"]))), max(0, min(ih_s, int(b["y0"])))
+        ix1, iy1 = max(0, min(iw_s, int(b["x1"]))), max(0, min(ih_s, int(b["y1"])))
+        if ix1 > ix0 and iy1 > iy0 and (b["x1"] - b["x0"]) >= 0.8 * float(ctx_s.font):
+            area_s = max(1, (ix1 - ix0) * (iy1 - iy0))
+            if float(ctx_s.ink[iy0:iy1, ix0:ix1].sum()) / float(area_s) < 0.045:
+                shell_text_ids_global.add(b["id"])
+
     qs_out: list[dict] = []
     states_out: list[dict] = []
     delivery_trace: dict[str, dict] = {}
@@ -1973,7 +2081,93 @@ def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[
                     support_ids=support_set,
                     other_owner_block_ids=other_owner_bids_page,
                 )
-                cleaned_pages[pi][mask] = 255
+            else:
+                mask = np.zeros((pages[pi].H, pages[pi].W), dtype=bool)
+
+            # G3: Voronoi boundary spillover cleanup (pixel-level, never changes frame geometry).
+            # Remove a small foreign fragment connected component ONLY when ALL hold:
+            #   (1) main owner is a block explicitly owned by ANOTHER question (never None/unowned,
+            #       never any block we retain in support_set);
+            #   (2) it is not part of a paired narrow-stroke "( )" answer bracket;
+            #   (3) <50% of its area lies inside our retained support block boxes;
+            #   (4) in reading-band geometry (_vband_dist) it sits with ANOTHER question's retained
+            #       text line (d_other is not None) while being either outside all of our non-shell
+            #       text line bands (d_self is None) or clearly closer to theirs (d_other+3 < d_self);
+            #   (5) small glyph scale (width <= 3*font, height <= 1.6*font).
+            # Paint ONLY the exact component ink pixels (no dilation -> zero collateral to our strokes).
+            ctx_g3 = pages[pi]
+            fnt_g3 = float(ctx_g3.font or 16.0)
+            oth_txts_g3 = other_text_boxes_map.get(pi, [])
+            own_nonshell_txts_g3 = [
+                [by_id[b]["x0"], by_id[b]["y0"], by_id[b]["x1"], by_id[b]["y1"]]
+                for b in support_set
+                if b in by_id and by_id[b].get("page") == pi and by_id[b].get("kind") == "text"
+                and b not in shell_text_ids_global
+            ]
+            own_support_boxes_g3 = [
+                [by_id[b]["x0"], by_id[b]["y0"], by_id[b]["x1"], by_id[b]["y1"]]
+                for b in support_set
+                if b in by_id and by_id[b].get("page") == pi
+            ]
+            non_shell_keep_ids_g3 = set(support_set)
+            if oth_txts_g3 and own_nonshell_txts_g3 and ctx_g3.ink.any():
+                frag_mask_g3 = pe.frag_range_mask(fp_boxes, ctx_g3.H, ctx_g3.W)
+                lab_g3, st_g3, owners_g3 = ctx_g3.owners()
+                extra_ccs: list[int] = []
+                for cid in range(1, len(st_g3)):
+                    cx, cy, cw, ch, ca = [int(v) for v in st_g3[cid]]
+                    x0c, y0c, x1c, y1c = cx, cy, cx + cw, cy + ch
+                    if x1c <= x0c or y1c <= y0c:
+                        continue
+                    c_local = (lab_g3[y0c:y1c, x0c:x1c] == cid)
+                    if not (c_local & frag_mask_g3[y0c:y1c, x0c:x1c]).any():
+                        continue
+                    if cw > 3.0 * fnt_g3 or ch > 1.6 * fnt_g3:
+                        continue
+                    ow_g3 = owners_g3.get(cid)
+                    # Strict foreign ownership only: never touch unowned residual ink (ow is None)
+                    # and never touch ink owned by any block we retain (even shell text boxes).
+                    if not isinstance(ow_g3, str) or ow_g3 in non_shell_keep_ids_g3:
+                        continue
+                    if final_owner.get(ow_g3) in (None, qi):
+                        continue
+                    # Answer-bracket pair protection: a narrow vertical stroke paired with a similar
+                    # vertical stroke 0.5~2.5*font away on the same horizontal band is part of a
+                    # "( )" answer bracket, never a stray foreign glyph.
+                    if cw <= 0.4 * fnt_g3 and ch >= 0.45 * fnt_g3:
+                        paired = False
+                        for cj in range(1, len(st_g3)):
+                            if cj == cid:
+                                continue
+                            ox, oy, ow2, oh2, _ = [int(v) for v in st_g3[cj]]
+                            if ow2 <= 0 or ow2 > 0.4 * fnt_g3 or oh2 < 0.45 * fnt_g3:
+                                continue
+                            hgap_c = max(ox - x1c, x0c - (ox + ow2), 0)
+                            vov_c = min(y1c, oy + oh2) - max(y0c, oy)
+                            if 0.5 * fnt_g3 <= hgap_c <= 2.5 * fnt_g3 and vov_c >= 0.5 * min(ch, oh2):
+                                paired = True
+                                break
+                        if paired:
+                            continue
+                    comp_area_g3 = max(1, int(c_local.sum()))
+                    in_own_px = 0
+                    for kx0, ky0, kx1, ky1 in own_support_boxes_g3:
+                        ax0, ay0 = max(x0c, int(kx0)), max(y0c, int(ky0))
+                        ax1, ay1 = min(x1c, int(kx1)), min(y1c, int(ky1))
+                        if ax1 > ax0 and ay1 > ay0:
+                            in_own_px += int((lab_g3[ay0:ay1, ax0:ax1] == cid).sum())
+                    if in_own_px * 2 >= comp_area_g3:
+                        continue
+                    cb_g3 = [x0c, y0c, x1c, y1c]
+                    d_oth = _vband_dist(cb_g3, oth_txts_g3, fnt_g3)
+                    d_self = _vband_dist(cb_g3, own_nonshell_txts_g3, fnt_g3)
+                    if d_oth is not None and (d_self is None or d_oth + 3.0 < d_self):
+                        extra_ccs.append(cid)
+                if extra_ccs:
+                    g3_cc_mask = np.isin(lab_g3, extra_ccs) & frag_mask_g3 & (ctx_g3.ink > 0)
+                    mask = mask | g3_cc_mask
+
+            cleaned_pages[pi][mask] = 255
 
         erased_by_reason: dict[str, list[str]] = {}
         for bid in sorted(erase_bids_all, key=_bid_sort_key):
