@@ -835,6 +835,42 @@ def _compute_precise_erase_mask(ctx, frags_on_page: list[list[float]],
             keep_boxes.append((float(kb["x0"]), float(kb["y0"]), float(kb["x1"]), float(kb["y1"])))
     keep_boxes_for_fn = [list(kb) for kb in keep_boxes]
 
+    # Retained text line-bands: inline glyphs/punctuation sitting just outside a kept
+    # text box (e.g. trailing "0," missed by a narrow OCR box) belong to that retained
+    # row, not to an overlapping foreign block. Protect them and their halo from erasure.
+    font_ctx = float(ctx.font or 16.0)
+    bridge_x_tol = max(10.0, 0.85 * font_ctx)
+    keep_text_bands = []
+    for kid in keep_ids:
+        kb = by_id.get(kid)
+        if not kb or kb.get("page") != ctx.page or kb.get("kind") != "text":
+            continue
+        kx0, ky0, kx1, ky1 = [float(kb[k]) for k in ("x0", "y0", "x1", "y1")]
+        ix0, iy0 = max(0, int(kx0)), max(0, int(ky0))
+        ix1, iy1 = min(W, int(kx1)), min(H, int(ky1))
+        rows = np.where((ctx.ink[iy0:iy1, ix0:ix1] > 0).any(axis=1))[0] if (ix1 > ix0 and iy1 > iy0) else np.array([], dtype=int)
+        if rows.size:
+            kcy0, kcy1 = iy0 + float(rows.min()), iy0 + float(rows.max()) + 1.0
+        else:
+            kcy0, kcy1 = ky0, ky1
+        keep_text_bands.append((kx0, ky0, kx1, ky1, kcy0, kcy1))
+
+    def _is_bridge_protected(x0: int, y0: int, x1: int, y1: int) -> bool:
+        ccy = 0.5 * (y0 + y1)
+        ch = max(1, y1 - y0)
+        for (kx0, ky0, kx1, ky1, kcy0, kcy1) in keep_text_bands:
+            band_yc = 0.5 * (kcy0 + kcy1)
+            h_core = max(6.0, kcy1 - kcy0)
+            v_ov = min(y1, kcy1) - max(y0, kcy0)
+            same_band = (v_ov >= 0.3 * ch) or (abs(ccy - band_yc) <= max(5.0, 0.55 * h_core))
+            if not same_band:
+                continue
+            if (-3.0 <= (x0 - kx1) <= bridge_x_tol) or (-3.0 <= (kx0 - x1) <= bridge_x_tol):
+                return True
+        return False
+
+    bridge_cc_ids: set[int] = set()
+
     erase_boxes_local = []
     for bid in erase_bids:
         eb = by_id.get(bid)
@@ -867,6 +903,9 @@ def _compute_precise_erase_mask(ctx, frags_on_page: list[list[float]],
                 keep_overlap_px += int((sub_lab[ay0 - y0:ay1 - y0, ax0 - x0:ax1 - x0] == cid).sum())
         if ow in keep_ids or keep_overlap_px * 2 >= comp_area:
             continue  # protected stroke belonging to kept blocks
+        if _is_bridge_protected(x0, y0, x1, y1):
+            bridge_cc_ids.add(cid)
+            continue  # inline glyph hugging a retained text line; never erase
 
         cb = [x0, y0, x1, y1]
         if ow in erase_bids:
@@ -951,7 +990,7 @@ def _compute_precise_erase_mask(ctx, frags_on_page: list[list[float]],
     # Final hard guard: never overwrite dark ink belonging to kept components (connected component exact).
     keep_cc_mask = np.zeros((H, W), dtype=bool)
     for cid in range(1, len(st)):
-        if owners.get(cid) in keep_ids:
+        if owners.get(cid) in keep_ids or cid in bridge_cc_ids:
             x0, y0, w0, h0 = int(st[cid][0]), int(st[cid][1]), int(st[cid][2]), int(st[cid][3])
             keep_cc_mask[y0:y0+h0, x0:x0+w0] |= (lab[y0:y0+h0, x0:x0+w0] == cid)
     out &= ~cv2.dilate(keep_cc_mask.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))).astype(bool)
@@ -967,6 +1006,140 @@ def keep_overlap_rect_mask(keep_boxes, H: int, W: int, gray: np.ndarray) -> np.n
         if x1 > x0 and y1 > y0:
             m[y0:y1, x0:x1] = gray[y0:y1, x0:x1] < 200
     return m
+
+
+def _assign_orphan_answer_brackets(*, final_blocks: dict[int, list[str]], by_id: dict[str, dict],
+                                   page_number_ids: set[str], final_owner: dict[str, int | None],
+                                   pages: dict) -> dict[int, set[str]]:
+    """Deterministic assignment for answer-blank brackets missed by grouping.
+
+    In many papers the trailing answer bracket "(   )" is skipped by OCR text lines
+    and split into two thin narrow figure components (left arc and right arc).
+    Grouping models often ignore them as stray line segments, leaving them unowned
+    (final_owner is None) and outside the delivered frame. We detect such orphan
+    bracket pairs by geometry (two thin tall arcs facing each other with an empty
+    interior gap) and attach them to the question owning the nearest retained text
+    line on their left. Only unowned blocks participate (zero override of VLM claims).
+    """
+    out: dict[int, set[str]] = {}
+    # Retained text blocks by page for anchor lookup
+    text_by_qi_page: dict[int, dict[int, list[dict]]] = {}
+    for qi, bids in final_blocks.items():
+        for bid in bids:
+            b = by_id.get(bid)
+            if b and b.get("kind") == "text" and bid not in page_number_ids:
+                text_by_qi_page.setdefault(qi, {}).setdefault(int(b["page"]), []).append(b)
+
+    pages_to_scan = set()
+    for mp in text_by_qi_page.values():
+        pages_to_scan.update(mp.keys())
+
+    for pg in sorted(pages_to_scan):
+        ctx = pages.get(pg)
+        if ctx is None:
+            continue
+        fnt = float(getattr(ctx, "font", None) or 16.0)
+        gray = ctx.img
+        H, W = gray.shape
+        strips = []
+        for bid, b in by_id.items():
+            if int(b.get("page") or 0) != pg or bid in page_number_ids or final_owner.get(bid) is not None:
+                continue
+            txt = str(b.get("text") or "").strip()
+            if b.get("kind") != "figure" and txt not in ("(", ")", "（", "）"):
+                continue
+            x0, y0, x1, y1 = [float(b[k]) for k in ("x0", "y0", "x1", "y1")]
+            bw, bh = x1 - x0, y1 - y0
+            if bw < 1 or bw > max(7.0, 0.5 * fnt):
+                continue
+            if bh < max(6.0, 0.45 * fnt) or bh > max(26.0, 1.7 * fnt):
+                continue
+            if bh / max(1.0, bw) < 2.2:
+                continue
+            strips.append(dict(bid=bid, x0=x0, y0=y0, x1=x1, y1=y1, h=bh, yc=0.5 * (y0 + y1)))
+        if len(strips) < 2:
+            continue
+
+        # Candidate pairs scored by alignment quality (lower is better)
+        pair_cands = []
+        for i in range(len(strips)):
+            L = strips[i]
+            for j in range(len(strips)):
+                if i == j:
+                    continue
+                R = strips[j]
+                if R["x0"] < L["x1"]:
+                    continue
+                igap = R["x0"] - L["x1"]
+                if igap < max(4.0, 0.35 * fnt) or igap > max(32.0, 2.8 * fnt):
+                    continue
+                if abs(L["yc"] - R["yc"]) > 0.45 * fnt:
+                    continue
+                if abs(L["h"] - R["h"]) > 0.45 * max(L["h"], R["h"]):
+                    continue
+                # Interior must be predominantly blank (the answer-fill space).
+                ix0, ix1 = int(L["x1"]), int(R["x0"])
+                iy0, iy1 = max(0, int(min(L["y0"], R["y0"]))), min(H, int(max(L["y1"], R["y1"])))
+                if ix1 > ix0 and iy1 > iy0:
+                    inner = gray[iy0:iy1, ix0:ix1] < 170
+                    if float(inner.mean()) > 0.08:
+                        continue
+                p_box = [min(L["x0"], R["x0"]), min(L["y0"], R["y0"]),
+                         max(L["x1"], R["x1"]), max(L["y1"], R["y1"])]
+                pyc = 0.5 * (p_box[1] + p_box[3])
+                # Pair quality: prefer tighter vertical alignment and typical bracket spacing
+                q_score = abs(L["yc"] - R["yc"]) + 0.1 * abs(igap - 1.2 * fnt)
+                pair_cands.append((q_score, L, R, p_box, pyc))
+
+        pair_cands.sort(key=lambda x: x[0])
+        used_s: set[str] = set()
+        pairs = []
+        for (_qs, L, R, p_box, pyc) in pair_cands:
+            if L["bid"] in used_s or R["bid"] in used_s:
+                continue
+            used_s.add(L["bid"])
+            used_s.add(R["bid"])
+            pairs.append((L, R, p_box, pyc))
+
+        # For each pair find its best left-side retained text anchor among all questions.
+        # Filter eligibility BEFORE minimizing cost so a closer-in-x lower row (e.g. an option
+        # line below the stem) cannot steal best_cost and then fail the vertical gate.
+        max_dy = max(18.0, 1.3 * fnt)
+        max_dx = max(300.0, 20.0 * fnt)
+        anchor_cands = []
+        for L, R, p_box, pyc in pairs:
+            px0 = p_box[0]
+            for qi, mp in text_by_qi_page.items():
+                tbs = mp.get(pg) or []
+                best_cost = None
+                for kb in tbs:
+                    if kb["x1"] > px0 + max(4.0, 0.3 * fnt):
+                        continue  # anchor must lie on the left of the bracket
+                    dy = max(0.0, float(kb["y0"]) - pyc, pyc - float(kb["y1"]))
+                    dx = max(0.0, px0 - float(kb["x1"]))
+                    if dy > max_dy or dx > max_dx:
+                        continue
+                    cost = 2.0 * dy + 0.25 * dx
+                    if best_cost is None or cost < best_cost:
+                        best_cost = cost
+                if best_cost is not None:
+                    anchor_cands.append((best_cost, qi, L["bid"], R["bid"], pyc))
+
+        anchor_cands.sort(key=lambda x: (x[0], x[2]))
+        claimed_pairs: set[tuple[str, str]] = set()
+        claimed_qi_yc: dict[int, list[float]] = {}
+        for (_cost, qi, bid_l, bid_r, pyc) in anchor_cands:
+            key = (bid_l, bid_r)
+            if key in claimed_pairs:
+                continue
+            # One location per question: never give a question two distinct vertical bracket pairs.
+            prev_ycs = claimed_qi_yc.get(qi, [])
+            if any(abs(prev_y - pyc) > max(12.0, 1.2 * fnt) for prev_y in prev_ycs):
+                continue
+            claimed_pairs.add(key)
+            claimed_qi_yc.setdefault(qi, []).append(pyc)
+            out.setdefault(qi, set()).update((bid_l, bid_r))
+    return out
 
 
 def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[str, dict],
@@ -990,6 +1163,10 @@ def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[
 
     block_trace = block_trace or {}
     rescue_owner = rescue_owner or {}
+    bracket_extra_by_qi = _assign_orphan_answer_brackets(
+        final_blocks=final_blocks, by_id=by_id, page_number_ids=page_number_ids,
+        final_owner=final_owner, pages=pages,
+    )
 
     for qi, st in enumerate(states, 1):
         q = st["q"]
@@ -1006,7 +1183,8 @@ def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[
         #   S (final owned blocks) + unremoved figure fragments sitting in the SAME physical
         #   line band as S (vertical overlap or tiny gap <= max(6, 0.45*font)), so shrinking
         #   the box never cuts off fractions / radicals / braces hugging kept text lines.
-        support_set = set(S_set)
+        bracket_extra_ids = bracket_extra_by_qi.get(qi, set())
+        support_set = set(S_set) | bracket_extra_ids
         min_sy0 = min((by_id[bid]["y0"] for bid in S if bid in by_id), default=None)
         max_sy1 = max((by_id[bid]["y1"] for bid in S if bid in by_id), default=None)
         max_band_gap_ratio = 0.45
@@ -1125,17 +1303,51 @@ def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[
                     cand_erase.add(bid)
                     erase_reason_map[bid] = "dangling_figure_outside_body"
 
-        selected_support = [by_id[bid] for bid in sorted(support_set, key=lambda x: _bid_sort_key(x))]
-        if selected_support:
-            frags_meta = make_fragments(
-                selected_support, pages, pe, page_number_ids, all_blocks=blocks,
+        def _compute_frags(sset):
+            sel = [by_id[bid] for bid in sorted(sset, key=lambda x: _bid_sort_key(x))]
+            if not sel:
+                return [dict(page=f["page"], column=f["column"], bbox=list(f["bbox"])) for f in st["frags"]]
+            fm = make_fragments(
+                sel, pages, pe, page_number_ids, all_blocks=blocks,
                 rescue_ids=rescue_ids_this - cand_erase,
-                foreign_ids=(foreign_ids - support_set) | set(),
+                foreign_ids=(foreign_ids - sset) | set(),
             )
-            frags = [dict(page=f["page"], column=f["column"], bbox=f["bbox"]) for f in frags_meta]
-        else:
-            fallback_empty = True
-            frags = [dict(page=f["page"], column=f["column"], bbox=list(f["bbox"])) for f in st["frags"]]
+            return [dict(page=f["page"], column=f["column"], bbox=f["bbox"]) for f in fm]
+
+        frags = _compute_frags(support_set)
+        if bracket_extra_ids:
+            # Safety invariant: attaching answer brackets may widen the box horizontally to
+            # include the brackets, but must NOT push its top/bottom edge down/up into a
+            # neighbouring question. Revert to non-bracket geometry if vertical growth is large.
+            base_frags = _compute_frags(set(support_set) - bracket_extra_ids)
+
+            def _page_y_bounds(fl):
+                by_p = {}
+                for f in fl:
+                    pg_f = int(f["page"])
+                    y0f, y1f = float(f["bbox"][1]), float(f["bbox"][3])
+                    if pg_f not in by_p:
+                        by_p[pg_f] = [y0f, y1f]
+                    else:
+                        by_p[pg_f][0] = min(by_p[pg_f][0], y0f)
+                        by_p[pg_f][1] = max(by_p[pg_f][1], y1f)
+                return by_p
+
+            b_yb = _page_y_bounds(base_frags)
+            n_yb = _page_y_bounds(frags)
+            vertical_violation = False
+            for pg_f, (by0f, by1f) in b_yb.items():
+                if pg_f in n_yb:
+                    fnt_f = float(getattr(pages.get(pg_f), "font", None) or 16.0)
+                    tol_y = max(8.0, 0.6 * fnt_f)
+                    ny0f, ny1f = n_yb[pg_f]
+                    if ny0f < by0f - tol_y or ny1f > by1f + tol_y:
+                        vertical_violation = True
+                        break
+            if vertical_violation:
+                support_set -= bracket_extra_ids
+                bracket_extra_ids = set()
+                frags = base_frags
 
         # Pass all cand_erase blocks on pages present in frags to the mask builder;
         # _compute_precise_erase_mask intersects EACH CONNECTED COMPONENT (not the coarse
@@ -1186,7 +1398,7 @@ def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[
         )
         qs_out.append(q2)
         states_out.append(dict(qi=qi, frags=frags, full_image=out_rel, final_img=final_img,
-                               erased=erased_by_reason, fallback_empty=not bool(selected_support)))
+                               erased=erased_by_reason, fallback_empty=not bool(support_set)))
         delivery_trace[str(q["number"])] = delivery_trace.get(str(q["number"]), [])
         delivery_trace[str(q["number"])].append({
             "qi": qi,
@@ -1195,9 +1407,10 @@ def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[
             "final_bboxes": [f["bbox"] for f in frags],
             "final_block_ids": S,
             "support_block_ids": sorted(support_set, key=_bid_sort_key),
+            "answer_bracket_attached_ids": sorted(bracket_extra_ids, key=_bid_sort_key),
             "clean_vlm_removed": sorted(clean_removed, key=_bid_sort_key),
             "erased_in_delivery": erased_by_reason,
-            "fallback_empty": not bool(selected_support),
+            "fallback_empty": not bool(support_set),
         })
 
     return qs_out, states_out, delivery_trace

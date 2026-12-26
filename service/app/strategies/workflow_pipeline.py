@@ -1176,6 +1176,233 @@ def _build_page_blocks_no_columns(bc, bcs, v6, im, qlines, font, page, colno=1):
     return blocks
 
 
+def _assess_ocr_anchor_drift(im: Image.Image, qlines: list[dict], font: int) -> dict:
+    """Decide whether OCR line y-anchors are already trustworthy on this page.
+
+    Vertical full-column OCR normally returns accurate row boxes. Legacy global
+    monotonic realignment was built for narrow grid-split OCR chunks whose boxes
+    drifted by 1-2 line heights; running it on trustworthy anchors forces correct
+    boxes onto neighbouring ink bands (e.g. pulling option (C) 35px down into the
+    next question's formula). We only allow global realignment when the page shows
+    systematic, large-magnitude vertical drift across many rows.
+    """
+    gray = np.array(im.convert("L"))
+    H, _W = gray.shape
+    fnt = float(font or 16.0)
+    dys = []
+    search_half = max(20, int(round(2.0 * fnt)))
+    for q in qlines:
+        if len(str(q.get("text") or "").strip()) <= 2:
+            continue
+        x0 = max(0, int(round(q["x0"])))
+        x1 = min(int(im.width), int(round(q["x1"])))
+        y0, y1 = float(q["y0"]), float(q["y1"])
+        if x1 <= x0 + 4:
+            continue
+        wy0 = max(0, int(round(y0)) - search_half)
+        wy1 = min(H, int(round(y1)) + search_half)
+        bands = _find_ink_bands(gray, x0, x1, wy0, wy1, min_ink=2, gap_merge=1)
+        if not bands:
+            continue
+        cy = 0.5 * (y0 + y1)
+        # Distance from OCR box center to nearest ink band (0 if inside a band).
+        best_d = None
+        for by0, by1 in bands:
+            if by0 <= cy <= by1:
+                d = 0.0
+            else:
+                d = min(abs(cy - by0), abs(cy - by1))
+            best_d = d if best_d is None else min(best_d, d)
+        if best_d is not None:
+            dys.append(float(best_d))
+    if not dys:
+        return {"skip_realign": True, "reason": "no_bands_keep_ocr_anchor"}
+    dys_s = sorted(dys)
+    med_d = dys_s[len(dys_s) // 2]
+    big_thresh = max(10.0, 0.85 * fnt)
+    big_ratio = sum(1 for d in dys if d > big_thresh) / len(dys)
+    skip = (med_d <= max(6.0, 0.45 * fnt)) or (big_ratio < 0.30)
+    return dict(skip_realign=skip, median_center_to_ink_dist=round(med_d, 2),
+                large_offset_ratio=round(big_ratio, 3),
+                reason="ocr_anchor_trustworthy" if skip else "systematic_ocr_drift_suspected")
+
+
+def _clamp_realign_displacement(orig: list[dict], realigned: list[dict], font: int) -> list[dict]:
+    """Hard safety bound on legacy realign: pure bounded translation, never squash lines."""
+    out = []
+    fnt = float(font or 16.0)
+    max_shift = max(20.0, 1.6 * fnt)
+    for o, r in zip(orig, realigned):
+        ny0, ny1 = float(r["y0"]), float(r["y1"])
+        dy = 0.5 * (ny0 + ny1) - 0.5 * (float(o["y0"]) + float(o["y1"]))
+        dy = max(-max_shift, min(max_shift, dy))
+        h = float(o["y1"]) - float(o["y0"])
+        ny0_c = float(o["y0"]) + dy
+        out.append(dict(r, y0=ny0_c, y1=ny0_c + h))
+    return out
+
+
+def _bridge_extend_text_blocks(im: Image.Image, page_blocks: list[dict], font: int) -> dict:
+    """Recall-first inline ink envelope extension for text blocks.
+
+    OCR sometimes recognises the trailing characters of a formula (e.g. "0,") in
+    `text` while its returned bbox stops 10-20px short. Once outside the box, the
+    glyph can be swallowed by a neighbouring block or turned into an orphan figure
+    fragment that clean later erases. This pass extends each text box ONLY
+    horizontally (y-range untouched) along its own line band by bridging small
+    character gaps (<= 0.6*font) up to a hard cap (~1.0*font) and never entering
+    another same-line text block's box. Tiny figure fragments fully covered by an
+    extended text box are absorbed to avoid duplicate overlapping blocks fighting
+    over the same stroke during clean erasure.
+    """
+    gray = np.array(im.convert("L"))
+    H, W = gray.shape
+    fnt = float(font or 16.0)
+    ink = (gray < 170).astype("uint8")
+    n, lab, st, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    texts = [b for b in page_blocks if b.get("kind") == "text"]
+    if not texts:
+        return dict(bridge_extended_text=0, absorbed_tiny_figures=0)
+
+    max_ext = max(14.0, 1.0 * fnt)
+    bridge_gap = max(8.0, 0.6 * fnt)
+    max_cc_w = max(3.5 * fnt, 56.0)
+    max_cc_h_ratio = 1.6
+
+    orig_boxes = {id(b): [float(b["x0"]), float(b["y0"]), float(b["x1"]), float(b["y1"])] for b in texts}
+    n_extended = 0
+
+    for b in texts:
+        ox0, oy0, ox1, oy1 = orig_boxes[id(b)]
+        bh = max(6.0, oy1 - oy0)
+        # Other same-line text blocks (vertical overlap >= 30% of smaller height).
+        same_line_others = []
+        for t in texts:
+            if t is b:
+                continue
+            ty0, ty1 = float(t["y0"]), float(t["y1"])
+            th = max(1.0, ty1 - ty0)
+            yov = min(oy1, ty1) - max(oy0, ty0)
+            if yov >= 0.30 * min(bh, th):
+                same_line_others.append((float(t["x0"]), float(t["x1"])))
+        right_caps = [tx0 for (tx0, _tx1) in same_line_others if tx0 >= ox1 - 0.2 * bh]
+        left_caps = [tx1 for (_tx0, tx1) in same_line_others if tx1 <= ox0 + 0.2 * bh]
+        x_cap_right = min([ox1 + max_ext] + [c - 3.0 for c in right_caps])
+        x_cap_left = max([ox0 - max_ext] + [c + 3.0 for c in left_caps])
+
+        # Precompute core ink y-band of b inside its original box
+        bx0i, bx1i = max(0, int(ox0)), min(W, int(ox1))
+        by0i, by1i = max(0, int(oy0)), min(H, int(oy1))
+        core_rows = np.where(ink[by0i:by1i, bx0i:bx1i].any(axis=1))[0] if bx1i > bx0i and by1i > by0i else np.array([], dtype=int)
+        if core_rows.size:
+            kcy0, kcy1 = by0i + float(core_rows.min()), by0i + float(core_rows.max()) + 1.0
+        else:
+            kcy0, kcy1 = oy0, oy1
+        band_cy = 0.5 * (kcy0 + kcy1)
+
+        # Collect candidate CCs in the horizontal reach of this line.
+        wx0 = max(0, int(x_cap_left) - 2)
+        wx1 = min(W, int(x_cap_right) + 3)
+        wy0 = max(0, int(min(oy0, kcy0)) - 3)
+        wy1 = min(H, int(max(oy1, kcy1)) + 4)
+        if wx1 <= wx0 or wy1 <= wy0:
+            continue
+        cids = [int(v) for v in np.unique(lab[wy0:wy1, wx0:wx1]) if int(v) > 0]
+        cand = []
+        for cid in cids:
+            cx, cy, cw, ch, ca = [float(v) for v in st[cid]]
+            cx1, cy1 = cx + cw, cy + ch
+            if ca < 2:
+                continue
+            if cw > max_cc_w or ch > max(max_cc_h_ratio * bh, 2.2 * fnt):
+                continue
+            yov = min(oy1, cy1) - max(oy0, cy)
+            ccy = 0.5 * (cy + cy1)
+            if yov < 0.2 * ch and abs(ccy - band_cy) > 0.5 * max(bh, ch):
+                continue
+            # Exclude CCs whose main ink already lies inside another text block box.
+            cmask = (lab[int(cy):int(cy1), int(cx):int(cx1)] == cid)
+            inside_other_max = 0
+            for t in texts:
+                if t is b:
+                    continue
+                tbx0, tby0, tbx1, tby1 = [int(t[k]) for k in ("x0", "y0", "x1", "y1")]
+                ax0, ay0 = max(int(cx), tbx0), max(int(cy), tby0)
+                ax1, ay1 = min(int(cx1), tbx1), min(int(cy1), tby1)
+                if ax1 > ax0 and ay1 > ay0:
+                    sub_c = (lab[ay0:ay1, ax0:ax1] == cid)
+                    inside_other_max = max(inside_other_max, int(sub_c.sum()))
+            if inside_other_max >= 0.5 * max(1.0, ca):
+                continue
+            cand.append((cx, cx1, cy, cy1, ca, cmask))
+
+        # Right bridge
+        cur_x1 = ox1
+        right_cands = sorted([c for c in cand if c[1] > ox1], key=lambda c: c[0])
+        for (cx, cx1, _cy, _cy1, _ca, _cm) in right_cands:
+            if cx > x_cap_right:
+                break
+            if cx - cur_x1 <= bridge_gap:
+                cur_x1 = max(cur_x1, min(cx1, x_cap_right))
+            else:
+                break
+        # Left bridge
+        cur_x0 = ox0
+        left_cands = sorted([c for c in cand if c[0] < ox0], key=lambda c: -c[1])
+        for (cx, cx1, _cy, _cy1, _ca, _cm) in left_cands:
+            if cx1 < x_cap_left:
+                break
+            if cur_x0 - cx1 <= bridge_gap:
+                cur_x0 = min(cur_x0, max(cx, x_cap_left))
+            else:
+                break
+        nx0, nx1 = int(round(cur_x0)), int(round(cur_x1))
+        if (nx0, nx1) != (int(ox0), int(ox1)):
+            b["x0"], b["x1"] = nx0, nx1
+            n_extended += 1
+
+    # Absorb tiny figure fragments whose ink is now enclosed by extended text boxes.
+    ext_text_boxes = [(float(b["x0"]), float(b["y0"]), float(b["x1"]), float(b["y1"])) for b in texts]
+    max_fw = max(36.0, 2.5 * fnt)
+    max_fh = max(28.0, 1.8 * fnt)
+    keep_blocks = []
+    n_absorbed = 0
+    for b in page_blocks:
+        if b.get("kind") != "figure":
+            keep_blocks.append(b)
+            continue
+        fw = float(b["x1"] - b["x0"])
+        fh = float(b["y1"] - b["y0"])
+        if fw > max_fw or fh > max_fh:
+            keep_blocks.append(b)
+            continue
+        fx0, fy0, fx1, fy1 = int(b["x0"]), int(b["y0"]), int(b["x1"]), int(b["y1"])
+        fx0, fy0 = max(0, fx0), max(0, fy0)
+        fx1, fy1 = min(W, fx1), min(H, fy1)
+        if fx1 <= fx0 or fy1 <= fy0:
+            keep_blocks.append(b)
+            continue
+        sub_ink = ink[fy0:fy1, fx0:fx1]
+        tot = int(sub_ink.sum())
+        if tot <= 0:
+            keep_blocks.append(b)
+            continue
+        cover = np.zeros_like(sub_ink, dtype=bool)
+        for (tx0, ty0, tx1, ty1) in ext_text_boxes:
+            ax0, ay0 = max(fx0, int(tx0)), max(fy0, int(ty0))
+            ax1, ay1 = min(fx1, int(tx1)), min(fy1, int(ty1))
+            if ax1 > ax0 and ay1 > ay0:
+                cover[ay0 - fy0:ay1 - fy0, ax0 - fx0:ax1 - fx0] = True
+        cov_ratio = float((cover & (sub_ink > 0)).sum()) / float(tot)
+        if cov_ratio >= 0.65:
+            n_absorbed += 1
+            continue
+        keep_blocks.append(b)
+
+    page_blocks[:] = keep_blocks
+    return dict(bridge_extended_text=n_extended, absorbed_tiny_figures=n_absorbed)
+
+
 def build_candidates_no_columns(work: Path, input_dir: Path, images: list[str], task_id: int = 1):
     """Build whole-page candidates (no column split), then apply pseudo-figure filter."""
     bc = _load(SCRIPTS / "A1-11/build_candidates.py", f"wf_bc_{work.name}")
@@ -1203,11 +1430,20 @@ def build_candidates_no_columns(work: Path, input_dir: Path, images: list[str], 
         hs = sorted(y1 - y0 for q in qlines if len(q.get("text", "").strip()) > 2)
         font = int(np.median(hs)) if hs else 28
         raw_ref = [dict(q) for q in qlines]
-        qlines, align_stat = _realign_ocr_lines_to_ink(im, qlines, font)
-        qlines, hi_changed = _refine_hanging_indent_lines(im, raw_ref, qlines, font)
-        align_stat["hanging_indent_fixed"] = hi_changed
+        drift_info = _assess_ocr_anchor_drift(im, qlines, font)
+        if drift_info.get("skip_realign"):
+            qlines = [dict(q) for q in raw_ref]
+            align_stat = dict(drift_info, aligned=0, hanging_indent_fixed=0)
+        else:
+            qlines, align_stat = _realign_ocr_lines_to_ink(im, qlines, font)
+            qlines = _clamp_realign_displacement(raw_ref, qlines, font)
+            qlines, hi_changed = _refine_hanging_indent_lines(im, raw_ref, qlines, font)
+            align_stat.update(drift_info)
+            align_stat["hanging_indent_fixed"] = hi_changed
         alignment_stats.append({"page": pi, **align_stat})
         page_blocks = _build_page_blocks_no_columns(bc, bcs, v6, im, qlines, font, pi)
+        bridge_stats = _bridge_extend_text_blocks(im, page_blocks, font)
+        alignment_stats[-1].update(bridge_stats)
         page_blocks, _sf_stats, dropped = bcs.split_absorb_furniture(im, page_blocks)
         for r in dropped:
             furniture.append(dict(page=pi, bbox=[int(r[0]), int(r[1]), int(r[2]), int(r[3])]))
