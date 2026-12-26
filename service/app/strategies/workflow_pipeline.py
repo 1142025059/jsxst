@@ -162,13 +162,16 @@ def _realign_ocr_lines_to_ink(im: Image.Image, qlines: list[dict], font: int):
     """
     gray = np.array(im.convert("L"))
     H, W = gray.shape
-    window = max(24, int(round(3.2 * font)))
+    hs = sorted(float(q["y1"]) - float(q["y0"]) for q in qlines
+                if len(str(q.get("text", "")).strip()) > 2)
+    text_h = hs[len(hs) // 2] if hs else float(font)
+    window = max(24, int(round(3.2 * font)), int(round(3.2 * text_h)))
     out = [dict(q) for q in qlines]
     original = [(float(q["y0"]), float(q["y1"])) for q in out]
     strips = _find_column_strips(gray)
     min_band_h = max(3.0, 0.25 * font)
     max_band_h = max(3.5 * font, 60.0)
-    max_shift = max(8.0, 2.6 * font)
+    max_shift = max(8.0, 2.6 * font, 2.8 * text_h)
     gap_limit = max(10.0, 0.8 * font)
     max_candidate_gap = max(8.0, 1.0 * font)
     tall_tokens = ("\\frac", "\\dfrac", "\\tfrac", "\\sqrt", "\\sum",
@@ -239,23 +242,34 @@ def _realign_ocr_lines_to_ink(im: Image.Image, qlines: list[dict], font: int):
                 # the whole x-span. Split such taller-than-one-line bands at
                 # their low-ink horizontal valleys before discarding edge
                 # clipped bands / applying height limits.
-                pieces = [(raw_y0, raw_y1)]
-                if raw_y1 - raw_y0 > 1.8 * font:
-                    cuts = split_valleys(raw_y0, raw_y1, x0, x1)
-                    if cuts:
-                        bounds = [raw_y0] + cuts + [raw_y1]
-                        pieces = [(bounds[j], bounds[j + 1])
-                                  for j in range(len(bounds) - 1)]
+                raw_bh = raw_y1 - raw_y0
+                pieces: list[tuple[int, int, bool]] = [(raw_y0, raw_y1, False)]
+                if raw_bh > 1.8 * font:
+                    if (has_tall_delimiter(raw_y0, raw_y1, x0, x1)
+                            and not has_multiple_dense_text_rows(raw_y0, raw_y1, x0, x1)):
+                        # A single text row containing a multi-line cases brace:
+                        # the narrow formula rows inside the brace are not
+                        # separate OCR rows.  Splitting them into phantom bands
+                        # shifts every following OCR row in the column by one
+                        # band.  If the band instead spans two full-width text
+                        # rows (both dense), keep normal valley splitting.
+                        pieces = [(raw_y0, raw_y1, True)]
+                    else:
+                        cuts = split_valleys(raw_y0, raw_y1, x0, x1)
+                        if cuts:
+                            bounds = [raw_y0] + cuts + [raw_y1]
+                            pieces = [(bounds[j], bounds[j + 1], False)
+                                      for j in range(len(bounds) - 1)]
                 # A tall fraction is often returned as numerator band,
                 # 1-4px-thick fraction bar band, denominator band. Merge the
                 # triple so the formula row is not aligned to only one half.
-                merged_pieces: list[tuple[int, int]] = []
+                merged_pieces: list[tuple[int, int, bool]] = []
                 pi = 0
                 while pi < len(pieces):
                     if pi + 2 < len(pieces):
-                        a0, a1 = pieces[pi]
-                        m0, m1 = pieces[pi + 1]
-                        b0, b1 = pieces[pi + 2]
+                        a0, a1, _ = pieces[pi]
+                        m0, m1, _ = pieces[pi + 1]
+                        b0, b1, _ = pieces[pi + 2]
                         max_bar_gap = max(8.0, 0.35 * font)
                         thin_bar = m1 - m0 <= max(2.0, 0.25 * font)
                         if thin_bar and m0 - a1 <= max_bar_gap and b0 - m1 <= max_bar_gap:
@@ -265,14 +279,14 @@ def _realign_ocr_lines_to_ink(im: Image.Image, qlines: list[dict], font: int):
                                 bar_wide = bar_cols.size > 0 and float(bar_cols.mean()) >= 0.25
                             else:
                                 bar_wide = False
-                            if bar_wide and b1 - a0 <= max_band_h:
-                                merged_pieces.append((a0, b1))
+                            if bar_wide and b1 - a0 <= max(max_band_h, 5.5 * font, 80.0):
+                                merged_pieces.append((a0, b1, False))
                                 pi += 3
                                 continue
                     merged_pieces.append(pieces[pi])
                     pi += 1
                 pieces = merged_pieces
-                for by0, by1 in pieces:
+                for by0, by1, allow_tall in pieces:
                     # A band touching a non-page-boundary window edge is
                     # clipped by the search window, not a real band boundary;
                     # ignore that piece. Other interior pieces of a split tall
@@ -282,7 +296,10 @@ def _realign_ocr_lines_to_ink(im: Image.Image, qlines: list[dict], font: int):
                     if wy1 < H and by1 >= wy1:
                         continue
                     bh = by1 - by0
-                    if bh < min_band_h or bh > max_band_h:
+                    if bh < min_band_h:
+                        continue
+                    max_bh = max(max_band_h, 5.5 * font, 80.0) if allow_tall else max_band_h
+                    if bh > max_bh:
                         continue
                     cols = (gray[by0:by1, max(0, x0):min(W, x1)] < 170).any(axis=0)
                     if cols.size and int(cols.sum()) < 3:
@@ -323,6 +340,54 @@ def _realign_ocr_lines_to_ink(im: Image.Image, qlines: list[dict], font: int):
             if c - by0 >= min_part and by1 - c >= min_part:
                 valleys.append(c)
         return sorted(set(valleys))
+
+    def has_tall_delimiter(by0: int, by1: int, x0: int, x1: int) -> bool:
+        """Whether a tall ink band contains a narrow vertical math delimiter
+        (cases brace, big bracket/absolute bar, radical) spanning the band."""
+        bh = by1 - by0
+        xa, xb = max(0, x0), min(W, x1)
+        if bh < 2.0 * font or xb <= xa:
+            return False
+        sub = (gray[by0:by1, xa:xb] < 170).astype("uint8")
+        if sub.size == 0 or int(sub.sum()) == 0:
+            return False
+        n, _lab, stats, _ = cv2.connectedComponentsWithStats(sub, connectivity=8)
+        min_h = max(1.8 * font, 0.45 * bh)
+        max_w = max(1.0 * font, 12.0)
+        for k in range(1, n):
+            w = int(stats[k, cv2.CC_STAT_WIDTH])
+            h = int(stats[k, cv2.CC_STAT_HEIGHT])
+            if h >= min_h and w <= max_w and w <= 0.25 * (xb - xa):
+                return True
+        return False
+
+    def has_multiple_dense_text_rows(by0: int, by1: int, x0: int, x1: int) -> bool:
+        """Whether the band contains >=2 separate full-density text rows."""
+        xa, xb = max(0, x0), min(W, x1)
+        if xb <= xa:
+            return False
+        row = (gray[by0:by1, xa:xb] < 170).sum(axis=1)
+        peak = int(row.max()) if row.size else 0
+        if peak < 6:
+            return False
+        dense = row >= max(3.0, 0.28 * peak)
+        runs = 0
+        started = False
+        gap = 0
+        for v in dense:
+            if v:
+                if not started:
+                    if runs == 0 or gap >= 2:
+                        runs += 1
+                    started = True
+                gap = 0
+            else:
+                if started:
+                    started = False
+                    gap = 1
+                else:
+                    gap += 1
+        return runs >= 2
 
     def band_cost(ry0: float, ry1: float, band: dict) -> tuple[float, float]:
         by0, by1 = float(band["y0"]), float(band["y1"])
@@ -417,8 +482,17 @@ def _realign_ocr_lines_to_ink(im: Image.Image, qlines: list[dict], font: int):
             cl["y0"], cl["y1"], cl["x0"], cl["x1"] = rep[:4]
             cl["weight"] = rep[4]
             cl["valleys"] = split_valleys(cl["y0"], cl["y1"], cl["x0"], cl["x1"])
-            cap_h = max(1, int((cl["y1"] - cl["y0"]) // max(1.0, 0.65 * font)))
-            cl["cap"] = min(cap_h, len(cl["valleys"]) + 1)
+            cl["tall_delim"] = (
+                has_tall_delimiter(cl["y0"], cl["y1"], cl["x0"], cl["x1"])
+                and not has_multiple_dense_text_rows(cl["y0"], cl["y1"], cl["x0"], cl["x1"]))
+            if cl["tall_delim"]:
+                # A band containing a multi-line brace/radical is one visual
+                # text row; do not let two OCR rows share it (that shifts the
+                # second row into the brace's lower half).
+                cl["cap"] = 1
+            else:
+                cap_h = max(1, int((cl["y1"] - cl["y0"]) // max(1.0, 0.65 * font)))
+                cl["cap"] = min(cap_h, len(cl["valleys"]) + 1)
 
         for cl in clusters:
             finalize_cluster(cl)
@@ -494,11 +568,27 @@ def _realign_ocr_lines_to_ink(im: Image.Image, qlines: list[dict], font: int):
             gxa, gxb = max(0, int(round(gx0))), min(W, int(round(gx1)))
             for ci in cids:
                 uc, gap = band_cost(ry0, ry1, clusters[ci])
-                if gap > max_candidate_gap:
+                if gap > max_shift:
                     continue
-                bh = float(clusters[ci]["y1"]) - float(clusters[ci]["y0"])
+                by0_c, by1_c = float(clusters[ci]["y0"]), float(clusters[ci]["y1"])
+                if max(abs(by0_c - ry0), abs(by1_c - ry1)) > max_shift:
+                    continue
+                bh = by1_c - by0_c
                 if bh < 3.0:
                     continue
+                far_pen = 0.0
+                is_near = gap <= max_candidate_gap
+                if not is_near:
+                    # Far bands are only a fallback for strongly drifted rows
+                    # (e.g. a row right after a multi-line cases formula whose
+                    # OCR y drifted upward).  Require the band to be below the
+                    # OCR row and the row to be real text width; otherwise
+                    # diagram labels / option rows get pulled into an upper
+                    # band and create overlapping duplicate rows.
+                    if (by0_c < ry0 - max(2.0, 0.1 * font)
+                            or (gx1 - gx0) < max(2.5 * font, 30.0)):
+                        continue
+                    far_pen = max(24.0, 2.5 * font)
                 # A band whose ink spans only a couple of columns across the
                 # text row's width is a figure stroke / stray glyph (e.g. the
                 # apex of a geometry diagram), not a text row.
@@ -510,19 +600,20 @@ def _realign_ocr_lines_to_ink(im: Image.Image, qlines: list[dict], font: int):
                         if bcols.size and (int(bcols.sum()) < 4 or float(bcols.mean()) < 0.07):
                             continue
                 expected_h = max(ry1 - ry0, 1.45 * font) if has_tall_content else (ry1 - ry0)
-                uc += 0.40 * abs(bh - expected_h)
+                uc += far_pen + 0.40 * abs(bh - expected_h)
                 if bh > 1.45 * max(ry1 - ry0, 0.75 * font) and not has_tall_content:
                     # A tall band (fraction/radical row) must not attract the
                     # next ordinary text row that merely touches its bottom.
                     uc += max(12.0, 1.2 * font)
-                if gap <= max_shift:
-                    candidates.append((ci, uc))
+                candidates.append((ci, uc, is_near))
             # Lexicographic objective: maximize the number of aligned rows
             # first, then minimize unary alignment cost. A moderate skip cost
             # is unsafe on systematically drifted columns: skipping one row
             # lets every later row map to the previous (overlapping) band and
             # looks locally cheaper, shifting the whole column one band up.
-            none_pen = 1e6 if candidates else 0.0
+            # Rows with only far fallback bands may still keep their raw OCR y
+            # instead of snapping to an unrelated row.
+            none_pen = 1e6 if any(near for _, _, near in candidates) else 0.0
             new_states: dict[tuple[int, int], float] = {}
             back: dict[tuple[int, int], tuple[tuple[int, int], int]] = {}
             # Option: keep original OCR y (skip alignment for this group).
@@ -533,7 +624,7 @@ def _realign_ocr_lines_to_ink(im: Image.Image, qlines: list[dict], font: int):
                     new_states[st] = nc
                     back[st] = (st, -1)
             # Option: assign a candidate ink band.
-            for ci, uc in candidates:
+            for ci, uc, _near in candidates:
                 band = clusters[ci]
                 cap = band["cap"]
                 for (last_b, used), cost in states.items():
@@ -1197,6 +1288,45 @@ def _clean_result_suspicious(number, removed, owned_visible, by_id, obj, err) ->
     return None
 
 
+def _protect_adjacent_formula_fragments(removed, rec, by_id):
+    """Keep thin residual-ink figure blocks that are part of a kept text row.
+
+    OCR frequently splits a right brace/bracket/superscript fragment into a
+    separate tiny figure block next to the text line.  The cleanup VLM may
+    wrongly propose deleting that block; protecting same-row horizontally
+    adjacent thin marks prevents silent truncation (e.g. ``{x | x > -1}``).
+    """
+    removed = set(removed or [])
+    protected = []
+    keep_ids = set(rec.get("owned") or []) | set(rec.get("owned_visible") or [])
+    keep_ids |= set(rec.get("extras_surviving") or [])
+    keep_ids -= removed
+    for bid in list(removed):
+        b = by_id.get(bid)
+        if not b or b.get("kind") != "figure":
+            continue
+        bw = max(0, int(b["x1"]) - int(b["x0"]))
+        bh = max(1, int(b["y1"]) - int(b["y0"]))
+        # Only thin vertical marks (brace, bracket, bar), never large figures.
+        if bw > max(8, int(round(0.75 * bh))):
+            continue
+        for tid in keep_ids:
+            t = by_id.get(tid)
+            if (not t or t.get("page") != b.get("page")
+                    or t.get("kind") != "text"):
+                continue
+            th = max(1, int(t["y1"]) - int(t["y0"]))
+            yov = min(b["y1"], t["y1"]) - max(b["y0"], t["y0"])
+            if yov < 0.5 * min(bh, th):
+                continue
+            gap = max(0, max(b["x0"], t["x0"]) - min(b["x1"], t["x1"]))
+            if gap <= max(6, int(round(0.6 * th))):
+                removed.discard(bid)
+                protected.append(bid)
+                break
+    return removed, sorted(protected)
+
+
 def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id: int = 1,
                          workers: int = 4, key: str | None = None, group_mod=None,
                          thinking: bool = True):
@@ -1314,8 +1444,12 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
         all_attempts = list(attempts)
         if obj is None:
             removed = set()
+            protected = []
         else:
-            removed = {x for x in obj.get("remove_block_ids", []) if isinstance(x, str) and x in by_id}
+            removed_raw = {x for x in obj.get("remove_block_ids", [])
+                           if isinstance(x, str) and x in by_id}
+            removed, protected = _protect_adjacent_formula_fragments(
+                removed_raw, rec, by_id)
         # Optional per-question thinking retry: only for clearly broken results,
         # never for the whole task (keeps default non-thinking latency).
         if not thinking:
@@ -1328,14 +1462,18 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
                 rec["thinking_retry"] = {"reason": reason, "accepted": False,
                                          "attempts": len(attempts2), "error": err2}
                 if obj2 is not None:
-                    removed2 = {x for x in obj2.get("remove_block_ids", [])
-                                if isinstance(x, str) and x in by_id}
+                    removed2_raw = {x for x in obj2.get("remove_block_ids", [])
+                                    if isinstance(x, str) and x in by_id}
+                    removed2, protected2 = _protect_adjacent_formula_fragments(
+                        removed2_raw, rec, by_id)
                     reason2 = _clean_result_suspicious(rec["number"], removed2,
                                                        rec.get("owned_visible"), by_id, obj2, err2)
                     if reason2 is None:
                         obj, cont, res, err, removed = obj2, cont2, res2, err2, removed2
+                        protected = protected2
                         rec["thinking_retry"]["accepted"] = True
-        rec.update(removed=sorted(removed), checks=(obj or {}).get("checks"),
+        rec.update(removed=sorted(removed), protected_removed=protected,
+                   checks=(obj or {}).get("checks"),
                    summary=(obj or {}).get("summary"), prompt=job["prompt"],
                    response=res, content=cont, error=err, retry_log=all_attempts)
         return rec
