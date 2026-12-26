@@ -14,6 +14,7 @@ import hmac
 import io
 import json
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -205,7 +206,16 @@ def normalize_response(resp: dict[str, Any]) -> list[dict[str, Any]]:
     return questions
 
 
+_TENCENT_RUN_LOCK = threading.Lock()
+
+
 def run_tencent_async(page_rows: list[dict], run_dir: Path, config: dict[str, Any] | None = None) -> StrategyResult:
+    """Run one Tencent async job; process-level calls are strictly serial."""
+    with _TENCENT_RUN_LOCK:
+        return _run_tencent_async_locked(page_rows, run_dir, config)
+
+
+def _run_tencent_async_locked(page_rows: list[dict], run_dir: Path, config: dict[str, Any] | None = None) -> StrategyResult:
     ensure_runtime_env()
     config = config or {}
     sid = get_env(*TENCENT_SID_NAMES)

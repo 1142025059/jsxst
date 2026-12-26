@@ -15,7 +15,12 @@ from .db import db, dumps, now_iso
 
 class JobQueue(Protocol):
     def enqueue(self, task_id: int, strategy: str, config: dict[str, Any] | None) -> int: ...
-    def claim_next(self, worker_id: str) -> int | None: ...
+    def claim_next(
+        self,
+        worker_id: str,
+        strategy: str | None = None,
+        exclude_strategies: tuple[str, ...] = (),
+    ) -> int | None: ...
     def heartbeat(self, run_id: int, worker_id: str) -> bool: ...
     def mark_failed(self, run_id: int, worker_id: str, error: str) -> bool: ...
     def recover_stale(self, stale_seconds: float, max_attempts: int) -> int: ...
@@ -45,10 +50,34 @@ class SqliteJobQueue:
             )
             return int(cur.lastrowid)
 
-    def claim_next(self, worker_id: str) -> int | None:
+    def claim_next(
+        self,
+        worker_id: str,
+        strategy: str | None = None,
+        exclude_strategies: tuple[str, ...] = (),
+    ) -> int | None:
+        where = [
+            "status='queued'",
+            # 腾讯异步切题全局串行：只要存在任一 running 的腾讯 run，就不再认领新的腾讯 run；
+            # workflow 等其他策略不受此限制。配合 BEGIN IMMEDIATE 防止多 Worker 竞争。
+            "(strategy <> 'tencent_async' OR NOT EXISTS ("
+            "SELECT 1 FROM parsing_runs AS active_tc "
+            "WHERE active_tc.strategy='tencent_async' AND active_tc.status='running'"
+            "))",
+        ]
+        params: list[Any] = []
+        if strategy:
+            where.append("strategy=?")
+            params.append(strategy)
+        if exclude_strategies:
+            placeholders = ",".join("?" for _ in exclude_strategies)
+            where.append(f"strategy NOT IN ({placeholders})")
+            params.extend(exclude_strategies)
         with db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT id FROM parsing_runs WHERE status='queued' ORDER BY id LIMIT 1"
+                f"SELECT id FROM parsing_runs WHERE {' AND '.join(where)} ORDER BY id LIMIT 1",
+                params,
             ).fetchone()
             if not row:
                 return None

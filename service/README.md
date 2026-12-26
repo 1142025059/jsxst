@@ -48,15 +48,16 @@ FastAPI 异步 API（无状态；POST /runs 返回 202 + run_id）
   ├─ JobQueue 接口       → 本地 parsing_runs(status=queued) / 未来 Redis/Celery/Arq
   └─ RateLimiter 接口    → 仅预留架构位置，当前不启用
                     ↓
-Worker 进程（python -m app.worker，asyncio 调度 + 有界运行线程池）
+Worker 进程（python -m app.worker，asyncio 调度 + 分策略隔离线程池）
   ├─ 原子认领 queued run，写 running / heartbeat（事件循环异步维护）
-  ├─ 单进程默认最多并发执行 10 个 run（JSXST_WORKER_CONCURRENCY）
-  ├─ 执行 tencent_async / workflow_7bad（同步策略管线 offload 到线程池）
+  ├─ 工作流/通用通道：单进程默认最多并发执行 10 个 run（JSXST_WORKER_CONCURRENCY）
+  ├─ 腾讯云异步切题通道：强制串行 1 个在途任务（数据库级全局单任务约束），不占用工作流并发槽位
+  ├─ 执行 tencent_async / workflow_7bad（同步策略管线 offload 到各自线程池）
   └─ 写回 success/failed、题目结果和裁图
 ```
 
 - **API 不在请求线程内执行解析**：`POST /api/tasks/{id}/runs` 只入队并返回 `202`，前端轮询 `GET /api/runs/{run_id}` 或 `/api/runs/batch?ids=...`。
-- **Worker 是异步并发的独立进程**：一个 Worker 进程用 asyncio 事件循环认领任务、维护心跳，并把同步策略管线放进有界线程池执行；远程 OCR/VLM/腾讯云调用等待期间可同时挂起多个 run，不需要按并发数扩进程。需要进程级隔离/CPU 扩展时，仍可水平增加多个 Worker 实例。
+- **Worker 是异步并发的独立进程**：一个 Worker 进程用 asyncio 事件循环认领任务、维护心跳，并把同步策略管线放进分策略隔离的线程池执行。**工作流保持原有并发度（默认 10）**；**腾讯云异步切题强制串行（始终最多 1 个 submit+poll 生命周期在跑）**，其余腾讯云任务保持在队列中等待，不会被提前认领，也不会阻塞或占用工作流并发槽位；多个 Worker 进程存在时，数据库认领约束仍保证全局最多一个腾讯云 run 处于 running。需要进程级隔离/CPU 扩展时，仍可水平增加多个 Worker 实例。
 - **可替换的本地/生产适配器**：本地默认 `profile=local`、`db=sqlite`、`queue=sqlite`、`blob=local`，不需要任何中间件；未来部署只需替换对应实现并设置环境变量。
 - **故障恢复**：Worker 定期写 `heartbeat_at`，服务启动/轮询时回收超时租约（超过 `JSXST_WORKER_STALE_SECONDS`），按 `JSXST_WORKER_MAX_ATTEMPTS` 重试或失败。
 - **限流**：当前未实现；线上部署前的推荐位置是队列并发度、策略供应商配额和租户配额，不阻塞当前 API 主流程。
@@ -73,7 +74,7 @@ Worker 进程（python -m app.worker，asyncio 调度 + 有界运行线程池）
 | `JSXST_WORKER_HEARTBEAT_SECONDS` | `10.0` | Worker 心跳间隔 |
 | `JSXST_WORKER_STALE_SECONDS` | `900.0` | 超时租约回收阈值 |
 | `JSXST_WORKER_MAX_ATTEMPTS` | `3` | 同一 run 最大尝试次数 |
-| `JSXST_WORKER_CONCURRENCY` | `10` | 单个 Worker 进程内同时执行的 run 数上限（1–64） |
+| `JSXST_WORKER_CONCURRENCY` | `10` | 单个 Worker 进程内工作流/通用 run 的并发数上限（1–64）；腾讯云切题固定单独串行，不受此变量影响 |
 | `JSXST_WORKER_ID` | 主机名-PID | 可选固定 Worker 标识 |
 
 ## 必需的 API 凭据（仅通过环境变量提供，不写入仓库/日志/数据库）
@@ -96,6 +97,7 @@ Worker 进程（python -m app.worker，asyncio 调度 + 有界运行线程池）
      - 将任务的有序页面合成为一个多页 PDF 提交；
      - **只做一条轻量规则**：同一个 `ResultList` 中的多个 `Coord` 按其 `CoordPageIndex` 合并为同一道题的多个片段（覆盖跨栏/跨页）；不做扩框、空白涂白、孤儿合并等额外后处理；空文本整题条目原样保留。
      - 提交接口不自动重试，避免重复计费；同一 `JobId` 轮询查询不计费。
+     - **强制串行**：独立于工作流并发的单独通道，最多同时运行 1 个腾讯云异步任务（含进程内锁 + 队列数据库级全局约束）；其余腾讯云任务排队等待，不占用工作流槽位。
    - `workflow_7bad`：A1-67 + A1-68 切题工作流（同步策略管线，由异步 Worker 调度并发执行）。
      - `qwen3.5-ocr` 全页行级 OCR → 不分栏候选块与伪图示过滤 → `deepseek-flash` thinking 语义分组（候选表不含栏号）→ 空间聚类片段 + 规则扩框 + `deepseek-flash` 全块 VLM 清洗 → 全局重复墨迹校验与擦除（A1-68，保守保护，无参考标注）；
      - 提示词与确定性规则均为通用策略，不针对单卷硬编码：分组/清洗提示词位于 `service/app/strategies/prompts/`；分组后会把与唯一题行同行紧邻的 ignored 细小公式残片（括号/分数/根式碎片）召回；清洗前给出同行紧邻公式残片几何提示，清洗后保护与保留文字同行的细公式残片、当前题首个题号/题干锚点，并阻止删空全部可见正文；
@@ -103,7 +105,7 @@ Worker 进程（python -m app.worker，asyncio 调度 + 有界运行线程池）
 3. **异步运行**
    - `POST /api/tasks/{id}/runs` 创建 `queued` 状态的 `parsing_runs` 记录并立即返回 `202`；
    - Worker 原子认领后写 `running`，执行策略后写 `success/failed`，前端轮询状态并展示结果；
-   - 同一 Task 不同策略、不同 Task 都能独立排队；单个 Worker 进程默认并发 10 个 run，需要时也可多实例水平扩展。
+   - 同一 Task 不同策略、不同 Task 都能独立排队；工作流默认并发 10 个 run，腾讯云切题独立通道强制串行 1 个 run；需要时也可多实例水平扩展（腾讯云全局仍只允许一个 running）。
 3. **统计与成本**
    - 记录每次解析的开始/结束时间、总耗时（`duration_ms`）；
    - 统计外部调用次数：`api_calls`（提交+轮询或 LLM 调用总次数）、`llm_calls`、`other_calls`；
@@ -120,6 +122,7 @@ Worker 进程（python -m app.worker，asyncio 调度 + 有界运行线程池）
    - 评测在后台线程异步执行并持久化到 `run_evaluations` 表，前端轮询进度。接口：`GET /api/tasks/{id}/reference`、`POST /api/runs/{run_id}/evaluate`、`GET /api/evaluations/{id}`、`POST /api/collections/{id}/evaluate`、`GET /api/evaluation-batches/{batch_id}`。
    - **两阶段缓存复用**：同一 run 的严格评测结果会缓存；再次点击一键评测直接复用，不再重跑。勾选 LLM 复核时只在缓存的严格结果上追加复核阶段（`_run_llm_stage_job`），集合评测同样复用已有严格结果（`evaluation_batch_items` 记录批次引用）。
    - **逐题展开对比**：严格评测结果按题列出，点击任意题目展开左右并排裁剪图（左标准标注原始裁剪图、右最终交付裁图，均不加边框）；接口 `GET /api/runs/{run_id}/compare?question_no=&occurrence=&side=ref|pred`。
+   - **人工复测（Human pass / Human fail）**：人工复测默认与 LLM 复测结果一致（未显式改判的题目自动跟随 LLM），严格未通过的题目（不含多出的预测题）支持人工逐题改判/恢复跟随 LLM，持久化到 `evaluation_human_reviews`，按 `reference_hash` 与当前标准标注绑定，标准标注修改失效时同步清理；最终口径按「人工终裁（默认继承 LLM）> 严格程序分」计算，评测汇总卡、Task 全通过、Bad Case 排序均使用最终口径。接口 `POST /api/evaluations/{eval_id}/human-reviews`（`{"order_idx": 0, "verdict": "pass|fail|null"}`）。
 
 ## 成本口径
 

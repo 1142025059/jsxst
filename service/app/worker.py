@@ -4,15 +4,19 @@ Usage:
     python -m app.worker                 # run forever
     python -m app.worker --once          # claim/process one job, then exit
 
-One worker process runs an asyncio event loop and may keep up to
-``JSXST_WORKER_CONCURRENCY`` parsing runs active at the same time.  The existing
-strategy pipelines are synchronous (blocking HTTP clients + local image work), so
-each claimed run is offloaded to a dedicated thread pool.  That keeps the event
-loop responsive for claiming jobs, heartbeats and shutdown while remote waits for
-different runs overlap inside one process.
+One worker process runs an asyncio event loop.  Workflow/general runs use a
+bounded thread pool of ``JSXST_WORKER_CONCURRENCY`` slots, while Tencent async
+question-split runs have an isolated lane with fixed serial concurrency (1).
+This keeps the workflow concurrency unchanged while preventing overlapping
+Tencent async jobs, which can return silently incomplete/duplicated results.
+
+The existing strategy pipelines are synchronous (blocking HTTP clients + local
+image work), so each claimed run is offloaded to its lane's thread pool.  That
+keeps the event loop responsive for claiming jobs, heartbeats and shutdown.
 
 Multiple worker processes may still run against the same queue.  The queue claim
-is atomic, so each parsing run is handed to at most one worker at a time.
+is atomic, and Tencent claim is globally guarded at the database level so only
+one Tencent run can be running across all worker processes.
 """
 from __future__ import annotations
 
@@ -27,6 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 from .config import (
+    TENCENT_WORKER_CONCURRENCY,
     WORKER_CONCURRENCY,
     WORKER_HEARTBEAT_SECONDS,
     WORKER_MAX_ATTEMPTS,
@@ -75,9 +80,10 @@ async def _process_claimed_run(
     worker_id: str,
     queue: JobQueue,
     run_executor: ThreadPoolExecutor,
+    lane: str = "run",
 ) -> None:
     """Run one claimed job in the executor while heartbeating from the event loop."""
-    log(f"claimed run_id={run_id}")
+    log(f"claimed run_id={run_id} lane={lane}")
     hb_stop = asyncio.Event()
     hb_task = asyncio.create_task(_heartbeat_loop(queue, run_id, worker_id, hb_stop))
     started = time.perf_counter()
@@ -110,10 +116,25 @@ async def _serve(
     once: bool = False,
 ) -> int:
     slots = 1 if once else max(1, concurrency)
-    run_executor = ThreadPoolExecutor(max_workers=slots, thread_name_prefix="jsxst-run")
-    active: set[asyncio.Task] = set()
+    tencent_slots = 1 if once else TENCENT_WORKER_CONCURRENCY
+    general_executor = ThreadPoolExecutor(max_workers=slots, thread_name_prefix="jsxst-run")
+    tencent_executor = ThreadPoolExecutor(max_workers=tencent_slots, thread_name_prefix="jsxst-tencent")
+    active_general: set[asyncio.Task] = set()
+    active_tencent: set[asyncio.Task] = set()
     last_recover = 0.0
     recover_interval = max(30.0, WORKER_POLL_SECONDS * 10)
+
+    def start_run(
+        run_id: int,
+        executor: ThreadPoolExecutor,
+        bucket: set[asyncio.Task],
+        lane: str,
+    ) -> None:
+        task = asyncio.create_task(
+            _process_claimed_run(run_id, worker_id, queue, executor, lane)
+        )
+        bucket.add(task)
+        task.add_done_callback(bucket.discard)
 
     try:
         while not stop_event.is_set():
@@ -129,34 +150,46 @@ async def _serve(
                 except Exception as exc:
                     log(f"queue recover error: {exc}")
 
-            # Fill all free run slots before waiting; this is what allows one
-            # worker process to wait on many remote calls concurrently.
-            while len(active) < slots and not stop_event.is_set():
+            if once:
                 try:
                     run_id = await asyncio.to_thread(queue.claim_next, worker_id)
                 except Exception as exc:
                     log(f"queue error: {exc}")
-                    if once:
-                        return 1
+                    return 1
+                if run_id is None:
+                    log("no queued runs")
+                    return 0
+                start_run(run_id, general_executor, active_general, "once")
+                await asyncio.gather(*list(active_general))
+                return 0
+
+            # Tencent lane: max 1 in-flight job; other tencent runs stay queued
+            # and never consume workflow/general slots or block workflow claims.
+            if len(active_tencent) < TENCENT_WORKER_CONCURRENCY and not stop_event.is_set():
+                try:
+                    run_id = await asyncio.to_thread(
+                        queue.claim_next, worker_id, "tencent_async", ()
+                    )
+                except Exception as exc:
+                    log(f"queue error (tencent lane): {exc}")
+                    run_id = None
+                if run_id is not None:
+                    start_run(run_id, tencent_executor, active_tencent, "tencent")
+
+            # Workflow/general lane: keeps the existing JSXST_WORKER_CONCURRENCY.
+            while len(active_general) < slots and not stop_event.is_set():
+                try:
+                    run_id = await asyncio.to_thread(
+                        queue.claim_next, worker_id, None, ("tencent_async",)
+                    )
+                except Exception as exc:
+                    log(f"queue error (workflow lane): {exc}")
                     break
                 if run_id is None:
                     break
+                start_run(run_id, general_executor, active_general, "workflow")
 
-                task = asyncio.create_task(
-                    _process_claimed_run(run_id, worker_id, queue, run_executor)
-                )
-                active.add(task)
-                task.add_done_callback(active.discard)
-                if once:
-                    break
-
-            if once:
-                if not active:
-                    log("no queued runs")
-                    return 0
-                await asyncio.gather(*list(active))
-                return 0
-
+            active = active_general | active_tencent
             if not active:
                 try:
                     await asyncio.wait_for(stop_event.wait(), timeout=WORKER_POLL_SECONDS)
@@ -169,12 +202,14 @@ async def _serve(
                     return_when=asyncio.FIRST_COMPLETED,
                 )
 
+        active = active_general | active_tencent
         if active:
             log(f"stopping; waiting for {len(active)} active run(s)")
             await asyncio.gather(*list(active), return_exceptions=True)
         return 0
     finally:
-        run_executor.shutdown(wait=True)
+        general_executor.shutdown(wait=True)
+        tencent_executor.shutdown(wait=True)
 
 
 async def _run_cli(worker_id: str, queue: JobQueue, concurrency: int, once: bool) -> int:
@@ -196,7 +231,9 @@ async def _run_cli(worker_id: str, queue: JobQueue, concurrency: int, once: bool
 
     log(
         f"started id={worker_id} queue=sqlite poll={WORKER_POLL_SECONDS}s "
-        f"concurrency={1 if once else concurrency}"
+        f"concurrency={1 if once else concurrency} "
+        f"workflow_concurrency={1 if once else concurrency} "
+        f"tencent_concurrency={1}"
     )
     return await _serve(worker_id, queue, stop_event, concurrency, once=once)
 
