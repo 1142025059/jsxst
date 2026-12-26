@@ -1522,6 +1522,26 @@ def _make_fragments(selected_blocks, pages, pe, page_number_ids, all_blocks=None
     return frags
 
 
+def _is_foreign_stem_start(b: dict, own_num) -> bool:
+    """True if text block starts with a question-number marker of a DIFFERENT question.
+
+    General rule: matches leading Arabic digits followed by '.' or '、' (not a decimal
+    like '3.5' thanks to the negative lookahead on digits). Used to prevent adopting
+    a neighboring question's stem line into the current question.
+    """
+    if b.get("kind") != "text":
+        return False
+    txt = str(b.get("text") or "").strip()
+    m = re.match(r"^\s*(\d{1,3})\s*[\.、．](?!\d)", txt)
+    if not m:
+        return False
+    dnum = int(m.group(1))
+    onum_digits = re.sub(r"\D", "", str(own_num or ""))
+    if onum_digits and int(onum_digits) == dnum:
+        return False
+    return True
+
+
 def _clean_result_suspicious(number, removed, owned_visible, by_id, obj, err) -> str | None:
     """Deterministic gate for an optional single-question thinking retry.
 
@@ -1826,6 +1846,25 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
         rule_rel = f"crops/predicted/t{task_id}-multi-{qi:02d}.png"
         rule_canvas.save(rule_dir / rule_rel)
 
+        # Context-expanded clean view: pad each initial fragment vertically by ~2.6*font so the
+        # model can actually SEE adjacent out-of-frame blocks listed as 邻接扩展候选. Original
+        # `frags` (delivery geometry / initial candidates) are NOT modified.
+        view_frags = []
+        for f in frags:
+            pi_f = f["page"]
+            fnt_f = float(getattr(pages.get(pi_f), "font", None) or page_text_h.get(pi_f, fallback_text_h) or 18.0)
+            pad_y = max(24.0, 2.6 * fnt_f)
+            H_pi = base_imgs[pi_f].shape[0]
+            fb = f["bbox"]
+            vy0 = max(0, int(round(fb[1] - pad_y)))
+            vy1 = min(H_pi, int(round(fb[3] + pad_y)))
+            view_frags.append(dict(page=pi_f, bbox=[fb[0], vy0, fb[2], vy1]))
+        clean_view_rel = f"crops/predicted/t{task_id}-multi-{qi:02d}-cleanview.png"
+        if view_frags:
+            cc.compose_fragments(pages_im, view_frags).save(rule_dir / clean_view_rel)
+        else:
+            rule_canvas.save(rule_dir / clean_view_rel)
+
         cands = []
         for b in blocks:
             if b["id"] in page_number_ids:
@@ -1837,11 +1876,40 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
                     cands.append(b)
                     break
         cands.sort(key=lambda z: (z["page"], z["y0"], z["x0"]))
+        cand_id_set = {b["id"] for b in cands}
+        # Adjacent out-of-frame candidates: same page, horizontal overlap with a fragment,
+        # vertical gap to fragment <= max(24, 2.6*font), never crossing into adjacent column.
+        adj_ids = []
+        for b in blocks:
+            if b["id"] in page_number_ids or b["id"] in cand_id_set:
+                continue
+            hit = False
+            for f in frags:
+                if b["page"] != f["page"]:
+                    continue
+                fb = f["bbox"]
+                fnt_p = float(getattr(pages.get(b["page"]), "font", None) or page_text_h.get(b["page"], fallback_text_h) or 18.0)
+                vgap_max = max(24.0, 2.6 * fnt_p)
+                if b["y0"] >= fb[3]:
+                    vg = b["y0"] - fb[3]
+                elif b["y1"] <= fb[1]:
+                    vg = fb[1] - b["y1"]
+                else:
+                    continue  # overlaps vertically; if outside cands it is horizontally disjoint (other column)
+                h_ov = min(b["x1"], fb[2]) - max(b["x0"], fb[0])
+                bw = max(1.0, b["x1"] - b["x0"])
+                if 0 <= vg <= vgap_max and h_ov >= max(8.0, 0.25 * bw):
+                    hit = True
+                    break
+            if hit:
+                adj_ids.append(b["id"])
+        adj_ids.sort(key=lambda bid: (by_id[bid]["page"], by_id[bid]["y0"], by_id[bid]["x0"]))
+        adj_set = set(adj_ids)
         extras = [b for b in cands if b["id"] not in kept]
         survivors = [b["id"] for b in extras if rc.has_ink_in_block(q_pages[b["page"]], b, frags, b["page"])]
         owned_visible = [b["id"] for b in cands if b["id"] in kept and
                          rc.has_ink_in_block(q_pages[b["page"]], b, frags, b["page"])]
-        vis_ids = list(dict.fromkeys(owned_visible + survivors))
+        vis_ids = list(dict.fromkeys(owned_visible + survivors + adj_ids))
         oi = 0
         for prev in grouping.get("questions", [])[:qi - 1]:
             if prev.get("number") == num:
@@ -1850,8 +1918,10 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
         rec = dict(case_id=cid, task=task_id, number=num, occurrence=oi, id=qi,
                    fragments=frags, frag_members=[f["members"] for f in frags_meta],
                    owned=sorted(kept), owned_visible=owned_visible, vis_ids=vis_ids,
+                   adopt_vis_set=vis_ids, adjacent_ext_ids=adj_ids,
                    extras=[b["id"] for b in extras], extras_surviving=survivors,
-                   called=False, removed=[], checks=None, rule_image=rule_rel)
+                   called=False, removed=[], checks=None, rule_image=rule_rel,
+                   clean_view_image=clean_view_rel)
         lines = []
         vis_text_blocks = [by_id[bid] for bid in vis_ids if by_id[bid].get("kind") == "text"]
         for bid in vis_ids:
@@ -1873,13 +1943,15 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
                 own_lbl = f"当前分组归属: 第{group_owner_num[b['id']]}题"
             else:
                 own_lbl = "当前分组归属: 未分配/忽略"
+            if bid in adj_set:
+                own_lbl += " | 邻接扩展候选(位于初始分组框外紧邻区域)"
             lines.append(
                 f"- {b['id']} | p{b['page']} | {kind} | bbox(原页)=[{b['x0']},{b['y0']},{b['x1']},{b['y1']}]"
                 f"{hint} | 内容: {txt or '（无OCR文字，需从图中读取实际像素内容）'} | {own_lbl}")
         prompt = clean_prompt.format(num=num, lines="\n".join(lines)) if lines else ""
         if vis_ids:
             rec["called"] = True
-            jobs.append(dict(rec=rec, prompt=prompt, image=rule_dir / rule_rel))
+            jobs.append(dict(rec=rec, prompt=prompt, image=rule_dir / clean_view_rel))
         states.append(dict(q=dict(id=qi, number=num, fragments=frags), rec=rec,
                            frags=frags, kept=kept, used_pages=used_pages,
                            rule_pages={pi: q_pages[pi] for pi in used_pages},
@@ -1927,7 +1999,7 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
         adopt_ignored = []
         if isinstance(raw_adopt, list):
             owned_set = set(rec.get("owned") or [])
-            vis_set = set(rec.get("vis_ids") or [])
+            vis_set = set(rec.get("adopt_vis_set") or rec.get("vis_ids") or [])
             seen_ad = set()
             rem_final_set = set(removed)
             for x in raw_adopt:
@@ -1942,6 +2014,9 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
                     continue
                 if x in rem_final_set:
                     adopt_ignored.append({"block_id": x, "why": "also_in_remove_block_ids"})
+                    continue
+                if _is_foreign_stem_start(by_id[x], rec.get("number")):
+                    adopt_ignored.append({"block_id": x, "why": "foreign_question_stem_start"})
                     continue
                 if x not in seen_ad:
                     seen_ad.add(x)
@@ -2000,6 +2075,7 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
         "schema_version": 1,
         "method": "unique_ownership_ledger_v1",
         "summary": {**arb_info["summary"], **arb_info["arbiter_stats"]},
+        "option_row_rule_stats": arb_info.get("option_row_rule_stats"),
         "blocks": arb_info["blocks"],
         "questions_delivery": delivery_trace,
     }

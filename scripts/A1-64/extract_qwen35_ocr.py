@@ -237,28 +237,169 @@ def _find_strip_split_y(ink, xa, xb):
 
 
 def _plan_split_chunks(a):
-    """Plan vertical + horizontal OCR chunks; return [(x0,y0,x1,y1), ...]."""
+    """Plan OCR chunks along clean column gutters; fall back to horizontal mid cut.
+
+    Vertical column strips keep full page height and natural line width, avoiding
+    narrow strip cuts that push the OCR model into per-character fragment output.
+    """
     h, w = a.shape[:2]
     if h < 800 or w < 400:
         return None
     if float((a < 180).mean()) < SPLIT_MIN_INK_RATIO:
         return None
-    ink = a < 180
     bounds = _find_column_bounds(a)
-    if bounds:
-        chunks = []
-        for xa, xb in zip(bounds, bounds[1:]):
-            y = _find_strip_split_y(ink, xa, xb)
-            if y and 0 < y < h:
-                chunks.extend([(xa, 0, xb, y), (xa, y, xb, h)])
-            else:
-                chunks.append((xa, 0, xb, h))
+    if bounds and 2 <= len(bounds) - 1 <= SPLIT_COL_MAX_CUTS + 1:
+        chunks = [(xa, 0, xb, h) for xa, xb in zip(bounds, bounds[1:])]
         if 2 <= len(chunks) <= SPLIT_MAX_CHUNKS:
             return chunks
     y = _find_horizontal_split_y(a)
     if y and 0 < y < h:
         return [(0, 0, w, y), (0, y, w, h)]
     return None
+
+
+# Degenerate OCR chunk detection & inline fragment merge (general geometry only).
+DEGEN_MIN_LINES = 25
+DEGEN_TINY_RATIO = 0.55
+DEGEN_TINY_AREA_RATIO = 0.40
+FRAG_MAX_WH_RATIO = 2.05
+FRAG_MIN_CHAIN = 5
+
+
+def _estimate_font(lines):
+    """Estimate body text height robustly from long text lines (not narrow char boxes)."""
+    import statistics
+    tall = []
+    for ln in lines:
+        x0, y0, x1, y1 = ln["bbox_px"]
+        w, h = x1 - x0, y1 - y0
+        if h > 1 and w >= 3.0 * h and len(str(ln.get("text") or "").strip()) >= 4:
+            tall.append(h)
+    if len(tall) >= 8:
+        return float(statistics.median(tall))
+    hs = [ln["bbox_px"][3] - ln["bbox_px"][1] for ln in lines if ln["bbox_px"][3] - ln["bbox_px"][1] > 1]
+    if not hs:
+        return 18.0
+    return float(statistics.median(hs))
+
+
+def _merge_inline_fragments(lines, font=None):
+    """Merge degenerate per-character narrow OCR fragments into line-run boxes.
+
+    Only narrow boxes (w/h <= FRAG_MAX_WH_RATIO) forming a continuous horizontal
+    chain of >= FRAG_MIN_CHAIN boxes with tiny gaps (<= max(20, 1.35*font)) inside
+    one y band are merged. Normal text lines and separated labels do not form such
+    chains, so options/columns are never merged together. Callers should apply this
+    per OCR chunk before shifting to page coordinates to stay inside column bounds.
+    """
+    if not lines or len(lines) < 8:
+        return list(lines), 0
+    import statistics  # noqa: F401
+    font = float(font or _estimate_font(lines))
+    max_gap = max(20.0, 1.35 * font)
+    min_chain = FRAG_MIN_CHAIN
+
+    def is_frag(ln):
+        x0, y0, x1, y1 = ln["bbox_px"]
+        w, h = x1 - x0, y1 - y0
+        if w < 3 or h < 3:
+            return False
+        return (w / h) <= FRAG_MAX_WH_RATIO and h <= max(60.0, 3.5 * font)
+
+    frags = sorted([ln for ln in lines if is_frag(ln)],
+                   key=lambda l: ((l["bbox_px"][1] + l["bbox_px"][3]) / 2.0, l["bbox_px"][0]))
+    bands = []
+    for ln in frags:
+        x0, y0, x1, y1 = ln["bbox_px"]
+        yc = (y0 + y1) / 2.0
+        placed = False
+        if bands:
+            b = bands[-1]
+            v_ov = min(y1, b["y1"]) - max(y0, b["y0"])
+            min_h = max(1.0, min(y1 - y0, b["y1"] - b["y0"]))
+            if v_ov >= 0.5 * min_h or abs(yc - b["yc"]) <= max(4.0, 0.45 * font):
+                b["items"].append(ln)
+                b["y0"] = min(i["bbox_px"][1] for i in b["items"])
+                b["y1"] = max(i["bbox_px"][3] for i in b["items"])
+                b["yc"] = sum((i["bbox_px"][1] + i["bbox_px"][3]) / 2.0 for i in b["items"]) / len(b["items"])
+                placed = True
+        if not placed:
+            bands.append({"y0": y0, "y1": y1, "yc": yc, "items": [ln]})
+
+    merged_boxes, drop_ids, n_groups = [], set(), 0
+    for b in bands:
+        items = sorted(b["items"], key=lambda l: l["bbox_px"][0])
+        cur, prev, chains = [], None, []
+        for it in items:
+            if prev is None:
+                cur = [it]
+            else:
+                gap = it["bbox_px"][0] - prev["bbox_px"][2]
+                if -0.25 * font <= gap <= max_gap:
+                    cur.append(it)
+                else:
+                    if len(cur) >= min_chain:
+                        chains.append(cur)
+                    cur = [it]
+            prev = it
+        if len(cur) >= min_chain:
+            chains.append(cur)
+
+        for ch in chains:
+            ch_sorted = sorted(ch, key=lambda l: (l["bbox_px"][0], l["bbox_px"][1]))
+            parts = []
+            prev_r = None
+            for l in ch_sorted:
+                t = str(l.get("text") or "").strip()
+                if not t:
+                    continue
+                if prev_r is not None:
+                    gap = l["bbox_px"][0] - prev_r["bbox_px"][2]
+                    prev_t = parts[-1] if parts else ""
+                    if gap >= 0.35 * font or prev_t.endswith("$") or t.startswith("$"):
+                        parts.append(" ")
+                parts.append(t)
+                prev_r = l
+            txt = "".join(parts).strip()
+            if not txt:
+                continue
+            x0 = min(l["bbox_px"][0] for l in ch_sorted)
+            y0 = min(l["bbox_px"][1] for l in ch_sorted)
+            x1 = max(l["bbox_px"][2] for l in ch_sorted)
+            y1 = max(l["bbox_px"][3] for l in ch_sorted)
+            for l in ch_sorted:
+                drop_ids.add(id(l))
+            merged_boxes.append(dict(ch_sorted[0], bbox_px=[round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)], text=txt))
+            n_groups += 1
+
+    out = [ln for ln in lines if id(ln) not in drop_ids] + merged_boxes
+    out.sort(key=lambda ln: (ln["bbox_px"][1], ln["bbox_px"][0]))
+    return out, n_groups
+
+
+def _is_degenerate_chunk(lines):
+    """Detect per-character fragment degeneration in one OCR chunk.
+
+    Uses both narrow-tiny box count ratio AND their share of total box area, so
+    normal pages containing a few short labels/scores (high count ratio, tiny area)
+    are never misclassified as degenerate.
+    """
+    n = len(lines or [])
+    if n < DEGEN_MIN_LINES:
+        return False
+    tiny, total_area, tiny_area = 0, 0.0, 0.0
+    for ln in lines:
+        x0, y0, x1, y1 = ln["bbox_px"]
+        w, h = max(0.0, x1 - x0), max(0.0, y1 - y0)
+        a = w * h
+        total_area += a
+        t = str(ln.get("text") or "").strip()
+        if len(t) <= 2 and h > 0 and (w / h) <= 1.8:
+            tiny += 1
+            tiny_area += a
+    if total_area <= 0:
+        return False
+    return (tiny / float(n)) >= DEGEN_TINY_RATIO and (tiny_area / total_area) >= DEGEN_TINY_AREA_RATIO
 
 
 def _add_usage(dst, src):
@@ -298,11 +439,12 @@ def _ocr_chunk_with_retries(cp, w, h):
 
 
 def _try_split_ocr(p, w, h, name):
-    """Cut a dense page along clean gutters/blank bands and OCR chunks in parallel.
+    """Cut a dense page along clean column gutters (or horizontal band) and OCR in parallel.
 
-    Prefers full-height column gutters (2-3 column exam pages), and optionally
-    adds one horizontal blank-band cut inside each column. Falls back to the
-    legacy whole-page top/bottom horizontal cut when no clean vertical gutter exists.
+    Each chunk runs a local deterministic inline-fragment merge (no cross-gutter merge).
+    If a chunk is detected as per-character degenerate and local merge cannot recover it,
+    retries the full page once as a runtime self-healing fallback (uses no extra API when
+    local merge succeeds).
     """
     import numpy as np
     with Image.open(p) as im:
@@ -323,27 +465,59 @@ def _try_split_ocr(p, w, h, name):
 
         def job(item):
             cp, ox, oy, cw, ch = item
-            lines, r, content, finish, data = _ocr_chunk_with_retries(cp, cw, ch)
-            return ox, oy, cw, ch, lines, r, content, finish, data
+            raw_lines, r, content, finish, data = _ocr_chunk_with_retries(cp, cw, ch)
+            # Drop zero-width / zero-height border artifacts before measuring and merging.
+            raw_lines = [ln for ln in raw_lines
+                         if (ln["bbox_px"][2] - ln["bbox_px"][0]) >= 3 and (ln["bbox_px"][3] - ln["bbox_px"][1]) >= 3]
+            raw_degen = _is_degenerate_chunk(raw_lines)
+            merged, n_groups = _merge_inline_fragments(raw_lines)
+            still_degen = _is_degenerate_chunk(merged)
+            return dict(ox=ox, oy=oy, cw=cw, ch=ch, raw_n=len(raw_lines), lines=merged,
+                        merge_groups=n_groups, raw_degen=raw_degen, still_degen=still_degen,
+                        r=r, content=content, finish=finish, data=data)
 
         with ThreadPoolExecutor(max_workers=min(SPLIT_MAX_CHUNKS, len(tmp_paths))) as ex:
             results = list(ex.map(job, tmp_paths))
 
+        # Runtime self-healing: if any chunk stayed degenerate after local merge, retry full page once.
+        if any(res["still_degen"] for res in results):
+            try:
+                full_lines, r, content, finish, data = _ocr_image(p, w, h, PROMPT)
+                if full_lines and not _is_degenerate_chunk(full_lines):
+                    return dict(
+                        engine="qwen3.5-ocr", mode="loc", image=name, width=w, height=h,
+                        lines=full_lines, seconds=r["seconds"],
+                        wall_seconds=round(time.perf_counter() - t0, 2), finish=finish,
+                        usage=data.get("usage"),
+                        request=dict(r.get("request_meta") or {}, split_accel=True,
+                                     split_mode="full_page_retry_after_degenerate_chunk"),
+                        raw_text=content, split=False, recovered_from="degenerate_chunk", calls=len(chunks_plan) + 1,
+                    )
+            except Exception:
+                pass
+            # Full-page retry also failed to recover: fall back to normal run_page retry loop.
+            return None
+
         all_lines, usage, chunks = [], {}, []
         raw_parts = []
-        for ox, oy, cw, ch, lines, r, content, finish, data in sorted(results, key=lambda x: (x[1], x[0])):
-            shifted = _shift_lines_to_page(lines, ox, oy, w, h)
+        for res in sorted(results, key=lambda x: (x["oy"], x["ox"])):
+            ox, oy, cw, ch = res["ox"], res["oy"], res["cw"], res["ch"]
+            r, content, finish, data = res["r"], res["content"], res["finish"], res["data"]
+            shifted = _shift_lines_to_page(res["lines"], ox, oy, w, h)
             all_lines.extend(shifted)
             _add_usage(usage, data.get("usage"))
             chunks.append({
-                "x0": ox, "x1": ox + cw, "y0": oy, "y1": oy + ch, "lines": len(shifted),
+                "x0": ox, "x1": ox + cw, "y0": oy, "y1": oy + ch,
+                "lines": len(shifted), "raw_lines": res["raw_n"], "merge_groups": res["merge_groups"],
+                "local_merge_repaired": bool(res["raw_degen"] and not res["still_degen"]),
                 "seconds": r["seconds"], "finish": finish,
                 "usage": data.get("usage"), "raw_text": content,
             })
             raw_parts.append(content)
         all_lines.sort(key=lambda ln: (ln["bbox_px"][1], ln["bbox_px"][0]))
         secs = [float(c["seconds"] or 0.0) for c in chunks]
-        split_mode = "grid" if len(chunks) > 2 else "horizontal"
+        is_col_split = len(chunks_plan) >= 2 and all(c[1] == 0 and c[3] == h for c in chunks_plan)
+        split_mode = "columns" if is_col_split else "horizontal"
         return dict(
             engine="qwen3.5-ocr", mode="loc", image=name, width=w, height=h,
             lines=all_lines, seconds=round(max(secs) if secs else 0.0, 3),

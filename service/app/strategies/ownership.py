@@ -250,6 +250,253 @@ def _group_conflicts(conflicts: list[tuple[str, set[int]]]) -> list[tuple[list[s
     return out
 
 
+_OPTION_LABEL_RE = re.compile(r"^\s*(?:[（(]\s*([A-Ha-h])\s*[）)]|([A-Ha-h])\s*[\.、．])(?![A-Za-z])")
+_SECTION_HEADING_RE = re.compile(r"^\s*[一二三四五六七八九十]+\s*[、．.]")
+
+
+def _option_letter(txt: str) -> str | None:
+    m = _OPTION_LABEL_RE.match(str(txt or ""))
+    if not m:
+        return None
+    return (m.group(1) or m.group(2) or "").upper() or None
+
+
+def _find_option_row_groups(by_id: dict, page_number_ids: set, font_of) -> list[dict]:
+    """Find horizontal option-label groups with consecutive letters (e.g. A,B,C,D).
+
+    General typography rules only: same page & baseline band, letters strictly
+    consecutive (ord step +1 so distinct questions' A-D groups never merge), gap
+    bounded by line typography. Also collects tiny formula/figure bits embedded
+    inside the option row envelope so symbols stay attached to their option line.
+    """
+    per_page: dict[int, list[dict]] = {}
+    for bid, b in by_id.items():
+        if bid in page_number_ids or b.get("kind") != "text":
+            continue
+        L = _option_letter(b.get("text") or "")
+        if L:
+            per_page.setdefault(int(b.get("page") or 1), []).append(dict(bid=bid, L=L, b=b))
+
+    groups: list[dict] = []
+    for pg, items in per_page.items():
+        items.sort(key=lambda it: ((it["b"]["y0"] + it["b"]["y1"]) / 2.0, it["b"]["x0"]))
+        bands: list[list[dict]] = []
+        for it in items:
+            b = it["b"]
+            yc = (b["y0"] + b["y1"]) / 2.0
+            placed = False
+            if bands:
+                last = bands[-1]
+                ly0 = min(x["b"]["y0"] for x in last)
+                ly1 = max(x["b"]["y1"] for x in last)
+                lyc = sum((x["b"]["y0"] + x["b"]["y1"]) / 2.0 for x in last) / len(last)
+                fnt = float(font_of(pg))
+                min_h = max(1.0, min(b["y1"] - b["y0"], ly1 - ly0))
+                v_ov = min(b["y1"], ly1) - max(b["y0"], ly0)
+                if v_ov >= 0.5 * min_h or abs(yc - lyc) <= max(4.0, 0.45 * fnt):
+                    last.append(it)
+                    placed = True
+            if not placed:
+                bands.append([it])
+
+        for band in bands:
+            band.sort(key=lambda it: (it["b"]["x0"], it["b"]["y0"]))
+            # Build consecutive-letter sequences where same-letter duplicate blocks
+            # (OCR double-detection of the same option) merge into ONE letter slot.
+            slot_seqs: list[list[dict]] = []
+            cur_slots: list[dict] = []
+            prev = None
+            for it in band:
+                fnt = float(font_of(pg))
+                if prev is None:
+                    cur_slots = [{"L": it["L"], "items": [it]}]
+                else:
+                    step = ord(it["L"]) - ord(prev["L"])
+                    gap = it["b"]["x0"] - prev["b"]["x1"]
+                    bw = max(1.0, it["b"]["x1"] - it["b"]["x0"])
+                    h_ov = min(it["b"]["x1"], prev["b"]["x1"]) - max(it["b"]["x0"], prev["b"]["x0"])
+                    w_min = max(1.0, min(bw, prev["b"]["x1"] - prev["b"]["x0"]))
+                    if step == 0 and (h_ov >= 0.4 * w_min or -0.3 * bw <= gap <= max(140.0, 9.0 * fnt)):
+                        # Same option letter duplicated/overlapping nearby -> same slot.
+                        cur_slots[-1]["items"].append(it)
+                    elif step == 1 and -0.3 * fnt <= gap <= max(140.0, 9.0 * fnt):
+                        cur_slots.append({"L": it["L"], "items": [it]})
+                    else:
+                        if len(cur_slots) >= 2:
+                            slot_seqs.append(cur_slots)
+                        cur_slots = [{"L": it["L"], "items": [it]}]
+                prev = it
+            if len(cur_slots) >= 2:
+                slot_seqs.append(cur_slots)
+
+            for slot_seq in slot_seqs:
+                slots = [{"L": s["L"], "bids": sorted([it["bid"] for it in s["items"]], key=_bid_sort_key)}
+                         for s in slot_seq]
+                sq = [it for s in slot_seq for it in s["items"]]
+                label_bids = sorted([it["bid"] for it in sq], key=_bid_sort_key)
+                gx0 = min(it["b"]["x0"] for it in sq)
+                gx1 = max(it["b"]["x1"] for it in sq)
+                gy0 = min(it["b"]["y0"] for it in sq)
+                gy1 = max(it["b"]["y1"] for it in sq)
+                fnt = float(font_of(pg))
+                members = set(label_bids)
+                for cbid, cb in by_id.items():
+                    if cbid in page_number_ids or cbid in members or int(cb.get("page") or 1) != pg:
+                        continue
+                    cx = (cb["x0"] + cb["x1"]) / 2.0
+                    cw, ch = cb["x1"] - cb["x0"], cb["y1"] - cb["y0"]
+                    if cw > max(36.0, 2.8 * fnt) or ch > max(30.0, 2.2 * fnt) or cw <= 0 or ch <= 0:
+                        continue
+                    if not (gx0 <= cx <= gx1):
+                        continue
+                    v_ov = min(cb["y1"], gy1) - max(cb["y0"], gy0)
+                    if v_ov >= 0.5 * min(ch, gy1 - gy0):
+                        members.add(cbid)
+                groups.append(dict(page=pg, label_bids=label_bids, slots=slots,
+                                   member_bids=sorted(members, key=_bid_sort_key),
+                                   gx0=gx0, gx1=gx1, gy0=gy0, gy1=gy1, font=fnt))
+    return groups
+
+
+def _apply_option_row_rules(*, states: list[dict], rec_by_qi: dict[int, dict], by_id: dict,
+                            page_number_ids: set, group_owner_qi: dict[str, int], num_by_qi: dict[int, str],
+                            retainers_by_b: dict[str, set[int]], adopt_by_b: dict[str, set[int]],
+                            remove_by_b: dict[str, set[int]], font_of) -> tuple[dict[int, set[str]], dict[str, str], dict]:
+    """Deterministic, general option-row ownership rules (0 API calls).
+
+    Applied after Pass-1 retainers are computed and before conflict arbitration:
+      (A) An option row located ABOVE question Q's own stem-number anchor on the same
+          column/page flow cannot belong to Q -> remove Q's passive group retention
+          (cross-column continuation is untouched because horizontal ranges don't overlap).
+      (B) Partial option-row removal coherence: if Q's clean removed part of Q's own
+          consecutive option row but kept the rest (half-deleted options), align the
+          remainder of the row with the removal, guarded against deleting a question bare.
+      (C) Unclaimed option row nearest-upper-owner fallback: if an entire option row is
+          left with zero retainers after (A)/(B), assign its unclaimed members to the
+          closest question content directly above it (unless that question explicitly
+          removed them in clean).
+    """
+    extra_removed: dict[int, set[str]] = {qi: set() for qi in rec_by_qi}
+    rule_tag: dict[str, str] = {}
+
+    # Build per-question stem-number anchor block (matches own question number + '.'/'、').
+    stem_anchor: dict[int, dict | None] = {}
+    for qi, rec in rec_by_qi.items():
+        nstr = re.sub(r"\D", "", str(num_by_qi.get(qi) or rec.get("number") or ""))
+        stem_anchor[qi] = None
+        if not nstr:
+            continue
+        pat = re.compile(rf"^\s*{re.escape(nstr)}\s*[\.、．](?!\d)")
+        cands = []
+        for bid, b in by_id.items():
+            if bid in page_number_ids or b.get("kind") != "text":
+                continue
+            if group_owner_qi.get(bid) != qi:
+                continue
+            if pat.match(str(b.get("text") or "")):
+                cands.append(b)
+        if cands:
+            cands.sort(key=lambda b: (int(b["page"]), float(b["y0"]), float(b["x0"])))
+            stem_anchor[qi] = cands[0]
+
+    groups = _find_option_row_groups(by_id, page_number_ids, font_of)
+    stats = {"groups_detected": len(groups), "rule_a_excluded_qi_hits": 0,
+             "rule_b_coherence_hits": 0, "rule_c_unclaimed_assigned_hits": 0}
+
+    for grp in groups:
+        label_bids, member_bids = grp["label_bids"], grp["member_bids"]
+        pg, fnt = grp["page"], grp["font"]
+        gx0, gx1, gy0, gy1 = grp["gx0"], grp["gx1"], grp["gy0"], grp["gy1"]
+
+        # (A) Exclude lower question whose stem anchor lies BELOW this option group.
+        qis_involved = set()
+        for bid in member_bids:
+            if group_owner_qi.get(bid) is not None:
+                qis_involved.add(group_owner_qi[bid])
+            qis_involved.update(retainers_by_b.get(bid, ()))
+        for qi in sorted(qis_involved):
+            sa = stem_anchor.get(qi)
+            if not sa or int(sa["page"]) != pg:
+                continue
+            h_ov = min(sa["x1"], gx1) - max(sa["x0"], gx0)
+            if h_ov <= 0:
+                continue  # different column -> cross-column continuation is valid
+            if gy1 <= sa["y0"] + 0.45 * fnt:
+                for bid in member_bids:
+                    if qi in retainers_by_b.get(bid, ()) and qi not in adopt_by_b.get(bid, ()):
+                        retainers_by_b[bid].discard(qi)
+                        remove_by_b.setdefault(bid, set()).add(qi)
+                        extra_removed[qi].add(bid)
+                        rule_tag[bid] = "option_above_stem_excluded"
+                        stats["rule_a_excluded_qi_hits"] += 1
+                    elif group_owner_qi.get(bid) == qi and qi in remove_by_b.get(bid, ()):
+                        extra_removed[qi].add(bid)
+
+        # (B) Partial removal coherence by LETTER SLOT (not individual block_id):
+        # An option letter counts as "removed" ONLY when NONE of its slot blocks are
+        # retained. Thus clean deleting a duplicate OCR box of D while keeping the
+        # other D box is treated as keeping D (de-duplication), never half-removal.
+        slots = grp.get("slots") or []
+        owners_set = {group_owner_qi.get(bid) for s in slots for bid in s["bids"]}
+        if len(owners_set) == 1 and None not in owners_set:
+            own_qi = next(iter(owners_set))
+            removed_slots = [s for s in slots
+                             if not any(own_qi in retainers_by_b.get(bid, ()) for bid in s["bids"])
+                             and any(own_qi in remove_by_b.get(bid, ()) for bid in s["bids"])]
+            kept_slots = [s for s in slots
+                          if any(own_qi in retainers_by_b.get(bid, ()) for bid in s["bids"])]
+            if removed_slots and kept_slots:
+                # Safety guard: never leave own_qi with fewer than 3 retained text blocks.
+                own_text_retained = sum(
+                    1 for bid, b in by_id.items()
+                    if b.get("kind") == "text" and own_qi in retainers_by_b.get(bid, ())
+                )
+                kept_bids_to_remove = sorted({bid for s in kept_slots for bid in s["bids"]
+                                              if own_qi in retainers_by_b.get(bid, ())}, key=_bid_sort_key)
+                if own_text_retained - len(kept_bids_to_remove) >= 3:
+                    for bid in kept_bids_to_remove:
+                        retainers_by_b[bid].discard(own_qi)
+                        remove_by_b.setdefault(bid, set()).add(own_qi)
+                        extra_removed[own_qi].add(bid)
+                        rule_tag[bid] = "option_partial_remove_coherence"
+                        stats["rule_b_coherence_hits"] += 1
+
+        # (C) If whole option row is unclaimed, assign unclaimed members to nearest content above.
+        if all(len(retainers_by_b.get(bid, ())) == 0 for bid in label_bids):
+            best_ub = None
+            best_key = None
+            for ubid, ub in by_id.items():
+                if ubid in page_number_ids or ubid in member_bids or int(ub.get("page") or 1) != pg:
+                    continue
+                ub_owner = group_owner_qi.get(ubid)
+                if ub_owner is None:
+                    continue
+                # Never force-assign back to a question whose clean explicitly removed them.
+                if any(ub_owner in remove_by_b.get(bid, ()) for bid in label_bids):
+                    continue
+                utxt = str(ub.get("text") or "").strip()
+                if _SECTION_HEADING_RE.match(utxt):
+                    continue
+                ugap_x = min(ub["x1"], gx1) - max(ub["x0"], gx0)
+                min_w = max(1.0, min(ub["x1"] - ub["x0"], gx1 - gx0))
+                if ugap_x < max(6.0, 0.25 * min_w):
+                    continue
+                vg = gy0 - ub["y1"]
+                if not (-0.4 * fnt <= vg <= max(32.0, 3.2 * fnt)):
+                    continue
+                k = (round(max(0.0, vg), 1), -ub["y1"])
+                if best_key is None or k < best_key:
+                    best_key, best_ub = k, ub_owner
+            if best_ub is not None:
+                for bid in member_bids:
+                    if len(retainers_by_b.get(bid, ())) == 0 and best_ub not in remove_by_b.get(bid, ()):
+                        retainers_by_b[bid].add(best_ub)
+                        rule_tag[bid] = "unclaimed_option_row_to_near_upper_owner"
+                        stats["rule_c_unclaimed_assigned_hits"] += 1
+
+    return extra_removed, rule_tag, stats
+
+
 def resolve_ownership(*, grouping: dict, states: list[dict], by_id: dict[str, dict],
                       page_number_ids: set[int] | set[str], pages: dict, base_imgs: dict,
                       font_by_page: dict[int, float], fallback_font: float,
@@ -297,6 +544,33 @@ def resolve_ownership(*, grouping: dict, states: list[dict], by_id: dict[str, di
         adopt_by_b[bid] = adp
         remove_by_b[bid] = rem
 
+    # Deterministic general option-row ownership rules (before conflict arbitration, 0 API).
+    def _font_of(pg: int) -> float:
+        ctx = pages.get(pg) if isinstance(pages, dict) else None
+        fv = getattr(ctx, "font", None) if ctx is not None else None
+        if not fv and isinstance(font_by_page, dict):
+            fv = font_by_page.get(pg)
+        return float(fv or fallback_font or 18.0)
+
+    extra_rule_removed, option_rule_tag, option_rule_stats = _apply_option_row_rules(
+        states=states, rec_by_qi=rec_by_qi, by_id=by_id, page_number_ids=page_number_ids,
+        group_owner_qi=group_owner_qi, num_by_qi=num_by_qi,
+        retainers_by_b=retainers_by_b, adopt_by_b=adopt_by_b, remove_by_b=remove_by_b,
+        font_of=_font_of,
+    )
+    # Persist rule-based removals onto rec["removed"] so build_final_delivery's clean_removed
+    # set and pixel erasure automatically include them (never overwriting original clean log).
+    for qi, bids in extra_rule_removed.items():
+        if not bids:
+            continue
+        rec = rec_by_qi.get(qi)
+        if rec is None:
+            continue
+        prev_rem = list(rec.get("removed") or [])
+        rec["removed_before_ownership_rules"] = prev_rem
+        rec["removed"] = sorted(set(prev_rem) | bids, key=_bid_sort_key)
+        rec["ownership_rule_removed"] = sorted(bids, key=_bid_sort_key)
+
     final_owner: dict[str, int | None] = {}
     block_trace: dict[str, dict] = {}
     conflict_bids: list[tuple[str, set[int]]] = []
@@ -323,6 +597,8 @@ def resolve_ownership(*, grouping: dict, states: list[dict], by_id: dict[str, di
 
         final_owner[bid] = chosen
         b = by_id[bid]
+        if bid in option_rule_tag and chosen != own0:
+            reason = "option_row_coherence_reassigned"
         block_trace[bid] = {
             "block_id": bid, "page": int(b.get("page") or 1),
             "kind": b.get("kind"), "bbox": [b["x0"], b["y0"], b["x1"], b["y1"]],
@@ -334,6 +610,7 @@ def resolve_ownership(*, grouping: dict, states: list[dict], by_id: dict[str, di
             "final_owner_qi": chosen,
             "final_owner_number": num_by_qi.get(chosen) if chosen else None,
             "reason": reason,
+            "option_rule_tag": option_rule_tag.get(bid),
         }
 
     arbiter_usage_logs: list[dict] = []
@@ -483,6 +760,7 @@ def resolve_ownership(*, grouping: dict, states: list[dict], by_id: dict[str, di
     return final_owner, final_blocks, {
         "blocks": block_trace,
         "arbiter_stats": arbiter_stats,
+        "option_row_rule_stats": option_rule_stats,
         "summary": {
             "group_owned_blocks": len(group_owner_qi),
             "final_assigned_blocks": sum(1 for v in final_owner.values() if v is not None),
@@ -827,6 +1105,7 @@ def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[
             fo = final_owner.get(bid)
             if fo is not None and fo != qi and chg_reason in (
                 "transfer_owner_removed_adopter_claimed", "adopt_unassigned_block",
+                "option_row_coherence_reassigned",
                 "arbiter_decided", "arbiter_decided_fallback_fill", "arbiter_fallback_no_response",
             ):
                 cand_erase.add(bid)
