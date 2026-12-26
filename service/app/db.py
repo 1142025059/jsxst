@@ -116,12 +116,26 @@ CREATE TABLE IF NOT EXISTS run_evaluations (
     result_json TEXT,
     error TEXT
 );
+CREATE TABLE IF NOT EXISTS evaluation_human_reviews (
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    run_id INTEGER NOT NULL REFERENCES parsing_runs(id) ON DELETE CASCADE,
+    order_idx INTEGER NOT NULL,
+    question_no TEXT NOT NULL DEFAULT '',
+    occurrence INTEGER NOT NULL DEFAULT 0,
+    verdict TEXT NOT NULL CHECK(verdict IN ('pass','fail')),
+    note TEXT NOT NULL DEFAULT '',
+    reference_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, order_idx)
+);
 CREATE INDEX IF NOT EXISTS idx_task_files_task ON task_files(task_id, sort_order);
 CREATE TABLE IF NOT EXISTS evaluation_batch_items (
     batch_id TEXT NOT NULL,
     eval_id INTEGER NOT NULL REFERENCES run_evaluations(id) ON DELETE CASCADE,
     PRIMARY KEY (batch_id, eval_id)
 );
+CREATE INDEX IF NOT EXISTS idx_human_reviews_task ON evaluation_human_reviews(task_id, run_id);
 CREATE INDEX IF NOT EXISTS idx_runs_eval_task ON run_evaluations(task_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_eval_batch ON run_evaluations(batch_id, id);
 CREATE INDEX IF NOT EXISTS idx_runs_eval_run ON run_evaluations(run_id, id DESC);

@@ -921,6 +921,8 @@ def invalidate_task_evaluations(task_id: int) -> int:
             "WHERE task_id=? AND status IN ('pending','running','completed','unavailable')",
             (int(task_id),),
         )
+        # 人工复测按 order_idx 绑定标准题序；标注改动后旧结论不能再复用。
+        conn.execute("DELETE FROM evaluation_human_reviews WHERE task_id=?", (int(task_id),))
         return int(cur.rowcount or 0)
 
 
@@ -1321,6 +1323,165 @@ def start_collection_evaluation(collection_id: int, llm_enabled: bool = False,
     return {"batch_id": batch_id, "count": len(eval_ids), "eval_ids": eval_ids, "reused": sum(1 for a, _ in plan if a == "none")}
 
 
+def _attach_human_reviews(res: dict[str, Any]) -> dict[str, Any]:
+    """Merge human pass/fail overrides and compute the final summary.
+
+    Human review defaults to the LLM verdict when no explicit human override
+    exists; explicit human pass/fail then overrides LLM. Final = human effective
+    result (which itself falls back to LLM, then strict).
+    """
+    if not isinstance(res, dict) or not res.get("available"):
+        return res
+    from .db import db
+    run_id = int(res.get("run_id") or 0)
+    ref_hash = str(res.get("reference_hash") or "")
+    rows = []
+    if run_id and ref_hash:
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT order_idx, verdict, note, updated_at FROM evaluation_human_reviews "
+                "WHERE run_id=? AND reference_hash=?",
+                (run_id, ref_hash),
+            ).fetchall()
+    reviews = {int(r["order_idx"]): dict(r) for r in rows}
+
+    qs = res.get("question_results") or []
+    summary = res.get("summary") or {}
+    total_ref = int(summary.get("total_ref_questions") or 0)
+    extra = int(summary.get("extra_pred_questions") or 0)
+    llm_rows = (res.get("llm") or {}).get("judged") or []
+    llm_map: dict[tuple[str, int], Any] = {}
+    for row in llm_rows:
+        if isinstance(row, dict):
+            llm_map[(_norm_no(row.get("question_no")), int(row.get("occurrence") or 0))] = row.get("verdict")
+
+    human_passed = 0
+    explicit_reviewed = explicit_pass = explicit_fail = 0
+    effective_passed = 0
+    for q in qs:
+        if not isinstance(q, dict):
+            continue
+        is_extra = q.get("type") == "extra_pred"
+        oidx = q.get("order_idx")
+        lv = llm_map.get((_norm_no(q.get("question_no")), int(q.get("occurrence") or 0)))
+        q["llm_verdict"] = lv
+        if is_extra:
+            q["human_verdict"] = None
+            q["human_explicit"] = False
+            q["human_note"] = ""
+            q["human_updated_at"] = None
+            q["effective_passed"] = False
+            continue
+        if q.get("passed"):
+            # 严格已通过，无需人工/LLM 改判，直接计入人工复测通过与最终通过。
+            q["human_verdict"] = None
+            q["human_explicit"] = False
+            q["human_note"] = ""
+            q["human_updated_at"] = None
+            q["effective_passed"] = True
+            human_passed += 1
+            effective_passed += 1
+            continue
+        review = reviews.get(int(oidx)) if oidx is not None else None
+        if review:
+            hv = review["verdict"]
+            human_explicit = True
+            explicit_reviewed += 1
+            if hv == "pass":
+                explicit_pass += 1
+            else:
+                explicit_fail += 1
+            q["human_note"] = review.get("note", "")
+            q["human_updated_at"] = review.get("updated_at")
+        else:
+            hv = lv if lv in ("pass", "fail") else None
+            human_explicit = False
+            q["human_note"] = ""
+            q["human_updated_at"] = None
+        q["human_verdict"] = hv
+        q["human_explicit"] = human_explicit
+        if hv == "pass":
+            human_passed += 1
+            q["effective_passed"] = True
+            effective_passed += 1
+        else:
+            q["effective_passed"] = False
+
+    res["human"] = {
+        "passed": human_passed,
+        "total_ref": total_ref,
+        "pass_rate": round(human_passed / total_ref * 100, 2) if total_ref else 0.0,
+        "explicit_reviewed": explicit_reviewed,
+        "explicit_pass": explicit_pass,
+        "explicit_fail": explicit_fail,
+    }
+    res["final"] = {
+        "passed": effective_passed,
+        "total_ref": total_ref,
+        "pass_rate": round(effective_passed / total_ref * 100, 2) if total_ref else 0.0,
+        "fully_passed": bool(total_ref > 0 and effective_passed >= total_ref and extra == 0),
+    }
+    return res
+
+
+def set_human_review(eval_id: int, order_idx: int, verdict: str | None = None,
+                     note: str = "") -> dict[str, Any]:
+    """Create/update/clear one human pass/fail verdict and return the refreshed evaluation."""
+    from .db import db
+    verdict = (verdict or "").strip().lower() or None
+    if verdict not in (None, "pass", "fail"):
+        raise ValueError("verdict 只能是 pass / fail 或空（清除）")
+    order_idx = int(order_idx)
+    with db() as conn:
+        row = conn.execute("SELECT * FROM run_evaluations WHERE id=?", (int(eval_id),)).fetchone()
+        if not row:
+            raise ValueError("评测记录不存在")
+        d = dict(row)
+        if d.get("status") != "completed":
+            raise ValueError("仅已完成的评测支持人工复测")
+        res = loads(d.get("result_json"), None)
+        if not isinstance(res, dict) or res.get("available") is False:
+            raise ValueError("评测结果不可用")
+        task_id = int(d["task_id"])
+        run_id = int(d["run_id"])
+        cur_hash = current_reference_hash(task_id)
+        stored_hash = str(res.get("reference_hash") or "")
+        if stored_hash and stored_hash != cur_hash:
+            raise ValueError("标准标注已修改，原评测缓存已失效，请重新评测")
+        ref_hash = stored_hash or cur_hash
+        target = None
+        for item in res.get("question_results") or []:
+            if isinstance(item, dict) and item.get("order_idx") is not None and int(item["order_idx"]) == order_idx:
+                target = item
+                break
+        if target is None:
+            raise ValueError("评测结果中没有该题顺序位置")
+        if target.get("type") == "extra_pred":
+            raise ValueError("多出的预测题不支持人工复测")
+        if target.get("passed"):
+            raise ValueError("严格通过的题目无需人工复测")
+        if verdict:
+            note = str(note or "").strip()
+            now = now_iso()
+            conn.execute(
+                "INSERT INTO evaluation_human_reviews "
+                "(task_id, run_id, order_idx, question_no, occurrence, verdict, note, reference_hash, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(run_id, order_idx) DO UPDATE SET "
+                "task_id=excluded.task_id, question_no=excluded.question_no, occurrence=excluded.occurrence, "
+                "verdict=excluded.verdict, note=excluded.note, reference_hash=excluded.reference_hash, "
+                "updated_at=excluded.updated_at",
+                (task_id, run_id, order_idx, _norm_no(target.get("question_no")),
+                 int(target.get("occurrence") or 0), verdict, note, ref_hash, now, now),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM evaluation_human_reviews WHERE run_id=? AND order_idx=?",
+                (run_id, order_idx),
+            )
+    return get_evaluation(eval_id)
+
+
 def get_evaluation(eval_id: int) -> dict[str, Any]:
     from .db import db
     with db() as conn:
@@ -1336,7 +1497,7 @@ def get_evaluation(eval_id: int) -> dict[str, Any]:
         d.pop("result_json", None)
         d["error"] = d.get("error") or "标准标注已修改，原评测缓存已失效，请重新评测"
         return d
-    d["result"] = loads(d.pop("result_json", None), None)
+    d["result"] = _attach_human_reviews(loads(d.pop("result_json", None), None))
     return d
 
 
@@ -1369,7 +1530,7 @@ def get_batch(batch_id: str) -> dict[str, Any]:
             d["error"] = "标准标注已修改，缓存失效"
             d.pop("result_json", None)
         else:
-            d["result"] = loads(d.pop("result_json", None), None)
+            d["result"] = _attach_human_reviews(loads(d.pop("result_json", None), None))
         out.append(d)
     done = sum(1 for x in out if x["status"] in ("completed", "unavailable", "failed", "invalidated"))
     return {
@@ -1398,7 +1559,7 @@ def list_run_evaluations(run_id: int, limit: int = 20) -> list[dict[str, Any]]:
             continue
         if not _row_ref_hash_and_check(d):
             continue
-        d["result"] = loads(d.pop("result_json", None), None)
+        d["result"] = _attach_human_reviews(loads(d.pop("result_json", None), None))
         out.append(d)
     return out[:limit]
 

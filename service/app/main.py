@@ -90,6 +90,12 @@ class RunEvalBody(BaseModel):
     llm: bool = False
 
 
+class HumanReviewBody(BaseModel):
+    order_idx: int
+    verdict: str | None = None
+    note: str = ""
+
+
 class AnnotationBody(BaseModel):
     questions: list[dict[str, Any]]
 
@@ -425,6 +431,15 @@ async def get_evaluation_api(eval_id: int):
         return await asyncio.to_thread(get_evaluation, eval_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/evaluations/{eval_id}/human-reviews")
+async def set_human_review_api(eval_id: int, body: HumanReviewBody):
+    from .evaluation import set_human_review
+    try:
+        return await asyncio.to_thread(set_human_review, eval_id, body.order_idx, body.verdict, body.note)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/api/collections/{collection_id}/evaluation-options")

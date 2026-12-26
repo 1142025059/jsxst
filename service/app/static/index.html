@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>jsxst 试卷切题工作台</title>
   <link rel="icon" href="/static/favicon.ico" />
-  <link rel="stylesheet" href="/static/style.css?v=20261226r" />
+  <link rel="stylesheet" href="/static/style.css?v=20261227f" />
 </head>
 <body>
   <aside class="sidebar">
@@ -32,7 +32,7 @@
       </button>
       <button class="nav-item" data-nav="strategies" onclick="navigate('strategies')">
         <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3z"/></svg>
-        <span>解析策略</span>
+        <span>切题策略</span>
       </button>
     </nav>
 
@@ -122,8 +122,8 @@
         <div class="monitor-panel">
           <div class="monitor-panel-head">
             <div>
-              <h3>解析策略统计</h3>
-              <p class="muted small">按解析方法汇总的任务数、调用量与耗时</p>
+              <h3>切题策略统计</h3>
+              <p class="muted small">按切题方法汇总的任务数、调用量与耗时</p>
             </div>
           </div>
           <div id="monitorStrategies" class="monitor-table-wrap"></div>
@@ -133,19 +133,19 @@
         <div class="monitor-panel-head">
           <div>
             <h3>最近执行的任务</h3>
-            <p id="monitorRecentSub" class="muted small">最新 20 次解析运行，包含排队中与运行中的任务</p>
+            <p id="monitorRecentSub" class="muted small">最新 20 次切题运行，包含排队中与运行中的任务</p>
           </div>
         </div>
         <div id="monitorRecentRuns" class="monitor-table-wrap"></div>
       </div>
     </section>
 
-    <!-- 解析策略说明 -->
+    <!-- 切题策略说明 -->
     <section id="strategiesView" class="view hidden">
       <div class="page-head">
         <div>
-          <h1>解析策略</h1>
-          <p class="page-sub">当前工作台支持的题目解析策略</p>
+          <h1>切题策略</h1>
+          <p class="page-sub">当前工作台支持的题目切题策略</p>
         </div>
         <div class="page-actions">
           <button class="btn btn-ghost-blue" onclick="openPricingModal()">计价说明</button>
@@ -265,17 +265,17 @@
     </div>
   </div>
 
-  <!-- 解析：选择策略 -->
+  <!-- 切题：选择策略 -->
   <div id="parseModal" class="modal hidden">
     <div class="modal-card modal-parse">
       <div class="modal-head">
-        <h2><span id="parseModalTitlePrefix">解析任务</span> · <span id="parseTaskName"></span></h2>
+        <h2><span id="parseModalTitlePrefix">切题任务</span> · <span id="parseTaskName"></span></h2>
         <div class="modal-head-actions">
           <button class="btn btn-ghost-blue btn-sm" onclick="openPricingModal()">计价说明</button>
           <button class="btn btn-ghost btn-sm" onclick="closeModal('#parseModal')">✕</button>
         </div>
       </div>
-      <p class="muted small">选择解析策略；每次解析都会记录耗时、外部调用次数与预估成本。</p>
+      <p class="muted small">选择切题策略；每次切题都会记录耗时、外部调用次数与预估成本。</p>
       <div id="strategyCards" class="strategy-cards"></div>
       <div id="strategyConfig" class="strategy-config hidden"></div>
       <div class="parse-panel-foot">
@@ -285,18 +285,18 @@
         </div>
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" onclick="closeModal('#parseModal')">取消</button>
-          <button id="runParseBtn" class="btn btn-primary" disabled>开始解析</button>
+          <button id="runParseBtn" class="btn btn-primary" disabled>开始切题</button>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- 解析结果：每个解析方案仅展示该方案最新一次 -->
+  <!-- 切题结果：每个切题方案仅展示该方案最新一次 -->
   <div id="resultModal" class="modal hidden">
     <div class="modal-card modal-result">
       <div class="result-header">
         <div class="result-title-block">
-          <div class="result-eyebrow">解析结果</div>
+          <div class="result-eyebrow">切题结果</div>
           <h2><span id="resultTaskName"></span><span id="detailRunBadge" class="badge"></span></h2>
           <div id="resultRunHint" class="result-subline"></div>
         </div>
@@ -309,7 +309,7 @@
           <button type="button" class="btn btn-ghost btn-sm" id="singleEvalBtn" onclick="openEvaluateModal('run')" title="对当前显示的结果进行严格评测">评测</button>
           <button type="button" class="btn btn-ghost btn-sm" onclick="openParamsModal()" title="查看本次运行的模型与超参数配置">超参数</button>
           <button type="button" class="btn btn-ghost btn-sm" onclick="openUsageModal()" title="查看调用与运行明细">调用明细</button>
-          <button type="button" class="btn btn-ghost btn-sm" onclick="openResultHistory()" title="查看所有历史解析记录，按解析方法分组">历史结果</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="openResultHistory()" title="查看所有历史切题记录，按切题方法分组">历史结果</button>
           <button class="btn btn-ghost btn-sm result-close" onclick="closeModal('#resultModal')">✕</button>
         </div>
       </div>
@@ -343,13 +343,13 @@
     </div>
   </div>
 
-  <!-- 历史解析结果：按解析方法分组 -->
+  <!-- 历史切题结果：按切题方法分组 -->
   <div id="historyModal" class="modal modal-history-wrap hidden">
     <div class="modal-card modal-history">
       <div class="modal-head">
         <div>
           <h2>历史结果 · <span id="historyTaskName"></span></h2>
-          <p class="muted small history-note">按解析方法分组，组内按时间倒序；点击记录即可查看该次结果。</p>
+          <p class="muted small history-note">按切题方法分组，组内按时间倒序；点击记录即可查看该次结果。</p>
         </div>
         <button class="btn btn-ghost btn-sm" onclick="closeModal('#historyModal')">✕</button>
       </div>
@@ -522,6 +522,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261226u"></script>
+  <script src="/static/app.js?v=20261227i"></script>
 </body>
 </html>

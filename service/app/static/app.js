@@ -235,7 +235,7 @@ function hyperParamRows(run) {
   const usage = (run && run.usage) || [];
   const modelsByOp = {};
   usage.forEach(u => { if (u && u.operation && !modelsByOp[u.operation]) modelsByOp[u.operation] = u.model || ''; });
-  const rows = [['解析策略', run.strategy_label || run.strategy || '—']];
+  const rows = [['切题策略', run.strategy_label || run.strategy || '—']];
   const isWorkflow = run.strategy === 'workflow_7bad'
     || modelsByOp.page_line_ocr || cfg.ocr_split_accel !== undefined || cfg.deepseek_disable_thinking !== undefined;
   if (isWorkflow) {
@@ -340,13 +340,13 @@ async function loadCollections() {
 function collectionRowHtml(c) {
   const submitting = state.parsing && state.parsingCollectionId === c.id;
   const allParsed = c.task_count > 0 && c.parsed_count >= c.task_count;
-  let status = '<span class="task-status-unparsed">未解析</span>';
+  let status = '<span class="task-status-unparsed">未切题</span>';
   if (submitting) {
     status = `<div class="task-status"><span class="status-pill status-running">正在提交…</span><div class="task-last-meta">正在写入后台队列</div></div>`;
   } else if (allParsed) {
-    status = `<div class="task-status"><span class="status-pill status-success">全部已解析</span><div class="task-last-meta">${c.parsed_count} / ${c.task_count} 个任务成功</div></div>`;
+    status = `<div class="task-status"><span class="status-pill status-success">全部已切题</span><div class="task-last-meta">${c.parsed_count} / ${c.task_count} 个任务成功</div></div>`;
   } else if (c.parsed_count > 0) {
-    status = `<div class="task-status"><span class="status-pill status-running">部分已解析</span><div class="task-last-meta">${c.parsed_count} / ${c.task_count} 个任务成功</div></div>`;
+    status = `<div class="task-status"><span class="status-pill status-running">部分已切题</span><div class="task-last-meta">${c.parsed_count} / ${c.task_count} 个任务成功</div></div>`;
   }
   return `
     <div class="task-row collection-row" onclick="enterCollection(${c.id})" title="点击进入评测集">
@@ -481,23 +481,26 @@ function scheduleTaskPoll() {
 function taskStatusHtml(t) {
   const last = t.last_run;
   if (!last) {
-    return `<div class="task-status"><span class="task-status-unparsed">未解析</span></div>`;
+    return `<div class="task-status"><span class="task-status-unparsed">未切题</span></div>`;
   }
   if (last.status === 'queued' || last.status === 'running') {
     const startMs = runStartMs(last);
     const elapsedLabel = last.status === 'running' ? '已运行' : '已等待';
     const elapsedHtml = startMs
-      ? `${elapsedLabel} <span class="task-elapsed" data-start-ms="${startMs}">${fmtElapsedClock(Date.now() - startMs)}</span>`
-      : (last.status === 'running' ? '运行中' : '排队中');
+      ? `<span class="task-last-elapsed">${elapsedLabel} <span class="task-elapsed" data-start-ms="${startMs}">${fmtElapsedClock(Date.now() - startMs)}</span></span>`
+      : `<span class="task-last-elapsed">${last.status === 'running' ? '运行中' : '排队中'}</span>`;
     return `<div class="task-status">
       ${statusPill(last.status)}
-      <div class="task-last-meta">${escapeHtml(last.strategy_label || last.strategy)} · 运行 #${last.id} · ${elapsedHtml}</div>
+      <div class="task-last-meta">
+        <span class="task-last-strategy">${escapeHtml(last.strategy_label || last.strategy)} · 运行 #${last.id}</span>
+        ${elapsedHtml}
+      </div>
     </div>`;
   }
   return `<div class="task-status">
-    <button class="task-result-btn" onclick="openResultModal(${t.id})" title="查看各解析方案的最新结果">
+    <button class="task-result-btn" onclick="openResultModal(${t.id})" title="查看各切题方案的最新结果">
       ${statusPill(last.status)}
-      <span class="task-result-label">查看解析结果</span>
+      <span class="task-result-label">查看切题结果</span>
     </button>
   </div>`;
 }
@@ -611,7 +614,7 @@ function taskRowHtml(t) {
       <div class="task-row-actions">
         <button class="btn btn-ghost btn-sm" onclick="openPaperModal(${t.id})">试卷</button>
         <button class="btn btn-sm ${t.annotated ? 'btn-annotate-done' : 'btn-annotate-none'}" onclick="openAnnotation(${t.id})" title="${escapeHtml(annotationTitle)}">标注</button>
-        <button class="btn btn-ghost-blue btn-sm" onclick="openParseModal(${t.id})" ${parseDisabled}>解析</button>
+        <button class="btn btn-ghost-blue btn-sm" onclick="openParseModal(${t.id})" ${parseDisabled}>切题</button>
         <button class="btn btn-danger-ghost btn-sm" onclick="askDeleteTask(${t.id})">删除</button>
       </div>
     </div>`;
@@ -654,7 +657,7 @@ async function loadStrategiesPage() {
         ${s.available ? '' : `<div class="unavailable">缺少环境变量：${escapeHtml((s.missing_env || []).join(', '))}</div>`}
       </div>`).join('');
   } catch (e) {
-    el.innerHTML = `<div class="empty-tip">加载解析策略失败：${escapeHtml(e.message)}</div>`;
+    el.innerHTML = `<div class="empty-tip">加载切题策略失败：${escapeHtml(e.message)}</div>`;
   }
 }
 
@@ -834,7 +837,7 @@ async function openParseModal(taskId) {
   state.strategyConfigValues = {};
   state.collectionProgressText = '';
   openModal('#parseModal');
-  $('#parseModalTitlePrefix').textContent = '解析任务';
+  $('#parseModalTitlePrefix').textContent = '切题任务';
   $('#parseTaskName').textContent = '加载中…';
   $('#strategyCards').innerHTML = '<div class="list-loading muted">加载中…</div>';
   const cfgEl = $('#strategyConfig');
@@ -853,7 +856,7 @@ async function openParseModal(taskId) {
     renderStrategies();
   } catch (e) {
     closeModal('#parseModal');
-    toast(`加载解析策略失败: ${e.message}`, true);
+    toast(`加载切题策略失败: ${e.message}`, true);
   }
 }
 
@@ -885,10 +888,8 @@ async function openBatchParseModal() {
       api('/api/parse-preferences').catch(() => ({ strategy: null, configs: {} })),
     ]);
     state.parseStrategies = list || [];
-    const pending = selected.filter(t =>
-      !(t.last_run && ['success', 'queued', 'running'].includes(t.last_run.status))
-    );
-    state.parseCollectionTasks = pending;
+    // 批量切题不做过滤：勾选多少个 Task 就提交多少个（已有切题记录的任务也重新切题）。
+    state.parseCollectionTasks = selected.slice();
     const firstAvailable = state.parseStrategies.find(s => s.available);
     state.selectedStrategy = applyParsePrefs(prefs, firstAvailable ? firstAvailable.id : null);
     renderStrategies();
@@ -1040,19 +1041,18 @@ function updateParseControls() {
   if (!btn) return;
   const s = state.selectedStrategy;
   const isCollection = state.parseMode === 'collection';
-  const pendingCount = (state.parseCollectionTasks || []).length;
-  const noPending = isCollection && pendingCount === 0;
+  const selectedCount = (state.parseCollectionTasks || []).length;
+  const noPending = isCollection && selectedCount === 0;
   btn.disabled = state.parsing || !s || noPending;
   btn.textContent = state.parsing
-    ? (isCollection ? '批量切题中…' : '解析中…')
-    : (isCollection ? `开始批量切题（${pendingCount}）` : '开始解析');
+    ? (isCollection ? '批量切题中…' : '切题中…')
+    : (isCollection ? `开始批量切题（${selectedCount}）` : '开始切题');
   if (state.parsing) {
     updateParseTimer();
   } else if (noPending) {
-    hint.textContent = '所选任务中没有待提交的任务（已成功或正在解析中）；如需重跑请在评测集内对单个任务操作';
+    hint.textContent = '请先勾选要切题的任务';
   } else if (s) {
     const name = (state.parseStrategies || []).find(x => x.id === s)?.name || s;
-    const skipped = Math.max(0, (state.parseCollectionSelectedTotal || pendingCount) - pendingCount);
     const cfg = currentStrategyConfig();
     const cfgBits = [];
     if (Object.prototype.hasOwnProperty.call(cfg, 'deepseek_disable_thinking')) {
@@ -1065,10 +1065,10 @@ function updateParseControls() {
     }
     const cfgText = cfgBits.length ? `；${cfgBits.join('；')}` : '';
     hint.textContent = (isCollection
-      ? `当前选择：${name}；将依次解析所选任务中 ${pendingCount} 个未成功解析的任务${skipped ? `（已跳过 ${skipped} 个已成功/进行中的任务）` : ''}`
+      ? `当前选择：${name}；将对所选 ${selectedCount} 个任务依次切题（已有切题记录的任务也会重新切题）`
       : `当前选择：${name}`) + cfgText;
   } else {
-    hint.textContent = '没有可用的解析策略，请先配置 API 环境变量';
+    hint.textContent = '没有可用的切题策略，请先配置 API 环境变量';
   }
 }
 
@@ -1107,10 +1107,10 @@ async function startParse() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ strategy, config }),
     });
-    toast(`解析任务已提交成功：运行 #${queued.id}（${strategyName}），后台处理中…`);
+    toast(`切题任务已提交成功：运行 #${queued.id}（${strategyName}），后台处理中…`);
     if (state.view === 'tasks') await loadTasks();
   } catch (e) {
-    toast(`解析请求失败: ${e.message}`, true);
+    toast(`切题请求失败: ${e.message}`, true);
   } finally {
     state.parsing = false;
     state.parsingTaskId = null;
@@ -1132,7 +1132,7 @@ function askConfirmCollectionParse() {
   const cfgText = Object.prototype.hasOwnProperty.call(cfg, 'deepseek_thinking')
     ? `，DeepSeek 思考模式：${cfg.deepseek_thinking ? '开启' : '关闭'}` : '';
   $('#confirmTitle').textContent = '确认批量切题';
-  $('#confirmMessage').textContent = `确定使用「${strategyName}」依次解析评测集「${state.parseCollectionName}」中所选任务里 ${tasks.length} 个未成功解析的任务吗${cfgText}？解析会调用外部 API/模型并产生费用。`;
+  $('#confirmMessage').textContent = `确定使用「${strategyName}」依次切题评测集「${state.parseCollectionName}」中所选 ${tasks.length} 个任务吗${cfgText}？切题会调用外部 API/模型并产生费用。`;
   const btn = $('#confirmOkBtn');
   btn.textContent = '确认切题';
   btn.className = 'btn btn-primary';
@@ -1234,6 +1234,64 @@ function pickDefaultResultRun(runs) {
   return sorted.find(r => r.status === 'success') || sorted[0];
 }
 
+// 从评测结果直接打开该次评测 run 的预测标注全页图（原页叠加红框，与结果弹窗「查看标注图」一致）
+async function openRunAnnotatedGallery(taskId, runId) {
+  try {
+    const detail = await api(`/api/tasks/${taskId}`);
+    const run = await api(`/api/runs/${runId}`);
+    if (Number(run.task_id) !== Number(taskId)) throw new Error('运行记录不属于当前任务');
+    const pages = ((detail && detail.pages) || []).slice()
+      .sort((a, b) => Number(a.page_order) - Number(b.page_order));
+    if (!pages.length) { toast('当前任务没有可查看的原页图片', true); return; }
+    state.resultDetail = detail;
+    state.activeRunId = run.id;
+    state.activeRun = run;
+    openPageGallery(true);
+  } catch (e) {
+    toast(`加载预测标注失败: ${e.message}`, true);
+  }
+}
+
+// 从评测结果跳转到「切题结果」弹窗，并精准展示评测对应的那次 run（不写入用户手动历史版本偏好）
+async function openRunResultModal(taskId, runId) {
+  state.activeRunId = null;
+  state.activeRun = null;
+  state.resultDetail = null;
+  state.resultHistory = [];
+  state.selectedQuestionId = null;
+  state.questionSearch = '';
+  openModal('#resultModal');
+  $('#resultTaskName').textContent = '加载中…';
+  $('#detailRunBadge').textContent = '';
+  const currentText = $('#resultCurrentText');
+  if (currentText) currentText.textContent = '加载中…';
+  $('#resultRunHint').textContent = '';
+  $('#runDetailPanel').classList.add('hidden');
+  $('#runErrorBox').classList.add('hidden');
+  const search = $('#questionSearch');
+  if (search) search.value = '';
+  try {
+    const detail = await api(`/api/tasks/${taskId}`);
+    state.resultDetail = detail;
+    $('#resultTaskName').textContent = detail.task.name;
+    let target = null;
+    try {
+      const run = await api(`/api/runs/${runId}`);
+      if (run && Number(run.task_id) === Number(taskId)) target = run;
+    } catch { /* run not found */ }
+    if (!target) {
+      closeModal('#resultModal');
+      toast('未找到该评测对应的切题结果', true);
+      return;
+    }
+    state.activeRunId = target.id;
+    await loadResultRun(target.id, target);
+  } catch (e) {
+    closeModal('#resultModal');
+    toast(`加载切题结果失败: ${e.message}`, true);
+  }
+}
+
 async function openResultModal(taskId) {
   state.activeRunId = null;
   state.activeRun = null;
@@ -1258,7 +1316,7 @@ async function openResultModal(taskId) {
     const runs = detail.runs || [];
     if (!runs.length) {
       closeModal('#resultModal');
-      toast('该任务还没有解析结果', true);
+      toast('该任务还没有切题结果', true);
       return;
     }
     const currentLatestId = Math.max(...runs.map(r => Number(r.id)));
@@ -1283,7 +1341,7 @@ async function openResultModal(taskId) {
     await loadResultRun(target.id, null);
   } catch (e) {
     closeModal('#resultModal');
-    toast(`加载解析结果失败: ${e.message}`, true);
+    toast(`加载切题结果失败: ${e.message}`, true);
   }
 }
 
@@ -1375,7 +1433,7 @@ async function loadResultRun(runId, preloadedRun = null, options = {}) {
     const latestRunId = runs.length ? Math.max(...runs.map(r => Number(r.id))) : null;
     const isLatest = latestRunId != null && Number(run.id) === latestRunId;
     const newest = runs.slice().sort((a, b) => Number(b.id) - Number(a.id))[0];
-    const runningNote = newest && Number(newest.id) !== Number(run.id) && (newest.status === 'running' || newest.status === 'queued') ? ' · 有更新解析正在运行' : '';
+    const runningNote = newest && Number(newest.id) !== Number(run.id) && (newest.status === 'running' || newest.status === 'queued') ? ' · 有更新切题正在运行' : '';
     const hint = $('#resultRunHint');
     if (hint) hint.textContent = `${isLatest ? '最新' : '历史记录'} · ${run.total_pages} 页 · ${run.question_count ?? (run.questions || []).length} 题${runningNote}`;
     if (options.manual && currentTaskId != null && latestRunId != null) {
@@ -1383,7 +1441,7 @@ async function loadResultRun(runId, preloadedRun = null, options = {}) {
     }
     renderRunDetail();
   } catch (e) {
-    toast(`加载解析结果失败: ${e.message}`, true);
+    toast(`加载切题结果失败: ${e.message}`, true);
   }
 }
 
@@ -2838,6 +2896,47 @@ function evalVerdictPill(v) {
   return '<span class="eval-pill pending">未判定</span>';
 }
 
+function evalHumanVerdictPill(v) {
+  if (v === 'pass') return '<span class="eval-pill human-pass">Human pass</span>';
+  if (v === 'fail') return '<span class="eval-pill human-fail">Human fail</span>';
+  return '';
+}
+
+function evalHumanSummary(res) {
+  const h = (res && res.human) || {};
+  const totalRef = Number(h.total_ref ?? (res && res.summary && res.summary.total_ref_questions) ?? 0);
+  const passed = Number(h.passed ?? 0);
+  return {
+    passed,
+    totalRef,
+    passRate: h.pass_rate != null ? Number(h.pass_rate) : (totalRef ? passed / totalRef * 100 : 0),
+    explicitReviewed: Number(h.explicit_reviewed || 0),
+    explicitPass: Number(h.explicit_pass || 0),
+    explicitFail: Number(h.explicit_fail || 0),
+  };
+}
+
+function evalFinalSummary(res) {
+  const f = res && res.final;
+  if (f) {
+    return {
+      passed: Number(f.passed || 0),
+      totalRef: Number(f.total_ref || 0),
+      passRate: Number(f.pass_rate || 0),
+      fullyPassed: !!f.fully_passed,
+    };
+  }
+  const s = (res && res.summary) || {};
+  const llm = (res && res.llm) || {};
+  const totalRef = Number(s.total_ref_questions || 0);
+  const passed = Number(s.passed || 0) + (llm.enabled && !llm.error ? Number(llm.pass || 0) : 0);
+  return {
+    passed, totalRef,
+    passRate: totalRef ? passed / totalRef * 100 : 0,
+    fullyPassed: !!(totalRef > 0 && passed >= totalRef && Number(s.extra_pred_questions || 0) === 0),
+  };
+}
+
 function renderEvalFlagsHtml(res) {
   const flags = (res && res.flags) || [];
   if (!flags.length) return '<div class="eval-empty">严格评测全部通过，无未通过项</div>';
@@ -2881,7 +2980,29 @@ function evalComparePane(runId, q, side) {
   </figure>`;
 }
 
-function renderEvalQuestionList(res) {
+function renderHumanReviewBar(res, q, evalId) {
+  if (!evalId || q.passed || q.type === 'extra_pred' || q.order_idx == null) return '';
+  const runId = Number(res.run_id);
+  const orderIdx = Number(q.order_idx);
+  const v = q.human_verdict || null;
+  const explicit = !!q.human_explicit;
+  const sourceText = explicit ? '人工改判' : '默认跟随 LLM';
+  const updated = q.human_updated_at ? `<span class="eval-human-time">${escapeHtml(fmtTime(q.human_updated_at))}</span>` : '';
+  const note = q.human_note ? `<span class="eval-human-note">${escapeHtml(q.human_note)}</span>` : '';
+  const currentText = v
+    ? `<span class="eval-human-current ${v}">当前：Human ${v}（${sourceText}）</span>`
+    : '<span class="eval-human-current pending">LLM 未判定 · 尚未人工复测</span>';
+  return `<div class="eval-human-row">
+    <span class="eval-human-label">人工复测</span>
+    <button type="button" class="btn btn-sm ${v === 'pass' ? 'human-pass-active' : 'btn-ghost'}" onclick="setHumanVerdict(${Number(evalId)}, ${runId}, ${orderIdx}, 'pass')">Human pass</button>
+    <button type="button" class="btn btn-sm ${v === 'fail' ? 'human-fail-active' : 'btn-ghost'}" onclick="setHumanVerdict(${Number(evalId)}, ${runId}, ${orderIdx}, 'fail')">Human fail</button>
+    ${explicit ? `<button type="button" class="btn btn-sm btn-ghost" onclick="setHumanVerdict(${Number(evalId)}, ${runId}, ${orderIdx}, null)">恢复跟随 LLM</button>` : ''}
+    ${currentText}
+    ${updated}${note}
+  </div>`;
+}
+
+function renderEvalQuestionList(res, evalId) {
   const qs = (res && res.question_results) || [];
   if (!qs.length) return '';
   const llmRows = (res.llm && res.llm.judged) || [];
@@ -2895,12 +3016,14 @@ function renderEvalQuestionList(res) {
       : `<span class="eval-pill fail">严格未通过</span><span class="eval-reasons">${escapeHtml(evalReasonText(q.reasons))}</span>`;
     const diff = q.passed ? '' : `<span class="eval-mini-diff">miss ${fmtNum(q.miss_px || 0)} px · extra ${fmtNum(q.extra_px || 0)} px</span>`;
     const llmLine = rr ? `<div class="eval-llm-row">LLM：${escapeHtml(rr.category || '—')} · ${escapeHtml(rr.confidence || '—')} · ${escapeHtml(rr.reason || rr.parse_error || '')}</div>` : '';
-    return `<details class="eval-question-row ${q.passed ? '' : 'flagged'}" ontoggle="loadEvalCompare(this)">
+    const key = `${runId}:${q.order_idx != null ? q.order_idx : `q_${q.question_no}_${occ}`}`;
+    return `<details class="eval-question-row ${q.passed ? '' : 'flagged'}" data-order-key="${escapeHtml(key)}" ontoggle="loadEvalCompare(this)">
       <summary class="eval-question-summary">
         <span class="eval-qno">Q${escapeHtml(q.question_no)}${occ ? `（同号第 ${occ + 1} 个）` : ''}</span>
         ${statusText}
         ${diff}
         ${rr ? evalVerdictPill(rr.verdict) : ''}
+        ${evalHumanVerdictPill(q.human_verdict)}
         <span class="eval-expand-hint">展开对比</span>
       </summary>
       <div class="eval-question-body">
@@ -2909,6 +3032,7 @@ function renderEvalQuestionList(res) {
           ${evalComparePane(runId, q, 'pred')}
         </div>
         ${llmLine}
+        ${renderHumanReviewBar(res, q, evalId)}
       </div>
     </details>`;
   }).join('')}</div>`;
@@ -2926,6 +3050,62 @@ function loadEvalCompare(details) {
   }
 }
 
+function collectOpenEvalQuestions(root) {
+  const open = new Set();
+  if (!root) return open;
+  for (const d of root.querySelectorAll('details.eval-question-row[open]')) {
+    if (d.dataset.orderKey) open.add(d.dataset.orderKey);
+  }
+  return open;
+}
+
+function restoreOpenEvalQuestions(root, openKeys) {
+  if (!root || !openKeys || !openKeys.size) return;
+  for (const d of root.querySelectorAll('details.eval-question-row')) {
+    if (d.dataset.orderKey && openKeys.has(d.dataset.orderKey)) {
+      d.open = true;
+      loadEvalCompare(d);
+    }
+  }
+}
+
+async function setHumanVerdict(evalId, runId, orderIdx, verdict) {
+  const ctx = state.evaluation;
+  if (!ctx) return;
+  try {
+    const updated = await api(`/api/evaluations/${Number(evalId)}/human-reviews`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ order_idx: Number(orderIdx), verdict }),
+    });
+    if (state.evaluation !== ctx) return;
+    if (ctx.mode === 'run') {
+      const wrap = $('#evalResult');
+      const openQs = collectOpenEvalQuestions(wrap);
+      ctx.cached = updated;
+      showEvaluationRecord(updated);
+      restoreOpenEvalQuestions(wrap, openQs);
+      updateEvalButtonState();
+    } else if (ctx.lastBatch) {
+      const item = (ctx.lastBatch.items || []).find(it => Number(it.id) === Number(evalId));
+      if (item) Object.assign(item, updated);
+      const wrap = $('#evalResult');
+      if (wrap) {
+        const openBatches = new Set(Array.from(wrap.querySelectorAll('details.eval-batch-details[open]')).map(d => d.dataset.evalId));
+        const openQs = collectOpenEvalQuestions(wrap);
+        wrap.innerHTML = renderBatchEvalHtml(ctx.lastBatch);
+        for (const d of wrap.querySelectorAll('details.eval-batch-details')) {
+          if (openBatches.has(d.dataset.evalId)) d.open = true;
+        }
+        restoreOpenEvalQuestions(wrap, openQs);
+      }
+    }
+    toast(verdict === 'pass' ? '已标记 Human pass' : verdict === 'fail' ? '已标记 Human fail' : '已恢复跟随 LLM 结论');
+  } catch (e) {
+    toast(`保存人工复测失败: ${e.message}`, true);
+  }
+}
+
 function renderEvalDetailHtml(res, meta) {
   if (!res) return '';
   if (res.available === false) {
@@ -2934,34 +3114,47 @@ function renderEvalDetailHtml(res, meta) {
   const s = res.summary || {};
   const llm = res.llm || {};
   const totalRef = Number(s.total_ref_questions || 0);
-  const finalPassed = Number(s.passed || 0) + Number(llm.pass || 0);
-  const llmAllPass = !llm.error && totalRef > 0 && finalPassed >= totalRef && Number(s.extra_pred_questions || 0) === 0;
-  const llmCard = llm.enabled ? `
-    <div class="eval-card ${llmAllPass ? 'pass' : ''}"><div class="eval-card-label">LLM 复测</div>
-      <div class="eval-card-value">${llm.error ? escapeHtml(llm.error) : `${fmtNum(finalPassed)} / ${fmtNum(totalRef)}`}</div>
-      <div class="eval-card-sub">${llm.used != null ? `调用 ${fmtNum(llm.used)} 次 · ${escapeHtml(llm.model || 'deepseek-flash')}` : ''}</div>
-    </div>` : '';
-  const finalRate = totalRef ? (finalPassed / totalRef * 100) : 0;
-  const finalRateCard = llm.enabled ? `
-    <div class="eval-card ${!llm.error && llmAllPass ? 'pass' : ''}"><div class="eval-card-label">最终通过率</div>
-      <div class="eval-card-value">${llm.error ? '—' : `${finalRate.toFixed(2)}%`}</div>
-      <div class="eval-card-sub">含 LLM 复测结果</div>
-    </div>` : '';
+  const llmCombined = Number(s.passed || 0) + Number(llm.pass || 0);
+  const llmAllPass = !llm.error && totalRef > 0 && llmCombined >= totalRef && Number(s.extra_pred_questions || 0) === 0;
+  const hum = evalHumanSummary(res);
+  const fin = evalFinalSummary(res);
+  const extra = Number(s.extra_pred_questions || 0);
+  const humanAllPass = !!(totalRef > 0 && hum.passed >= totalRef && extra === 0);
+  const finalUnavailable = !!(llm.enabled && llm.error && !hum.explicitReviewed);
+  const llmValue = !llm.enabled || llm.error ? '—' : `${fmtNum(llmCombined)} / ${fmtNum(totalRef)}`;
+  const llmSub = !llm.enabled ? '未执行 LLM 复测'
+    : llm.error ? escapeHtml(llm.error)
+      : (llm.used != null ? `调用 ${fmtNum(llm.used)} 次 · ${escapeHtml(llm.model || 'deepseek-flash')}` : '');
+  const humanSub = hum.explicitReviewed
+    ? `默认跟随 LLM · 已人工改判 ${fmtNum(hum.explicitReviewed)} 题`
+    : '默认跟随 LLM 复测结果';
+  const llmCard = `
+    <div class="eval-card ${llm.enabled && !llm.error && llmAllPass ? 'pass' : ''}"><div class="eval-card-label">LLM 复测</div>
+      <div class="eval-card-value">${llmValue}</div>
+      <div class="eval-card-sub">${llmSub}</div>
+    </div>`;
+  const finalCard = `
+    <div class="eval-card ${!finalUnavailable && fin.fullyPassed ? 'pass' : ''}"><div class="eval-card-label">最终通过率</div>
+      <div class="eval-card-value">${finalUnavailable ? '—' : `${fin.passRate.toFixed(2)}%`}</div>
+      <div class="eval-card-sub">人工终裁优先 · 默认跟随 LLM</div>
+    </div>`;
   return `
     <div class="eval-summary-strip">
       <div class="eval-card ${s.fully_passed ? 'pass' : 'flag'}"><div class="eval-card-label">严格通过</div>
         <div class="eval-card-value">${fmtNum(s.passed)} / ${fmtNum(totalRef)}</div>
         <div class="eval-card-sub">题目完全匹配（0 容差）</div>
       </div>
-      <div class="eval-card"><div class="eval-card-label">严格通过率</div>
-        <div class="eval-card-value">${Number(s.pass_rate || 0).toFixed(2)}%</div>
-        <div class="eval-card-sub">预测共 ${fmtNum(s.pred_questions)} 题</div>
-      </div>
       ${llmCard}
-      ${finalRateCard}
+      <div class="eval-card ${humanAllPass ? 'pass' : ''}"><div class="eval-card-label">人工复测</div>
+        <div class="eval-card-value">${fmtNum(hum.passed)} / ${fmtNum(totalRef)}</div>
+        <div class="eval-card-sub">${humanSub}</div>
+      </div>
+      ${finalCard}
     </div>
-    <div class="eval-section-title">逐题结果</div>
-    ${renderEvalQuestionList(res)}`;
+    <div class="eval-section-title" style="display:flex;justify-content:space-between;align-items:center">逐题结果
+      ${res.task_id != null && res.run_id != null ? `<button type="button" class="btn btn-ghost btn-sm" onclick="openRunAnnotatedGallery(${Number(res.task_id)}, ${Number(res.run_id)})" title="查看本次评测的预测切题标注（原页红框）">查看标注</button>` : ''}
+    </div>
+    ${renderEvalQuestionList(res, meta && meta.id)}`;
 }
 
 function evalMetaLine(meta) {
@@ -2993,7 +3186,7 @@ function updateEvalButtonState() {
   if (ctx.mode === 'collection') {
     const strictDone = !!ctx.strictCompleted;
     btn.disabled = false;
-    const versionText = ctx.strategy ? `统一版本「${(ctx.options?.strategies || []).find(s => s.strategy === ctx.strategy)?.label || ctx.strategy}」` : '各任务最新一次成功解析结果';
+    const versionText = ctx.strategy ? `统一版本「${(ctx.options?.strategies || []).find(s => s.strategy === ctx.strategy)?.label || ctx.strategy}」` : '各任务最新一次成功切题结果';
     btn.title = `对已勾选任务的${versionText}执行评测（复用已有缓存）`;
     llmBtn.disabled = !strictDone;
     llmBtn.title = strictDone ? '仅对严格未通过项执行 LLM 复测（deepseek-flash，会产生调用费用）' : '请先完成评测';
@@ -3059,8 +3252,8 @@ async function openEvaluateModal(mode) {
   } else {
     const run = state.activeRun;
     const detail = state.resultDetail;
-    if (!run || !detail || !detail.task) { toast('请先打开一个解析结果', true); return; }
-    if (run.status !== 'success') { toast('当前结果尚未解析成功，无法评测', true); return; }
+    if (!run || !detail || !detail.task) { toast('请先打开一个切题结果', true); return; }
+    if (run.status !== 'success') { toast('当前结果尚未切题成功，无法评测', true); return; }
     state.evaluation = { mode: 'run', runId: run.id, taskId: detail.task.id, token: Date.now(), running: false, cached: null };
     $('#evalModalTitle').textContent = `评测 · ${detail.task.name || ''}`;
     $('#evalTargetHint').classList.remove('hidden');
@@ -3110,7 +3303,7 @@ function updateEvalStrategyHint() {
   if (sel) sel.value = ctx.strategy || '';
   const opts = ctx.options || { task_count: (ctx.taskIds || []).length, strategies: [] };
   if (!ctx.strategy) {
-    hint.textContent = '默认沿用各任务最新一次成功解析结果（不同任务可能混用不同策略/版本）；也可以在这里统一选择一个版本。';
+    hint.textContent = '默认沿用各任务最新一次成功切题结果（不同任务可能混用不同策略/版本）；也可以在这里统一选择一个版本。';
     return;
   }
   const item = (opts.strategies || []).find(s => s.strategy === ctx.strategy);
@@ -3242,18 +3435,41 @@ async function pollEvaluation(evalId, ctx, llm) {
   }
 }
 
+function evalTaskFullState(it) {
+  const s = (it && it.result && it.result.summary) || {};
+  const llm = (it && it.result && it.result.llm) || {};
+  const total = Number(s.total_ref_questions || 0);
+  const passed = Number(s.passed || 0);
+  const extra = Number(s.extra_pred_questions || 0);
+  const missing = Number(s.missing_pred_questions || 0);
+  const strictFull = !!(it && it.status === 'completed' && total > 0 && extra === 0 && missing === 0
+    && (s.fully_passed !== undefined ? !!s.fully_passed : passed >= total));
+  const llmOk = !!(llm.enabled && !llm.error && Number(llm.pending || 0) === 0);
+  const fin = it && it.result && it.result.final;
+  const finalFull = fin
+    ? !!(it.status === 'completed' && fin.fully_passed)
+    : (strictFull || (llmOk && total > 0 && extra === 0 && missing === 0
+      && (passed + Number(llm.pass || 0)) >= total));
+  return { strictFull, finalFull, llmOk };
+}
+
 function batchEvalSummaryStats(batch) {
   const items = (batch && batch.items) || [];
   const completed = items.filter(it => it.status === 'completed' && it.result && it.result.summary);
   let totalRef = 0, passed = 0, pred = 0, extra = 0;
   let llmUsed = 0, llmPass = 0, llmError = '';
   let llmEnabled = false;
+  let finalPassed = 0, humanPassed = 0, humanExplicitReviewed = 0;
   for (const it of completed) {
     const s = it.result.summary || {};
     totalRef += Number(s.total_ref_questions || 0);
     passed += Number(s.passed || 0);
     pred += Number(s.pred_questions || 0);
     extra += Number(s.extra_pred_questions || 0);
+    const hum = evalHumanSummary(it.result);
+    humanPassed += hum.passed;
+    humanExplicitReviewed += hum.explicitReviewed;
+    finalPassed += evalFinalSummary(it.result).passed;
   }
   for (const it of items) {
     const llm = it.result && it.result.llm;
@@ -3267,7 +3483,8 @@ function batchEvalSummaryStats(batch) {
     doneCount: completed.length,
     totalRef, passed, pred, extra,
     llmEnabled, llmUsed, llmPass, llmError,
-    finalPassed: passed + llmPass,
+    llmCombinedPassed: passed + llmPass,
+    finalPassed, humanPassed, humanExplicitReviewed,
   };
 }
 
@@ -3275,58 +3492,119 @@ function renderBatchEvalSummaryHtml(batch) {
   const s = batchEvalSummaryStats(batch);
   if (!s.doneCount) return '';
   const strictAllPassed = s.totalRef > 0 && s.passed >= s.totalRef && s.extra === 0;
-  const passRate = s.totalRef ? (s.passed / s.totalRef * 100) : 0;
   const finalRate = s.totalRef ? (s.finalPassed / s.totalRef * 100) : 0;
-  const llmAllPass = !s.llmError && s.totalRef > 0 && s.finalPassed >= s.totalRef && s.extra === 0;
-  const llmCard = s.llmEnabled ? `
-    <div class="eval-card ${llmAllPass ? 'pass' : ''}"><div class="eval-card-label">LLM 复测</div>
-      <div class="eval-card-value">${s.llmError ? escapeHtml(s.llmError) : `${fmtNum(s.finalPassed)} / ${fmtNum(s.totalRef)}`}</div>
-      <div class="eval-card-sub">调用 ${fmtNum(s.llmUsed)} 次 · deepseek-flash</div>
-    </div>` : '';
-  const finalRateCard = s.llmEnabled ? `
-    <div class="eval-card ${!s.llmError && llmAllPass ? 'pass' : ''}"><div class="eval-card-label">最终通过率</div>
-      <div class="eval-card-value">${s.llmError ? '—' : `${finalRate.toFixed(2)}%`}</div>
-      <div class="eval-card-sub">含 LLM 复测结果</div>
-    </div>` : '';
+  const finalUnavailable = !!(s.llmEnabled && s.llmError && !s.humanExplicitReviewed);
+  const finalAllPassed = !finalUnavailable && s.totalRef > 0 && s.finalPassed >= s.totalRef && s.extra === 0;
+  const llmAllPass = s.llmEnabled && !s.llmError && s.totalRef > 0 && s.llmCombinedPassed >= s.totalRef && s.extra === 0;
+  const humanAllPass = s.totalRef > 0 && s.humanPassed >= s.totalRef && s.extra === 0;
+  const llmValue = !s.llmEnabled || s.llmError ? '—' : `${fmtNum(s.llmCombinedPassed)} / ${fmtNum(s.totalRef)}`;
+  const llmSub = !s.llmEnabled ? '未执行 LLM 复测'
+    : s.llmError ? escapeHtml(s.llmError)
+      : `调用 ${fmtNum(s.llmUsed)} 次 · deepseek-flash`;
+  const humanSub = s.humanExplicitReviewed
+    ? `默认跟随 LLM · 已人工改判 ${fmtNum(s.humanExplicitReviewed)} 题`
+    : '默认跟随 LLM 复测结果';
   return `
-    <div class="eval-summary-strip">
+    <div class="eval-summary-strip eval-summary-strip-batch">
       <div class="eval-card ${strictAllPassed ? 'pass' : 'flag'}"><div class="eval-card-label">严格通过</div>
         <div class="eval-card-value">${fmtNum(s.passed)} / ${fmtNum(s.totalRef)}</div>
         <div class="eval-card-sub">题目完全匹配（0 容差）</div>
       </div>
-      <div class="eval-card"><div class="eval-card-label">严格通过率</div>
-        <div class="eval-card-value">${passRate.toFixed(2)}%</div>
-        <div class="eval-card-sub">预测共 ${fmtNum(s.pred)} 题</div>
+      <div class="eval-card ${llmAllPass ? 'pass' : ''}"><div class="eval-card-label">LLM 复测</div>
+        <div class="eval-card-value">${llmValue}</div>
+        <div class="eval-card-sub">${llmSub}</div>
       </div>
-      ${llmCard}
-      ${finalRateCard}
+      <div class="eval-card ${humanAllPass ? 'pass' : ''}"><div class="eval-card-label">人工复测</div>
+        <div class="eval-card-value">${fmtNum(s.humanPassed)} / ${fmtNum(s.totalRef)}</div>
+        <div class="eval-card-sub">${humanSub}</div>
+      </div>
+      <div class="eval-card ${finalAllPassed ? 'pass' : ''}"><div class="eval-card-label">最终通过率</div>
+        <div class="eval-card-value">${finalUnavailable ? '—' : `${finalRate.toFixed(2)}%`}</div>
+        <div class="eval-card-sub">人工终裁优先 · 默认跟随 LLM</div>
+      </div>
     </div>`;
 }
 
+function evalItemBadCaseCount(it) {
+  if (!it || it.status !== 'completed' || !it.result || !it.result.summary) return -1;
+  const s = it.result.summary || {};
+  const fin = evalFinalSummary(it.result);
+  const total = Number(fin.totalRef || s.total_ref_questions || 0);
+  if (total <= 0) return -1;
+  const extra = Number(s.extra_pred_questions || 0);
+  return Math.max(0, total - fin.passed) + extra;
+}
+
+function evalBatchSortMode() {
+  return (state.evaluation && state.evaluation.batchSort) === 'bad_case' ? 'bad_case' : 'default';
+}
+
+function toggleBatchEvalSort() {
+  const ctx = state.evaluation;
+  if (!ctx) return;
+  ctx.batchSort = evalBatchSortMode() === 'bad_case' ? 'default' : 'bad_case';
+  if (ctx.lastBatch) {
+    const wrap = $('#evalResult');
+    if (wrap) {
+      const openBatches = new Set(Array.from(wrap.querySelectorAll('details.eval-batch-details[open]')).map(d => d.dataset.evalId));
+      const openQs = collectOpenEvalQuestions(wrap);
+      wrap.innerHTML = renderBatchEvalHtml(ctx.lastBatch);
+      for (const d of wrap.querySelectorAll('details.eval-batch-details')) {
+        if (openBatches.has(d.dataset.evalId)) d.open = true;
+      }
+      restoreOpenEvalQuestions(wrap, openQs);
+    }
+  }
+}
+
 function renderBatchEvalHtml(batch) {
-  const rows = batch.items || [];
+  const sortMode = evalBatchSortMode();
+  let rows = (batch.items || []).slice();
+  if (sortMode === 'bad_case') {
+    rows.sort((a, b) => evalItemBadCaseCount(b) - evalItemBadCaseCount(a));
+  }
   const stats = batchEvalSummaryStats(batch);
   const summaryHtml = renderBatchEvalSummaryHtml(batch);
+  const finalUnavailable = !!(stats.llmEnabled && stats.llmError && !stats.humanExplicitReviewed);
+  const finalRate = stats.totalRef ? (stats.finalPassed / stats.totalRef * 100) : 0;
   const totalHtml = stats.doneCount
-    ? `<div class="eval-batch-total">合计：${stats.doneCount} 个任务可评测 · 严格通过 ${fmtNum(stats.passed)}/${fmtNum(stats.totalRef)}（${stats.totalRef ? (stats.passed / stats.totalRef * 100).toFixed(2) : '0.00'}%）</div>`
+    ? `<div class="eval-batch-total">合计：${stats.doneCount} 个任务可评测 · 严格通过 ${fmtNum(stats.passed)}/${fmtNum(stats.totalRef)}（${stats.totalRef ? (stats.passed / stats.totalRef * 100).toFixed(2) : '0.00'}%） · 最终通过 ${fmtNum(stats.finalPassed)}/${fmtNum(stats.totalRef)}（${finalUnavailable ? '—' : `${finalRate.toFixed(2)}%`}）</div>`
     : '';
+  const sortBar = `<div class="eval-actions" style="margin:0 0 8px;align-items:center">
+      <span style="color:var(--muted);font-size:12px">排序：${sortMode === 'bad_case' ? 'Bad Case 从多到少（最终未通过题数）' : '默认顺序'}</span>
+      <button type="button" class="btn ${sortMode === 'bad_case' ? 'btn-ghost-blue' : 'btn-ghost'} btn-sm" onclick="toggleBatchEvalSort()">${sortMode === 'bad_case' ? '恢复默认排序' : '按 Bad Case 从多到少排序'}</button>
+    </div>`;
   const listHtml = `<div class="eval-batch-list">${rows.map(it => {
     const s = it.result && it.result.summary || {};
     const llm = it.result && it.result.llm || {};
+    const hum = evalHumanSummary(it.result || {});
+    const tf = evalTaskFullState(it);
+    const hasRef = it.status === 'completed' && Number(s.total_ref_questions || 0) > 0;
+    const taskTag = hasRef ? ` · Task ${tf.strictFull ? '全过' : '未全过'}` : '';
+    const finalTagEnabled = hum.explicitReviewed > 0 || (llm.enabled && !llm.error);
+    const llmTaskTag = (hasRef && finalTagEnabled)
+      ? ` · Task 最终${tf.finalFull ? '全过' : '未全过'}` : '';
     const statusText = it.status === 'pending' ? '排队中' : it.status === 'running' ? '评测中…' : it.status === 'completed' ? '完成' : it.status === 'unavailable' ? '无标准标注' : '失败';
+    const llmText = llm.enabled && it.status === 'completed' && !llm.error
+      ? `LLM ${fmtNum(llm.pass)} pass / ${fmtNum(llm.fail)} fail${llmTaskTag}`
+      : (llm.error || '');
+    const humanText = hum.totalRef > 0
+      ? `<span class="eval-batch-human">人工 ${fmtNum(hum.passed)}/${fmtNum(hum.totalRef)}${hum.explicitReviewed ? `（改判 ${fmtNum(hum.explicitReviewed)} 题）` : ''}</span>` : '';
+    const evalCell = `<span class="eval-batch-llm">${llmText ? `<span>${escapeHtml(llmText)}</span>` : ''}${humanText}</span>`;
     const head = `<div class="eval-batch-row">
       <span class="eval-batch-task">${escapeHtml(it.task_name || `任务 #${it.task_id}`)}</span>
       <span class="eval-batch-method">${escapeHtml(it.strategy_label || it.strategy || `run #${it.run_id}`)}</span>
       <span class="eval-batch-status">${statusText}</span>
-      <span class="eval-batch-score">${it.status === 'completed' ? `严格 ${fmtNum(s.passed)}/${fmtNum(s.total_ref_questions)} (${Number(s.pass_rate || 0).toFixed(1)}%)` : (it.error || '')}</span>
-      <span class="eval-batch-llm">${llm.enabled && it.status === 'completed' && !llm.error ? `LLM ${fmtNum(llm.pass)} pass / ${fmtNum(llm.fail)} fail` : (llm.error || '')}</span>
+      <span class="eval-batch-score">${it.status === 'completed' ? `严格 ${fmtNum(s.passed)}/${fmtNum(s.total_ref_questions)} (${Number(s.pass_rate || 0).toFixed(1)}%)${taskTag}` : (it.error || '')}</span>
+      ${evalCell}
+      <span class="eval-batch-actions">${it.run_id != null ? `<button type="button" class="btn btn-ghost btn-sm" onclick="openRunAnnotatedGallery(${Number(it.task_id)}, ${Number(it.run_id)})" title="查看该方法本次评测的预测切题标注（原页红框）">查看标注</button>` : ''}</span>
     </div>`;
     if (it.status === 'completed' && it.result && (it.result.question_results || []).length) {
-      return `<div class="eval-batch-item">${head}<details class="eval-batch-details"><summary>逐题结果（点击题目展开对比）</summary>${renderEvalQuestionList(it.result)}</details></div>`;
+      return `<div class="eval-batch-item">${head}<details class="eval-batch-details" data-eval-id="${Number(it.id)}"><summary>逐题结果（点击题目展开对比）</summary>${renderEvalQuestionList(it.result, it.id)}</details></div>`;
     }
     return `<div class="eval-batch-item">${head}</div>`;
   }).join('')}</div>`;
-  return `${summaryHtml}${totalHtml}${listHtml}`;
+  return `${summaryHtml}${totalHtml}${sortBar}${listHtml}`;
 }
 
 async function pollEvaluationBatch(batchId, ctx, llm) {
@@ -3334,10 +3612,11 @@ async function pollEvaluationBatch(batchId, ctx, llm) {
   const progress = $('#evalProgress');
   while (state.evaluation === ctx) {
     const batch = await api(`/api/evaluation-batches/${batchId}`);
+    ctx.lastBatch = batch;
     wrap.innerHTML = renderBatchEvalHtml(batch);
     const stats = batchEvalSummaryStats(batch);
     progress.textContent = batch.finished
-      ? `评测完成：${batch.total} 个任务，已完成 ${stats.doneCount} 个，合计严格通过 ${stats.passed}/${stats.totalRef}`
+      ? `评测完成：${batch.total} 个任务，已完成 ${stats.doneCount} 个，合计严格通过 ${stats.passed}/${stats.totalRef}，最终通过 ${stats.finalPassed}/${stats.totalRef}`
       : `评测中 ${batch.done}/${batch.total}${llm ? '（LLM 复测进行中）' : ''}…`;
     if (batch.finished) {
       ctx.running = false;
@@ -3571,7 +3850,7 @@ function askDeleteTask(taskId) {
   state.pendingDeleteTaskIds = [];
   state.pendingDeleteCollectionId = null;
   $('#confirmTitle').textContent = '确认删除任务';
-  $('#confirmMessage').textContent = `确定删除任务「${t.name}」吗？其文件、解析记录和运行产物将一并删除。`;
+  $('#confirmMessage').textContent = `确定删除任务「${t.name}」吗？其文件、切题记录和运行产物将一并删除。`;
   resetConfirmButton('确认删除', 'btn btn-danger');
   openModal('#confirmModal');
 }
@@ -3584,7 +3863,7 @@ function askBatchDeleteTasks() {
   state.pendingDeleteTaskId = null;
   state.pendingDeleteCollectionId = null;
   $('#confirmTitle').textContent = '确认批量删除任务';
-  $('#confirmMessage').textContent = `确定删除已勾选的 ${tasks.length} 个任务吗？其文件、解析记录和运行产物将一并删除，不可恢复。`;
+  $('#confirmMessage').textContent = `确定删除已勾选的 ${tasks.length} 个任务吗？其文件、切题记录和运行产物将一并删除，不可恢复。`;
   resetConfirmButton('确认删除', 'btn btn-danger');
   openModal('#confirmModal');
 }
@@ -3847,11 +4126,11 @@ function renderMonitor(data) {
   if (strategiesWrap) {
     const rows = data.strategies || [];
     if (!rows.length) {
-      strategiesWrap.innerHTML = '<div class="monitor-empty">暂无解析记录</div>';
+      strategiesWrap.innerHTML = '<div class="monitor-empty">暂无切题记录</div>';
     } else {
       strategiesWrap.innerHTML = `<table class="monitor-table">
         <thead><tr>
-          <th>解析策略</th>
+          <th>切题策略</th>
           <th class="num">运行</th>
           <th class="num">成功率</th>
           <th class="num">外部调用</th>
@@ -3875,7 +4154,7 @@ function renderMonitor(data) {
   }
 
   const recentSub = $('#monitorRecentSub');
-  if (recentSub) recentSub.textContent = `最近 ${(data.recent_runs || []).length} 次解析运行，包含排队中与运行中的任务`;
+  if (recentSub) recentSub.textContent = `最近 ${(data.recent_runs || []).length} 次切题运行，包含排队中与运行中的任务`;
   const recentWrap = $('#monitorRecentRuns');
   if (recentWrap) {
     const runs = data.recent_runs || [];
@@ -3886,7 +4165,7 @@ function renderMonitor(data) {
         <thead><tr>
           <th>运行</th>
           <th>任务</th>
-          <th>解析策略</th>
+          <th>切题策略</th>
           <th>状态</th>
           <th>开始时间</th>
           <th class="num">耗时</th>
