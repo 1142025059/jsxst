@@ -1430,6 +1430,99 @@ def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[
             bt_f["rehome_reason"] = f"stray_figure_reassigned_from_q{qi_own}_to_q{best_qj}"
             block_trace[fb_bid] = bt_f
 
+    # Shell-text / displaced-ink binding (general geometry, 0 API):
+    # Sometimes OCR returns a text block whose bbox is vertically shifted off its own glyph ink
+    # (leaving an almost empty box with <4.5% ink density), while its real stroke ink right next to
+    # it (vertically adjacent, horizontally center-aligned) is emitted as separate dense figure
+    # fragments. Grouping/clean then keep the empty text label for question A but assign the actual
+    # glyph-carrying figure fragments to neighbor B -- causing A's strokes to be erased as B's.
+    # Bind such ink-carrying figure blocks to the text block's owner when B has no own retained text
+    # line overlapping that physical ink band.
+    shell_bound_keep: dict[int, set[str]] = {}
+    for tb in blocks:
+        if tb.get("kind") != "text" or tb["id"] in page_number_ids:
+            continue
+        tid = tb["id"]
+        qi_t = final_owner.get(tid)
+        if qi_t is None or tid in clean_removed_by_qi.get(qi_t, set()):
+            continue
+        pg_t = int(tb["page"])
+        ctx_t = pages.get(pg_t)
+        if ctx_t is None:
+            continue
+        font_t = float(ctx_t.font)
+        ink_mat = ctx_t.ink
+        Ht, Wt = ink_mat.shape
+
+        def _dens(bx0: int, by0: int, bx1: int, by1: int) -> float:
+            ix0, iy0 = max(0, min(Wt, int(bx0))), max(0, min(Ht, int(by0)))
+            ix1, iy1 = max(0, min(Wt, int(bx1))), max(0, min(Ht, int(by1)))
+            if ix1 <= ix0 or iy1 <= iy0:
+                return 0.0
+            return float(ink_mat[iy0:iy1, ix0:ix1].mean())
+
+        w_t = tb["x1"] - tb["x0"]
+        d_t = _dens(tb["x0"], tb["y0"], tb["x1"], tb["y1"])
+        if d_t >= 0.045 or w_t < 0.8 * font_t:
+            continue
+        cx_t = 0.5 * (tb["x0"] + tb["x1"])
+        for fb in blocks:
+            if fb.get("kind") != "figure" or fb["id"] in page_number_ids:
+                continue
+            if int(fb["page"]) != pg_t:
+                continue
+            fid = fb["id"]
+            w_f = fb["x1"] - fb["x0"]
+            h_f = fb["y1"] - fb["y0"]
+            if w_f < 1.0 * font_t or h_f > 1.8 * font_t:
+                continue
+            xov = min(tb["x1"], fb["x1"]) - max(tb["x0"], fb["x0"])
+            if xov < 0.6 * min(w_t, w_f):
+                continue
+            cx_f = 0.5 * (fb["x0"] + fb["x1"])
+            if abs(cx_f - cx_t) > 0.25 * w_t:
+                continue
+            vgap_down = fb["y0"] - tb["y1"]
+            vgap_up = tb["y0"] - fb["y1"]
+            vgap = min(vgap_down if vgap_down >= -0.2 * font_t else 1e9,
+                       vgap_up if vgap_up >= -0.2 * font_t else 1e9)
+            if vgap > max(12.0, 0.65 * font_t):
+                continue
+            d_f = _dens(fb["x0"], fb["y0"], fb["x1"], fb["y1"])
+            if d_f < max(0.08, 3.0 * d_t):
+                continue
+            qj = final_owner.get(fid)
+            if qj is not None and qj != qi_t:
+                # Refuse to steal if the current owner qj has its own retained text line sitting
+                # inside this same physical ink band (overlapping both vertically and horizontally).
+                qj_has_text_here = False
+                for cbid in final_blocks.get(qj, []):
+                    cb = by_id.get(cbid)
+                    if not cb or cb.get("kind") != "text" or int(cb["page"]) != pg_t:
+                        continue
+                    if cbid in clean_removed_by_qi.get(qj, set()):
+                        continue
+                    yov_c = min(cb["y1"], fb["y1"]) - max(cb["y0"], fb["y0"])
+                    xov_c = min(cb["x1"], fb["x1"]) - max(cb["x0"], fb["x0"])
+                    if yov_c >= 0.5 * max(1, h_f) and xov_c >= 0.3 * max(1, w_f):
+                        qj_has_text_here = True
+                        break
+                if qj_has_text_here:
+                    continue
+            # Bind fid to qi_t
+            qj_old = final_owner.get(fid)
+            if qj_old is not None and fid in final_blocks.get(qj_old, []):
+                final_blocks[qj_old] = [x for x in final_blocks[qj_old] if x != fid]
+            final_owner[fid] = qi_t
+            lst_t = final_blocks.setdefault(qi_t, [])
+            if fid not in lst_t:
+                lst_t.append(fid)
+            shell_bound_keep.setdefault(qi_t, set()).add(fid)
+            bt_s = dict(block_trace.get(fid) or {})
+            bt_s["final_owner_qi"] = qi_t
+            bt_s["rehome_reason"] = f"shell_text_ink_partner_bound_from_q{qj_old}"
+            block_trace[fid] = bt_s
+
     num_pages = len(base_imgs)
     qs_out: list[dict] = []
     states_out: list[dict] = []
@@ -1455,7 +1548,7 @@ def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[
         rec = st["rec"]
         S = list(final_blocks.get(qi, []))
         S_set = set(S)
-        clean_removed = set(rec.get("removed") or [])
+        clean_removed = set(rec.get("removed") or []) - shell_bound_keep.get(qi, set())
 
         # Rule-grouping rescue blocks assigned to other questions (same semantics as pre-clean frags).
         foreign_ids = {mid for mid, oqi in rescue_owner.items() if oqi != qi}
@@ -1630,10 +1723,16 @@ def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[
             sel = [by_id[bid] for bid in sorted(sset, key=lambda x: _bid_sort_key(x))]
             if not sel:
                 return [dict(page=f["page"], column=f["column"], bbox=list(f["bbox"])) for f in st["frags"]]
+            # Figure blocks bound to another question via shell-text/ink partner binding must act as
+            # physical ink fences so this question's envelope cannot expand across them just because
+            # their paired text label's OCR box was vertically displaced.
+            shell_fence_ids = {
+                fid for fid_set in shell_bound_keep.values() for fid in fid_set
+            }
             fm = make_fragments(
                 sel, pages, pe, page_number_ids, all_blocks=blocks,
                 rescue_ids=rescue_ids_this - cand_erase,
-                foreign_ids=(foreign_ids - sset) | set(),
+                foreign_ids=(foreign_ids - sset) | ((shell_fence_ids - sset) & set(final_owner.keys())),
             )
             return [dict(page=f["page"], column=f["column"], bbox=f["bbox"]) for f in fm]
 

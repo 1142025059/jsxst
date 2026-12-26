@@ -29,6 +29,10 @@ SPLIT_COL_MIN_GAP_PX = 10
 SPLIT_COL_MAX_CUTS = 2
 SPLIT_COL_MIN_WIDTH_RATIO = 0.18
 SPLIT_MAX_CHUNKS = 6
+# Cross-run content-addressed OCR cache directory (module-instance scoped).
+# None by default (offline scripts unaffected); the service workflow strategy sets it
+# to service/data/ocr_global_cache so identical page images reuse identical OCR boxes.
+GLOBAL_CACHE_DIR = None
 
 
 RETRY_PROMPT = (PROMPT + " 注意：每个文字行只输出一次，禁止重复输出同一行；"
@@ -534,6 +538,77 @@ def _try_split_ocr(p, w, h, name):
                 pass
 
 
+def _global_ocr_cache_key(p):
+    import hashlib
+    h = hashlib.sha256()
+    h.update(Path(p).read_bytes())
+    h.update(b"|qwen3.5-ocr|split=" + (b"1" if SPLIT_ACCEL else b"0"))
+    h.update(b"|prompt=" + hashlib.sha256((PROMPT + RETRY_PROMPT).encode("utf8")).hexdigest().encode("ascii"))
+    sig = f"{SPLIT_MIN_INK_RATIO},{SPLIT_MIN_GAP_PX},{SPLIT_CENTRAL_LO},{SPLIT_CENTRAL_HI},{SPLIT_COL_MARGIN},{SPLIT_COL_MIN_GAP_PX},{SPLIT_COL_MAX_CUTS},{SPLIT_COL_MIN_WIDTH_RATIO},{SPLIT_MAX_CHUNKS}"
+    h.update(b"|split_cfg=" + sig.encode("ascii"))
+    return h.hexdigest()
+
+
+def _global_ocr_cache_read(p, dst):
+    if not GLOBAL_CACHE_DIR:
+        return None
+    try:
+        cf = Path(GLOBAL_CACHE_DIR) / f"{_global_ocr_cache_key(p)}.json"
+        if not cf.exists():
+            return None
+        doc = json.loads(cf.read_text(encoding="utf8"))
+        if not doc.get("lines") or doc.get("error"):
+            return None
+        doc = dict(doc)
+        # Never double-count tokens/cost/API calls from a previous run's response.
+        doc["usage"] = {}
+        doc["calls"] = 0
+        doc["seconds"] = 0.0
+        doc["wall_seconds"] = 0.0
+        doc["ocr_global_cache_hit"] = True
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf8")
+        return doc
+    except Exception:
+        return None
+
+
+def _global_ocr_cache_write(p, doc):
+    """First-write-wins atomic insert (os.link fails with FileExistsError if key already exists)."""
+    if not GLOBAL_CACHE_DIR or not isinstance(doc, dict) or doc.get("error") or not doc.get("lines"):
+        return False
+    import os
+    try:
+        cf_dir = Path(GLOBAL_CACHE_DIR)
+        cf_dir.mkdir(parents=True, exist_ok=True)
+        ck = _global_ocr_cache_key(p)
+        cf = cf_dir / f"{ck}.json"
+        if cf.exists():
+            return False
+        clean_doc = {k: v for k, v in doc.items() if k != "ocr_global_cache_hit"}
+        tmp = cf_dir / f"{ck}.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp.write_text(json.dumps(clean_doc, ensure_ascii=False, indent=2), encoding="utf8")
+        try:
+            os.link(str(tmp), str(cf))
+            tmp.unlink(missing_ok=True)
+            return True
+        except FileExistsError:
+            tmp.unlink(missing_ok=True)
+            return False
+        except OSError:
+            # Fallback when hard links are unavailable: exclusive create.
+            try:
+                with open(str(cf), "x", encoding="utf8") as fh:
+                    json.dump(clean_doc, fh, ensure_ascii=False, indent=2)
+                tmp.unlink(missing_ok=True)
+                return True
+            except FileExistsError:
+                tmp.unlink(missing_ok=True)
+                return False
+    except Exception:
+        return False
+
+
 def run_page(ti, pi, name):
     tag = f"t{ti}_p{pi}"
     dst = OUT / f"{tag}_loc.json"
@@ -541,7 +616,12 @@ def run_page(ti, pi, name):
         d = json.loads(dst.read_text(encoding="utf8"))
         if d.get("lines") and not d.get("error"):
             return dict(task=ti, page=pi, tag=tag, cached=True, lines=len(d["lines"]))
-    p = INPUT / name; w, h = Image.open(p).size
+    p = INPUT / name
+    hit_doc = _global_ocr_cache_read(p, dst)
+    if hit_doc is not None:
+        return dict(task=ti, page=pi, tag=tag, cached=True, global_cache_hit=True,
+                    lines=len(hit_doc["lines"]), finish=hit_doc.get("finish"), seconds=0.0)
+    w, h = Image.open(p).size
     t0 = time.perf_counter(); content = ""
     last_err = None
     if SPLIT_ACCEL:
@@ -549,6 +629,7 @@ def run_page(ti, pi, name):
             split_doc = _try_split_ocr(p, w, h, name)
             if split_doc:
                 dst.write_text(json.dumps(split_doc, ensure_ascii=False, indent=2), encoding="utf8")
+                _global_ocr_cache_write(p, split_doc)
                 return dict(task=ti, page=pi, tag=tag, lines=len(split_doc["lines"]),
                             finish=split_doc["finish"], seconds=split_doc["seconds"], split=True)
         except Exception:
@@ -562,6 +643,7 @@ def run_page(ti, pi, name):
                        finish=finish, usage=data.get("usage"), request=r["request_meta"],
                        raw_text=content, calls=1)
             dst.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf8")
+            _global_ocr_cache_write(p, doc)
             return dict(task=ti, page=pi, tag=tag, lines=len(lines), finish=finish, seconds=r["seconds"])
         except Exception as e:
             last_err = e

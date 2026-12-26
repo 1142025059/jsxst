@@ -139,6 +139,9 @@ def _run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] |
         m_ocr.INPUT = input_dir
         m_ocr.OUT = work / "ocr_qwen35"
         m_ocr.TASKS = tasks
+        # Cross-run content-addressed cache: same page bytes + split/prompt config reuses exact OCR
+        # line boxes (eliminates cross-run sampling drift and avoids re-billing qwen3.5-ocr).
+        m_ocr.GLOBAL_CACHE_DIR = DATA_DIR / "ocr_global_cache"
         if hasattr(m_ocr, "WORKERS"):
             m_ocr.WORKERS = ocr_workers
         if hasattr(m_ocr, "SPLIT_ACCEL"):
@@ -157,12 +160,15 @@ def _run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] |
     q_split_pages = 0
     ocr_errors: list[str] = []
     ocr_lines = 0
+    ocr_global_cache_hits = 0
     for pi in range(1, total_pages + 1):
         doc_path = work / "ocr_qwen35" / f"t1_p{pi}_loc.json"
         if not doc_path.exists():
             ocr_errors.append(f"page{pi}: missing output")
             continue
         doc = json.loads(doc_path.read_text(encoding="utf-8"))
+        if doc.get("ocr_global_cache_hit"):
+            ocr_global_cache_hits += 1
         if doc.get("error"):
             ocr_errors.append(f"page{pi}: {doc['error']}")
         pt, ct, tt = token_counts(doc.get("usage") or {})
@@ -183,7 +189,7 @@ def _run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] |
         "dashscope",
         "qwen3.5-ocr",
         "page_line_ocr",
-        calls=q_calls or total_pages,
+        calls=q_calls,
         duration_ms=round(q_max_seconds * 1000),
         prompt_tokens=q_prompt,
         completion_tokens=q_completion,
@@ -191,6 +197,7 @@ def _run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] |
         cost_cny=q_cost,
         detail={"pages": total_pages, "ocr_lines": ocr_lines, "errors": ocr_errors,
                 "split_accel": ocr_split_accel, "split_pages": q_split_pages,
+                "ocr_global_cache_hits": ocr_global_cache_hits,
                 "split_calls": max(0, q_calls - total_pages),
                 "min_call_seconds": round(q_min_seconds, 3),
                 "max_call_seconds": round(q_max_seconds, 3),
