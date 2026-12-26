@@ -876,10 +876,6 @@ def _compute_precise_erase_mask(ctx, frags_on_page: list[list[float]],
         eb = by_id.get(bid)
         if eb and eb.get("page") == ctx.page:
             erase_boxes_local.append((float(eb["x0"]), float(eb["y0"]), float(eb["x1"]), float(eb["y1"])))
-            if eb.get("kind") == "text":
-                # Include 2px band padding for text removal band (same as original clean) but only
-                # outside protected components; we do not force-erase over kept components.
-                pass
 
     bad_comp_ids: set[int] = set()
     for cid in range(1, len(st)):
@@ -1142,12 +1138,298 @@ def _assign_orphan_answer_brackets(*, final_blocks: dict[int, list[str]], by_id:
     return out
 
 
+def _rehome_cross_column_orphan_options(*, final_owner: dict[str, int | None],
+                                        final_blocks: dict[int, list[str]],
+                                        by_id: dict[str, dict], page_number_ids: set[str],
+                                        pages: dict) -> tuple[dict[int, list[str]], dict[str, int], int]:
+    """Deterministic rehoming for cross-column option rows left unowned after clean rejection.
+
+    General physical-layout axiom (0 API):
+      A single-choice question has ONE option group. When an option group ``grp`` is left
+      completely unowned (e.g. grouping attached it to the next question Q_below which
+      correctly rejected it in VLM clean), and:
+        1) ``grp`` sits near the top of its column flow and Q_below (the question whose stem
+           immediately follows ``grp`` in the same column) already owns ANOTHER option group
+           below its own stem -> ``grp`` cannot belong to Q_below;
+        2) tracing backwards in physical reading order (page -> column left-to-right -> y),
+           the immediately preceding question Q_prev ends near the bottom of the previous
+           column and currently owns NO option group;
+      then ``grp`` is the cross-column continuation of Q_prev's options, and is returned to Q_prev.
+    """
+    if not final_blocks:
+        return final_blocks, {}, 0
+    font_of = lambda pg: float(pages[int(pg)].font) if int(pg) in pages else 16.0
+    groups = _find_option_row_groups(by_id, page_number_ids, font_of)
+    if not groups:
+        return final_blocks, {}, 0
+
+    # Identify all option-group ids owned by each question from current final_owner.
+    owned_groups_by_qi: dict[int, list[dict]] = {qi: [] for qi in final_blocks}
+    for grp in groups:
+        owners_here = {final_owner.get(bid) for bid in grp["label_bids"]}
+        owners_here.discard(None)
+        if len(owners_here) == 1:
+            oq = next(iter(owners_here))
+            owned_groups_by_qi.setdefault(oq, []).append(grp)
+
+    # Build column bands per page via vertical whitespace corridor projection on ink
+    # (standard layout analysis: true column gutters are tall, narrow-free vertical white
+    # corridors; option-to-option horizontal gaps only span one line height so they never
+    # qualify as full-height gutters). Columns are ordered left-to-right.
+    col_bands_by_page: dict[int, list[list[float]]] = {}
+    for pg, pctx in pages.items():
+        Hp, Wp = int(pctx.H), int(pctx.W)
+        y0m, y1m = int(0.10 * Hp), int(0.90 * Hp)
+        if y1m <= y0m:
+            col_bands_by_page[int(pg)] = [[0.0, float(Wp)]]
+            continue
+        band_ink = (pctx.ink[y0m:y1m, :] > 0).sum(axis=0)
+        max_col_ink = max(3.0, 0.015 * (y1m - y0m))
+        min_gutter_w = max(16.0, 1.0 * float(pctx.font))
+        gutters = []
+        run_s = None
+        for x in range(Wp):
+            if band_ink[x] <= max_col_ink:
+                if run_s is None:
+                    run_s = x
+            else:
+                if run_s is not None and (x - run_s) >= min_gutter_w:
+                    gutters.append((run_s, x))
+                run_s = None
+        if run_s is not None and (Wp - run_s) >= min_gutter_w:
+            gutters.append((run_s, Wp))
+        # Keep only interior gutters (not page margins) and non-overlapping separated corridors
+        interior_gutters = [g for g in gutters if g[0] > 0.04 * Wp and g[1] < 0.96 * Wp]
+        bands = []
+        cur_x = 0.0
+        for g0, g1 in interior_gutters:
+            if g0 - cur_x >= 0.08 * Wp:
+                bands.append([cur_x, float(g0)])
+                cur_x = float(g1)
+        if float(Wp) - cur_x >= 0.08 * Wp or not bands:
+            bands.append([cur_x, float(Wp)])
+        col_bands_by_page[int(pg)] = bands
+
+    def col_index(pg: int, xmid: float) -> int:
+        bands = col_bands_by_page.get(pg) or [[0.0, 1000.0]]
+        for i, (bx0, bx1) in enumerate(bands):
+            if bx0 <= xmid <= bx1:
+                return i
+        # Fallback: nearest band by center distance
+        best_i, best_d = 0, 1e18
+        for i, (bx0, bx1) in enumerate(bands):
+            d = abs(xmid - 0.5 * (bx0 + bx1))
+            if d < best_d:
+                best_d, best_i = d, i
+        return best_i
+
+    # Reading-order positions for each question's owned blocks (excluding answer brackets only).
+    q_blocks_pos: dict[int, list[tuple[int, int, float, str]]] = {}
+    for qi, bl in final_blocks.items():
+        pos = []
+        for bid in bl:
+            b = by_id.get(bid)
+            if not b or bid in page_number_ids or b.get("kind") != "text":
+                continue
+            pg = int(b["page"])
+            cx = 0.5 * (b["x0"] + b["x1"])
+            cy = 0.5 * (b["y0"] + b["y1"])
+            pos.append((pg, col_index(pg, cx), cy, bid))
+        q_blocks_pos[qi] = pos
+
+    def q_last_reading_pos(qi: int):
+        if not q_blocks_pos.get(qi):
+            return None
+        return max((pg, c, y) for pg, c, y, _ in q_blocks_pos[qi])
+
+    updated_blocks = {qi: list(bl) for qi, bl in final_blocks.items()}
+    moved_owner: dict[str, int] = {}
+    n_rehomed = 0
+
+    # Find stem anchor block per question among currently owned text blocks (for below-question detection).
+    for grp in groups:
+        lbls = grp["label_bids"]
+        if not lbls:
+            continue
+        if any(final_owner.get(bid) is not None or bid in moved_owner for bid in lbls):
+            continue  # only fully unclaimed option rows
+        pg = grp["page"]
+        gx0, gy0, gx1, gy1 = grp["gx0"], grp["gy0"], grp["gx1"], grp["gy1"]
+        gcx, gcy = 0.5 * (gx0 + gx1), 0.5 * (gy0 + gy1)
+        gci = col_index(pg, gcx)
+        grp_pos = (pg, gci, gcy)
+
+        # Condition 4: the question whose stem anchor is immediately BELOW grp in the SAME column
+        # must already own another option group below its own stem (so grp is NOT its options).
+        below_qi, below_qi_top = None, None
+        for qi, pos_list in q_blocks_pos.items():
+            for (bpg, bc, by_, bid) in pos_list:
+                if bpg != pg or bc != gci:
+                    continue
+                b = by_id.get(bid)
+                if not b:
+                    continue
+                t = str(b.get("text") or "")
+                if not _STEM_NUM_LINE_RE.match(t):
+                    continue
+                # Stem must be below grp (allow tiny vertical overlap <= 0.3*font) and horizontally overlapping
+                h_ov = min(b["x1"], gx1) - max(b["x0"], gx0)
+                if h_ov <= 0:
+                    continue
+                v_below = b["y0"] - gy1
+                if v_below >= -0.3 * grp["font"]:
+                    if below_qi_top is None or b["y0"] < below_qi_top:
+                        below_qi_top = b["y0"]
+                        below_qi = qi
+        if below_qi is None:
+            continue
+        # below_qi owns another option group located below its own stem anchor
+        other_groups = [g for g in owned_groups_by_qi.get(below_qi, []) if g is not grp]
+        has_own_other_option = False
+        for og in other_groups:
+            if og["page"] != pg:
+                continue
+            h_ov2 = min(og["gx1"], by_id[grp["label_bids"][0]]["x1"] + 500) - max(og["gx0"], gx0 - 100)
+            # Must be below grp and horizontally overlapping below_qi stem area (same column flow)
+            if og["gy0"] >= grp["gy1"] - 0.3 * grp["font"] and col_index(pg, 0.5 * (og["gx0"] + og["gx1"])) == gci:
+                has_own_other_option = True
+                break
+        if not has_own_other_option:
+            continue
+
+        # Condition 2: immediate preceding question in reading order (ends on previous column, near bottom)
+        cand_qi, cand_pos = None, None
+        for qi, lp in ((q, q_last_reading_pos(q)) for q in final_blocks):
+            if lp is None:
+                continue
+            if lp < grp_pos:
+                if cand_pos is None or lp > cand_pos:
+                    cand_pos, cand_qi = lp, qi
+        if cand_qi is None or cand_pos is None:
+            continue
+        # Must not already own options
+        if owned_groups_by_qi.get(cand_qi):
+            continue
+        # Must be on a strictly earlier column on the same page (classic cross-column option spillover)
+        # or last column of previous page, and in the lower half of its column.
+        if cand_pos[0] == pg and cand_pos[1] >= gci:
+            continue
+        if cand_pos[0] == pg - 1:
+            nbands_prev = len(col_bands_by_page.get(cand_pos[0]) or [[0]])
+            if cand_pos[1] < nbands_prev - 1:
+                continue
+        elif cand_pos[0] != pg:
+            continue
+        pctx = pages.get(pg)
+        page_h = float(pctx.H) if pctx is not None else 1132.0
+        if cand_pos[2] < 0.45 * page_h:
+            continue
+
+        # All 4 geometric/reading-order axioms satisfied -> return unowned members of grp to Q_prev.
+        target_bids = [bid for bid in grp["member_bids"]
+                       if final_owner.get(bid) is None and bid not in moved_owner]
+        for bid in target_bids:
+            final_owner[bid] = cand_qi
+            moved_owner[bid] = cand_qi
+            if bid not in updated_blocks.setdefault(cand_qi, []):
+                updated_blocks[cand_qi].append(bid)
+            q_blocks_pos.setdefault(cand_qi, []).append((
+                int(by_id[bid]["page"]), col_index(int(by_id[bid]["page"]), 0.5 * (by_id[bid]["x0"] + by_id[bid]["x1"])),
+                0.5 * (by_id[bid]["y0"] + by_id[bid]["y1"]), bid))
+        owned_groups_by_qi.setdefault(cand_qi, []).append(grp)
+        n_rehomed += len(target_bids)
+
+    return updated_blocks, moved_owner, n_rehomed
+
+
+_STEM_NUM_LINE_RE = re.compile(r"^\s*\d{1,3}\s*[\.、．](?!\d)")
+
+
 def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[str, dict],
                          page_number_ids: set[str], pages: dict, base_imgs: dict,
                          final_owner: dict[str, int | None], final_blocks: dict[int, list[str]],
                          pe, cc, make_fragments, block_trace: dict[str, dict] | None = None,
                          rescue_owner: dict[str, int] | None = None) -> tuple[list[dict], list[dict], dict]:
     """Rebuild per-question fragments and crops from unique final ownership."""
+    block_trace = dict(block_trace or {})
+    # General cross-column orphan option rehoming (pure geometry, 0 API; mutates a local copy).
+    final_owner = dict(final_owner)
+    final_blocks, rehomed_bids, n_rehomed_opt = _rehome_cross_column_orphan_options(
+        final_owner=final_owner, final_blocks=final_blocks, by_id=by_id,
+        page_number_ids=page_number_ids, pages=pages,
+    )
+    for bid, tqi in rehomed_bids.items():
+        bt = dict(block_trace.get(bid) or {})
+        bt["final_owner_qi"] = tqi
+        bt["rehome_reason"] = "cross_column_unclaimed_option_returned"
+        block_trace[bid] = bt
+
+    # Cross-column / far-body stray figure ownership reassignment (general geometry, 0 API):
+    # When a figure block owned by qi in the ledger is horizontally far from qi's main text lines
+    # (width >= 6*font), yet horizontally overlaps and vertically hugs another question qj's kept
+    # text line (and qj's clean did NOT explicitly delete this figure block), it physically belongs
+    # to qj's local line band (misassigned by grouping, unseen by qj's clean). Reassign its ledger
+    # ownership to qj so neither question loses or gains foreign frame span.
+    clean_removed_by_qi: dict[int, set[str]] = {}
+    for _st in states:
+        _qobj = _st.get("q") or {}
+        _qid = _qobj.get("id")
+        if isinstance(_qid, int):
+            clean_removed_by_qi[_qid] = set((_st.get("rec") or {}).get("removed") or [])
+    tboxes_map_init: dict[int, dict[int, list[list[float]]]] = {}
+    for qj, bl in final_blocks.items():
+        for bid in bl:
+            bb = by_id.get(bid)
+            if bb and bb.get("kind") == "text" and bid not in page_number_ids:
+                tboxes_map_init.setdefault(qj, {}).setdefault(int(bb["page"]), []).append(
+                    [float(bb["x0"]), float(bb["y0"]), float(bb["x1"]), float(bb["y1"])])
+    main_tboxes_by_qi_pg: dict[int, dict[int, list[list[float]]]] = {}
+    for qj, mp in tboxes_map_init.items():
+        for pg, blist in mp.items():
+            fnt_p = float(pages[pg].font)
+            ml = [t for t in blist if (t[2] - t[0]) >= 6.0 * fnt_p]
+            main_tboxes_by_qi_pg.setdefault(qj, {})[pg] = ml or blist
+
+    fig_reassigned: dict[str, int] = {}
+    for fb_bid in sorted(list(final_owner.keys()), key=_bid_sort_key):
+        qi_own = final_owner.get(fb_bid)
+        fb = by_id.get(fb_bid)
+        if qi_own is None or not fb or fb.get("kind") != "figure" or fb_bid in page_number_ids:
+            continue
+        pg_f = int(fb["page"])
+        own_main = main_tboxes_by_qi_pg.get(qi_own, {}).get(pg_f, [])
+        if not own_main:
+            continue
+        font_f = float(pages[pg_f].font)
+        h_ov_own = max(min(fb["x1"], t[2]) - max(fb["x0"], t[0]) for t in own_main)
+        h_gap_own = min(max(0.0, max(t[0] - fb["x1"], fb["x0"] - t[2])) for t in own_main)
+        if h_ov_own > 0 or h_gap_own <= max(36.0, 2.4 * font_f):
+            continue  # close to / overlapping own main body -> keep
+        # Find a single best other-question text line it horizontally overlaps & hugs.
+        best_qj, best_vgap = None, None
+        for qj, mp in tboxes_map_init.items():
+            if qj == qi_own or fb_bid in clean_removed_by_qi.get(qj, set()):
+                continue
+            for tb in mp.get(pg_f, []):
+                xov = min(fb["x1"], tb[2]) - max(fb["x0"], tb[0])
+                if xov < 0.5 * min(fb["x1"] - fb["x0"], tb[2] - tb[0]):
+                    continue
+                vgap = max(0.0, max(tb[1] - fb["y1"], fb["y0"] - tb[3]))
+                if vgap <= max(24.0, 1.6 * font_f):
+                    if best_vgap is None or vgap < best_vgap:
+                        best_vgap, best_qj = vgap, qj
+        if best_qj is not None:
+            final_owner[fb_bid] = best_qj
+            fig_reassigned[fb_bid] = best_qj
+            final_blocks[qi_own] = [x for x in final_blocks.get(qi_own, []) if x != fb_bid]
+            final_blocks.setdefault(best_qj, [])
+            if fb_bid not in final_blocks[best_qj]:
+                final_blocks[best_qj].append(fb_bid)
+            bt_f = dict(block_trace.get(fb_bid) or {})
+            bt_f["final_owner_qi"] = best_qj
+            bt_f["rehome_reason"] = f"stray_figure_reassigned_from_q{qi_own}_to_q{best_qj}"
+            block_trace[fb_bid] = bt_f
+
     num_pages = len(base_imgs)
     qs_out: list[dict] = []
     states_out: list[dict] = []
@@ -1195,6 +1477,47 @@ def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[
                 continue
             for pg, blist in mp.items():
                 other_text_boxes_map.setdefault(pg, []).extend(blist)
+
+        # Cross-column stray figure guard (support anchors only): a figure block wrongly grouped
+        # into S that is horizontally far outside this question's text body AND sits horizontally
+        # inside / right next to ANOTHER question's text line must not stretch this question's frame
+        # across columns. Never removes real figures adjacent to our own text.
+        dropped_stray_figs: list[str] = []
+        for sid in list(support_set):
+            sb = by_id.get(sid)
+            if not sb or sb.get("kind") != "figure" or sid in bracket_extra_ids:
+                continue
+            pg_s = int(sb["page"])
+            font_s = float(pages[pg_s].font)
+            # Measure main horizontal text body using line-level blocks (width >= 6*font) so a
+            # single far-right answer bracket "( )" near the gutter does not mask cross-column drift.
+            own_t_all = own_text_boxes_map.get(pg_s, [])
+            own_t = [t for t in own_t_all if (t[2] - t[0]) >= 6.0 * font_s] or own_t_all
+            if not own_t:
+                continue
+            # Zero horizontal overlap with main body AND clear separation from main body right/left edges.
+            h_ov_any = max(min(sb["x1"], t[2]) - max(sb["x0"], t[0]) for t in own_t)
+            h_gap_min = min(max(0.0, max(t[0] - sb["x1"], sb["x0"] - t[2])) for t in own_t)
+            if h_ov_any > 0 or h_gap_min <= max(36.0, 2.4 * font_s):
+                continue  # horizontally overlapping/adjacent to our main text -> keep
+            # Check whether it hugs another question's retained text line horizontally and vertically.
+            hug_other = False
+            for qj, mp in text_boxes_by_qi_page.items():
+                if qj == qi:
+                    continue
+                for tb in mp.get(pg_s, []):
+                    xov = min(sb["x1"], tb[2]) - max(sb["x0"], tb[0])
+                    if xov < 0.3 * min(sb["x1"] - sb["x0"], tb[2] - tb[0]):
+                        continue
+                    vgap = max(0.0, max(tb[1] - sb["y1"], sb["y0"] - tb[3]))
+                    if vgap <= max(24.0, 1.6 * font_s):
+                        hug_other = True
+                        break
+                if hug_other:
+                    break
+            if hug_other:
+                support_set.discard(sid)
+                dropped_stray_figs.append(sid)
 
         def _min_vgap(box, boxes_on_page, pg):
             return _vband_dist(box, boxes_on_page, pages[pg].font)
@@ -1314,12 +1637,41 @@ def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[
             )
             return [dict(page=f["page"], column=f["column"], bbox=f["bbox"]) for f in fm]
 
-        frags = _compute_frags(support_set)
+        # Frame-anchor filter (only affects bounding-box geometry input to _compute_frags; leaves
+        # support_set / keep_ids / erase bookkeeping untouched):
+        # exclude narrow stray figure specks hanging diagonally above/below our text with negligible
+        # (<0.25*font) horizontal overlap and clear vertical separation (>0.55*font) -- these are
+        # residual specks in a neighbor's line, not our figure/formula, and drag cluster bounds down.
+        frag_anchor_set = set(support_set)
+        own_s_text = [by_id[x] for x in support_set if x in by_id and by_id[x].get("kind") == "text"]
+        if own_s_text:
+            for x in list(frag_anchor_set):
+                b = by_id.get(x)
+                if not b or b.get("kind") != "figure" or x in bracket_extra_ids:
+                    continue
+                font_b = pages[int(b["page"])].font
+                same_pg_t = [t for t in own_s_text if int(t["page"]) == int(b["page"])]
+                if not same_pg_t:
+                    continue
+                bw = b["x1"] - b["x0"]
+                if bw > max(12.0, 0.7 * font_b):
+                    continue
+                diagonal_speck = True
+                for t in same_pg_t:
+                    xov = min(b["x1"], t["x1"]) - max(b["x0"], t["x0"])
+                    vg = max(0.0, max(b["y0"] - t["y1"], t["y0"] - b["y1"]))
+                    if xov > max(4.0, 0.25 * font_b) or vg <= max(10.0, 0.55 * font_b):
+                        diagonal_speck = False
+                        break
+                if diagonal_speck:
+                    frag_anchor_set.discard(x)
+
+        frags = _compute_frags(frag_anchor_set)
         if bracket_extra_ids:
             # Safety invariant: attaching answer brackets may widen the box horizontally to
             # include the brackets, but must NOT push its top/bottom edge down/up into a
             # neighbouring question. Revert to non-bracket geometry if vertical growth is large.
-            base_frags = _compute_frags(set(support_set) - bracket_extra_ids)
+            base_frags = _compute_frags(frag_anchor_set - bracket_extra_ids)
 
             def _page_y_bounds(fl):
                 by_p = {}
@@ -1348,6 +1700,153 @@ def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[
                 support_set -= bracket_extra_ids
                 bracket_extra_ids = set()
                 frags = base_frags
+
+        # Cut-line stroke continuity guard (runs after bracket safety guard, before erase masks):
+        # never slice through the bottom/top 1-4px tail of a stroke whose majority (>=50%) already lies
+        # inside this fragment AND is not a neighbor-owned text block / VLM-removed block. Only nudge
+        # the cut line by the tiny overhang of that already-included stroke, never across open gaps
+        # into new objects and never past any neighbor text block's box edge.
+        _owners_cache: dict[int, tuple[Any, Any, Any]] = {}
+        for f in frags:
+            pg_f = int(f["page"])
+            ctx_f = pages[pg_f]
+            if pg_f not in _owners_cache:
+                _lab_f, _st_f, _own_map_f = ctx_f.owners()
+                _owners_cache[pg_f] = (_lab_f, _st_f, _own_map_f)
+            _lab_f, _st_f, _own_map_f = _owners_cache[pg_f]
+            font_f = float(ctx_f.font)
+            max_over = max(5, int(round(0.3 * font_f)))
+            x0, y0, x1, y1 = [int(v) for v in f["bbox"]]
+            fx0 = max(0, x0)
+            fx1 = min(ctx_f.W, x1)
+            # Neighbor text block vertical fences overlapping this fragment's x span
+            below_fence = float(ctx_f.H)
+            above_fence = 0.0
+            for bid_n, b_n in by_id.items():
+                if int(b_n["page"]) != pg_f or b_n.get("kind") != "text":
+                    continue
+                is_own_n = bid_n in support_set and bid_n not in clean_removed
+                if is_own_n:
+                    continue
+                xov_n = min(fx1, b_n["x1"]) - max(fx0, b_n["x0"])
+                if xov_n <= 0.2 * min(fx1 - fx0, b_n["x1"] - b_n["x0"]):
+                    continue
+                if b_n["y0"] >= y1 - 1:
+                    below_fence = min(below_fence, float(b_n["y0"]))
+                if b_n["y1"] <= y0 + 1:
+                    above_fence = max(above_fence, float(b_n["y1"]))
+
+            def _stroke_ok(cid_n: int) -> bool:
+                if cid_n == 0:
+                    return False
+                ow_n = _own_map_f.get(cid_n)
+                if ow_n is not None:
+                    if ow_n in clean_removed:
+                        return False
+                    if ow_n not in support_set and by_id.get(ow_n, {}).get("kind") == "text":
+                        return False
+                return True
+
+            # Bottom overhang completion
+            yb_start = max(y0 + 1, y1 - 2)
+            yb_end = min(ctx_f.H, y1 + max_over + 1)
+            if yb_end > yb_start and fx1 > fx0:
+                sub = _lab_f[yb_start:yb_end, fx0:fx1]
+                cand_ids = set(np.unique(sub[sub > 0]).tolist())
+                best_b = y1
+                for cid_n in cand_ids:
+                    if not _stroke_ok(cid_n):
+                        continue
+                    bx, by, bw, bh, barea = [int(v) for v in _st_f[cid_n]]
+                    if by >= y1 or by + bh <= y1:
+                        continue
+                    over_bot = (by + bh) - y1
+                    if over_bot > max_over or (by + bh) > below_fence:
+                        continue
+                    comp_mask = (_lab_f[max(0, by):min(ctx_f.H, by + bh), max(0, bx):min(ctx_f.W, bx + bw)] == cid_n)
+                    inside_mask = np.zeros_like(comp_mask)
+                    iy0 = max(0, y0 - by)
+                    iy1 = max(iy0, min(bh, y1 - by))
+                    ix0 = max(0, fx0 - bx)
+                    ix1 = max(ix0, min(bw, fx1 - bx))
+                    inside_mask[iy0:iy1, ix0:ix1] = True
+                    in_area = int(np.count_nonzero(comp_mask & inside_mask))
+                    if barea > 0 and in_area >= 0.5 * barea:
+                        best_b = max(best_b, by + bh)
+                y1 = max(y1, min(best_b, int(below_fence)))
+
+            # Top overhang completion
+            yt_start = max(0, y0 - max_over - 1)
+            yt_end = min(y1, y0 + 2)
+            if yt_end > yt_start and fx1 > fx0:
+                sub = _lab_f[yt_start:yt_end, fx0:fx1]
+                cand_ids = set(np.unique(sub[sub > 0]).tolist())
+                best_t = y0
+                for cid_n in cand_ids:
+                    if not _stroke_ok(cid_n):
+                        continue
+                    bx, by, bw, bh, barea = [int(v) for v in _st_f[cid_n]]
+                    if by >= y0 or by + bh <= y0:
+                        continue
+                    over_top = y0 - by
+                    if over_top > max_over or by < above_fence:
+                        continue
+                    comp_mask = (_lab_f[max(0, by):min(ctx_f.H, by + bh), max(0, bx):min(ctx_f.W, bx + bw)] == cid_n)
+                    inside_mask = np.zeros_like(comp_mask)
+                    iy0 = max(0, y0 - by)
+                    iy1 = max(iy0, min(bh, y1 - by))
+                    ix0 = max(0, fx0 - bx)
+                    ix1 = max(ix0, min(bw, fx1 - bx))
+                    inside_mask[iy0:iy1, ix0:ix1] = True
+                    in_area = int(np.count_nonzero(comp_mask & inside_mask))
+                    if barea > 0 and in_area >= 0.5 * barea:
+                        best_t = min(best_t, by)
+                y0 = min(y0, max(best_t, int(above_fence)))
+
+            # Symmetric exclusion of shallow protrusions from OUTSIDE strokes (stroke center lies
+            # outside this fragment, non-owned by us, and only dips <=max_over px into our box):
+            # retract the cut line to that stroke's edge so we neither keep a severed neighbor tail
+            # nor push the boundary into our own content.
+            # Bottom shallow foreign protrusion -> pull y1 UP to its top row.
+            ys_a, ys_b = max(y0, y1 - max_over), min(ctx_f.H, y1 + 1)
+            if ys_b > ys_a and fx1 > fx0:
+                sub = _lab_f[ys_a:ys_b, fx0:fx1]
+                new_y1 = y1
+                for cid_n in set(np.unique(sub[sub > 0]).tolist()):
+                    ow_n = _own_map_f.get(cid_n)
+                    if ow_n is not None and ow_n in support_set and ow_n not in clean_removed:
+                        continue  # own retained stroke: never cut it away
+                    bx, by, bw, bh, barea = [int(v) for v in _st_f[cid_n]]
+                    if by <= y0 or by >= y1:
+                        continue  # must start INSIDE our vertical span and dip below y1
+                    cy_center = by + 0.5 * bh
+                    dip = y1 - by
+                    if cy_center > y1 and 0 < dip <= max_over and by >= max(0, y0 + 2):
+                        new_y1 = min(new_y1, by)
+                if new_y1 < y1:
+                    y1 = max(y0 + 1, new_y1)
+
+            # Top shallow foreign protrusion -> push y0 DOWN to its bottom row (exclusive end).
+            ys_a, ys_b = max(0, y0 - 1), min(y1, y0 + max_over)
+            if ys_b > ys_a and fx1 > fx0:
+                sub = _lab_f[ys_a:ys_b, fx0:fx1]
+                new_y0 = y0
+                for cid_n in set(np.unique(sub[sub > 0]).tolist()):
+                    ow_n = _own_map_f.get(cid_n)
+                    if ow_n is not None and ow_n in support_set and ow_n not in clean_removed:
+                        continue
+                    bx, by, bw, bh, barea = [int(v) for v in _st_f[cid_n]]
+                    cy_bot = by + bh
+                    if cy_bot <= y0 or cy_bot >= y1:
+                        continue  # must end INSIDE our vertical span and start above y0
+                    cy_center = by + 0.5 * bh
+                    dip = cy_bot - y0
+                    if cy_center < y0 and 0 < dip <= max_over and cy_bot <= y1 - 2:
+                        new_y0 = max(new_y0, cy_bot)
+                if new_y0 > y0:
+                    y0 = min(y1 - 1, new_y0)
+
+            f["bbox"] = [x0, y0, x1, y1]
 
         # Pass all cand_erase blocks on pages present in frags to the mask builder;
         # _compute_precise_erase_mask intersects EACH CONNECTED COMPONENT (not the coarse
