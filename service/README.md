@@ -95,8 +95,8 @@ Worker 进程（python -m app.worker，asyncio 调度 + 分策略隔离线程池
 2. **解析策略**
    - `tencent_async`：腾讯云 OCR `SubmitQuestionSplitJob` / `DescribeQuestionSplitJob`。
      - 将任务的有序页面合成为一个多页 PDF 提交；
-     - **只做一条轻量规则**：同一个 `ResultList` 中的多个 `Coord` 按其 `CoordPageIndex` 合并为同一道题的多个片段（覆盖跨栏/跨页）；不做扩框、空白涂白、孤儿合并等额外后处理；空文本整题条目原样保留。
-     - 提交接口不自动重试，避免重复计费；同一 `JobId` 轮询查询不计费。
+     - **轻量结果整理规则**：同一个 `ResultList` 中的多个 `Coord` 按其 `CoordPageIndex` 合并为同一道题的多个片段（覆盖跨栏/跨页）；如果某个 `ResultList` 条目只识别出选项（如单独的 `D. ...`），按坐标重叠/下方相邻规则合并到所属题，避免多出一条假题；题号按切题结果顺序 1..N 重新编号，不使用 OCR 识别出的表面题号；不做扩框、空白涂白、孤儿合并等额外后处理；空文本整题条目原样保留。
+     - 提交接口不自动重试，避免重复计费；同一 `JobId` 轮询查询不计费；最终 `Describe` 响应保存到 run 目录的 `tencent_raw_response.json`。
      - **强制串行**：独立于工作流并发的单独通道，最多同时运行 1 个腾讯云异步任务（含进程内锁 + 队列数据库级全局约束）；其余腾讯云任务排队等待，不占用工作流槽位。
    - `workflow_7bad`：A1-67 + A1-68 切题工作流（同步策略管线，由异步 Worker 调度并发执行）。
      - `qwen3.5-ocr` 全页行级 OCR → 不分栏候选块与伪图示过滤 → `deepseek-flash` thinking 语义分组（候选表不含栏号）→ 空间聚类片段 + 规则扩框 + `deepseek-flash` 全块 VLM 清洗 → 全局重复墨迹校验与擦除（A1-68，保守保护，无参考标注）；

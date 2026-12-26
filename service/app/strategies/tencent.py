@@ -1,9 +1,14 @@
 """Tencent Cloud async question-split strategy.
 
-Only one lightweight rule is applied on top of the raw API response:
-all Coord entries inside the same ResultList item are treated as fragments of that
-single question (this is how the API represents cross-column / cross-page questions).
-No box expansion, blanking, orphan merging, or other heuristic post-processing is done.
+Post-processing on top of the raw API response is deliberately limited to:
+1. merging all Coord entries inside the same ResultList item into fragments of
+   that question (the API representation for cross-column / cross-page items);
+2. merging a standalone option-only ResultList item into its overlapping /
+   adjacent host question (some responses emit an extra item containing only
+   one option, with coordinates duplicating or continuing a neighbouring item);
+3. numbering questions sequentially 1..N in recognition order.
+
+No box expansion, blanking, or other heuristic geometry post-processing is done.
 """
 from __future__ import annotations
 
@@ -140,11 +145,209 @@ def _element_text(elements: list[dict] | None) -> str:
     return "\n".join(p for p in parts if p).strip()
 
 
+_LEADING_QUESTION_NO_RE = re.compile(r"^\s*\d{1,2}\s*[\.、．]")
+_OPTION_LINE_RE = re.compile(r"^\s*[（(]?\s*([A-DＡ-Ｄ])\s*[）)]?\s*[\.．:：)）]\s*")
+_OPTION_LABEL_RE = re.compile(r"(?<![A-Za-z0-9])([A-DＡ-Ｄ])\s*[\.、．:：]")
+
+
+def _norm_option_label(ch: str) -> str:
+    if ch in "ＡＢＣＤ":
+        return chr(ord("A") + ord(ch) - ord("Ａ"))
+    return ch.upper()
+
+
+def _extract_option_labels(text: str) -> set[str]:
+    return {_norm_option_label(m.group(1)) for m in _OPTION_LABEL_RE.finditer(text or "")}
+
+
+def _is_option_only_item(item: dict[str, Any]) -> bool:
+    """True when a ResultList item contains only option text (no question stem)."""
+    q_text = str(item.get("question_text") or "").strip()
+    opt_text = str(item.get("option_text") or "").strip()
+    text = str(item.get("text") or "").strip()
+    if not text:
+        return False
+    if _LEADING_QUESTION_NO_RE.match(q_text or text):
+        return False
+    if opt_text and not q_text:
+        return True
+    return bool(_OPTION_LINE_RE.match(q_text or text))
+
+
+def _box_area(b: list[float]) -> float:
+    return max(0.0, float(b[2]) - float(b[0])) * max(0.0, float(b[3]) - float(b[1]))
+
+
+def _intersection_area(a: list[float], b: list[float]) -> float:
+    w = max(0.0, min(float(a[2]), float(b[2])) - max(float(a[0]), float(b[0])))
+    h = max(0.0, min(float(a[3]), float(b[3])) - max(float(a[1]), float(b[1])))
+    return w * h
+
+
+def _fragment_coverage(src_frags: list[dict[str, Any]], host_frags: list[dict[str, Any]]) -> float:
+    """Area-weighted fraction of src fragments covered by any host fragment."""
+    total = 0.0
+    covered = 0.0
+    for sf in src_frags or []:
+        sb = sf.get("bbox_norm") or []
+        if len(sb) != 4:
+            continue
+        area = _box_area(sb)
+        if area <= 0:
+            continue
+        total += area
+        best = 0.0
+        for hf in host_frags or []:
+            if int(hf.get("page") or 0) != int(sf.get("page") or 0):
+                continue
+            hb = hf.get("bbox_norm") or []
+            if len(hb) != 4:
+                continue
+            best = max(best, _intersection_area(sb, hb) / area)
+        covered += area * min(1.0, best)
+    return covered / total if total > 0 else 0.0
+
+
+def _adjacent_option_below(host: dict[str, Any], opt: dict[str, Any]) -> bool:
+    """Fallback: option-only item sits immediately below the preceding question."""
+    hfrags = sorted(host.get("fragments") or [], key=lambda f: (f["page"], f["bbox_norm"][1], f["bbox_norm"][0]))
+    ofrags = sorted(opt.get("fragments") or [], key=lambda f: (f["page"], f["bbox_norm"][1], f["bbox_norm"][0]))
+    if not hfrags or not ofrags:
+        return False
+    hf, of = hfrags[-1], ofrags[0]
+    if int(hf["page"]) != int(of["page"]):
+        return False
+    hb, ob = hf["bbox_norm"], of["bbox_norm"]
+    h = max(float(hb[3]) - float(hb[1]), float(ob[3]) - float(ob[1]), 1e-6)
+    gap = float(ob[1]) - float(hb[3])
+    if not (-0.3 * h <= gap <= 2.5 * h):
+        return False
+    overlap_x = min(float(hb[2]), float(ob[2])) - max(float(hb[0]), float(ob[0]))
+    min_w = max(1e-6, min(float(hb[2]) - float(hb[0]), float(ob[2]) - float(ob[0])))
+    return overlap_x / min_w >= 0.2
+
+
+def _merge_option_into_host(host: dict[str, Any], opt: dict[str, Any]) -> None:
+    """Absorb an option-only shard into its host without duplicating existing options."""
+    existing = {
+        (int(f.get("page") or 0), tuple(round(float(v), 4) for v in f.get("bbox_norm") or []))
+        for f in host.get("fragments") or []
+    }
+    for f in opt.get("fragments") or []:
+        key = (int(f.get("page") or 0), tuple(round(float(v), 4) for v in f.get("bbox_norm") or []))
+        if key not in existing:
+            host.setdefault("fragments", []).append(dict(f))
+            existing.add(key)
+    host["fragments"] = sorted(
+        host.get("fragments") or [],
+        key=lambda f: (f["page"], f["bbox_norm"][1], f["bbox_norm"][0]),
+    )
+
+    host_text = str(host.get("text") or "")
+    host_labels = _extract_option_labels(host_text)
+    blocks: list[tuple[str | None, str]] = []
+    for raw_line in str(opt.get("text") or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _OPTION_LINE_RE.match(line)
+        if m:
+            blocks.append((_norm_option_label(m.group(1)), line))
+        elif blocks:
+            label, block = blocks[-1]
+            blocks[-1] = (label, block + "\n" + line)
+        else:
+            blocks.append((None, line))
+
+    additions: list[str] = []
+    for label, block in blocks:
+        if label and label in host_labels:
+            continue
+        if block and block in host_text:
+            continue
+        additions.append(block)
+        if label:
+            host_labels.add(label)
+    if additions:
+        host["text"] = (host_text + "\n" + "\n".join(additions)).strip()
+    host.setdefault("merged_option_sources", []).append(opt.get("source"))
+
+
+def normalize_result_items(raw_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge option-only shards into host questions and assign sequential numbers."""
+    option_flags = [_is_option_only_item(item) for item in raw_items]
+    merged_into: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+    dropped: set[int] = set()
+
+    for oi, opt in enumerate(raw_items):
+        if not option_flags[oi]:
+            continue
+        best_idx: int | None = None
+        best_cov = 0.0
+        for hi, host in enumerate(raw_items):
+            if hi == oi or option_flags[hi]:
+                continue
+            cov = _fragment_coverage(opt.get("fragments") or [], host.get("fragments") or [])
+            if cov > best_cov:
+                best_cov = cov
+                best_idx = hi
+
+        host_idx: int | None = None
+        if best_idx is not None and best_cov >= 0.75:
+            host_idx = best_idx
+        else:
+            prev_idx = next((j for j in range(oi - 1, -1, -1) if not option_flags[j]), None)
+            if prev_idx is not None:
+                prev = raw_items[prev_idx]
+                opt_labels = _extract_option_labels(opt.get("text") or "")
+                prev_labels = _extract_option_labels(prev.get("text") or "")
+                # Adjacency fallback only for a genuinely split-off option (the preceding
+                # question is missing that option label); never swallow a full next stem.
+                if opt_labels and not opt_labels.issubset(prev_labels) and _adjacent_option_below(prev, opt):
+                    host_idx = prev_idx
+        if host_idx is None:
+            continue
+        merged_into.setdefault(host_idx, []).append((oi, opt))
+        dropped.add(oi)
+
+    merged: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_items):
+        if idx in dropped:
+            continue
+        cur = dict(item)
+        cur["fragments"] = [dict(f) for f in item.get("fragments") or []]
+        for _, opt in sorted(merged_into.get(idx, []), key=lambda pair: pair[0]):
+            _merge_option_into_host(cur, opt)
+        merged.append(cur)
+
+    questions: list[dict[str, Any]] = []
+    for seq, item in enumerate(merged, 1):
+        fragments = item.get("fragments") or []
+        q: dict[str, Any] = {
+            "order": seq,
+            "question_no": str(seq),
+            "page": fragments[0]["page"] if fragments else item.get("page"),
+            "fragments": fragments,
+            "text": item.get("text") or "",
+            "question_text": item.get("question_text") or "",
+            "option_text": item.get("option_text") or "",
+            "figure_text": item.get("figure_text") or "",
+            "table_text": item.get("table_text") or "",
+            "source": item.get("source") or {},
+        }
+        if item.get("merged_option_sources"):
+            q["merged_option_sources"] = item["merged_option_sources"]
+        questions.append(q)
+    return questions
+
+
 def normalize_response(resp: dict[str, Any]) -> list[dict[str, Any]]:
-    """Turn Tencent Response into one question per ResultList item.
+    """Turn Tencent Response into sequential questions with option-shard merging.
 
     A ResultList item may carry several Coord quads with CoordPageIndex; all of them
     are kept as fragments of that same question (simple cross-column / cross-page rule).
+    Sequential question_no is assigned after merging so numbering is always 1..N in
+    recognition order (not derived from fragile OCR-recognized printed numbers).
     """
     qinfos = resp.get("QuestionInfo") or []
     page_meta: dict[int, dict[str, Any]] = {}
@@ -155,18 +358,14 @@ def normalize_response(resp: dict[str, Any]) -> list[dict[str, Any]]:
             "PageIndex": qi.get("PageIndex"),
         }
 
-    questions: list[dict[str, Any]] = []
-    seq = 0
+    raw_items: list[dict[str, Any]] = []
     for qi_page, qi in enumerate(qinfos, 1):
         for rl_idx, item in enumerate(qi.get("ResultList") or [], 1):
-            seq += 1
             q_text = _element_text(item.get("Question"))
             opt_text = _element_text(item.get("Option"))
             fig_text = _element_text(item.get("Figure"))
             table_text = _element_text(item.get("Table"))
             combined_text = "\n".join(t for t in (q_text, opt_text, fig_text, table_text) if t).strip()
-            m = re.match(r"^\s*(\d{1,2})\s*[\.、．]", q_text)
-            q_no = m.group(1) if m else str(seq)
 
             coords = item.get("Coord") or []
             coord_pages = item.get("CoordPageIndex") or []
@@ -191,9 +390,7 @@ def normalize_response(resp: dict[str, Any]) -> list[dict[str, Any]]:
                     "coord_index": k,
                 })
             fragments.sort(key=lambda f: (f["page"], f["bbox_norm"][1], f["bbox_norm"][0]))
-            questions.append({
-                "order": seq,
-                "question_no": q_no,
+            raw_items.append({
                 "page": fragments[0]["page"] if fragments else qi_page,
                 "fragments": fragments,
                 "text": combined_text,
@@ -203,7 +400,7 @@ def normalize_response(resp: dict[str, Any]) -> list[dict[str, Any]]:
                 "table_text": table_text,
                 "source": {"qi_page": qi_page, "result_index": rl_idx},
             })
-    return questions
+    return normalize_result_items(raw_items)
 
 
 _TENCENT_RUN_LOCK = threading.Lock()
@@ -334,7 +531,7 @@ def _run_tencent_async_locked(page_rows: list[dict], run_dir: Path, config: dict
         raise StrategyError(f"腾讯云任务未完成，最后状态：{status}", usage_records)
 
     (run_dir / "tencent_raw_response.json").write_text(
-        json.dumps(parsed, ensure_ascii=False, indent=2), encoding="utf-8"
+        json.dumps(qresp, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     questions = normalize_response(qresp)
     if not questions:
@@ -352,6 +549,6 @@ def _run_tencent_async_locked(page_rows: list[dict], run_dir: Path, config: dict
             "submit_elapsed_ms": submit_elapsed_ms,
             "poll_count": len(polls),
             "java_api_calls": api_calls,
-            "strategy_note": "同一 ResultList 内的多个 Coord 原样合并为一道题的多个片段；不做额外后处理。",
+            "strategy_note": "同一 ResultList 内的多个 Coord 合并为一道题的多个片段；仅选项碎片按坐标重叠/相邻规则合并到所属题；题号按切题顺序 1..N 编号。",
         },
     )
