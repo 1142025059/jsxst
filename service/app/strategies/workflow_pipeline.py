@@ -86,137 +86,595 @@ def _find_ink_bands(gray: np.ndarray, x0: int, x1: int, y0: int, y1: int,
     return bands
 
 
-def _realign_ocr_lines_to_ink(im: Image.Image, qlines: list[dict], font: int):
-    """Align Qwen OCR y-ranges to the actual ink-row bands on the page.
+def _blank_runs(mask) -> list[tuple[int, int]]:
+    runs: list[tuple[int, int]] = []
+    start = None
+    for i, is_blank in enumerate(mask):
+        if is_blank and start is None:
+            start = i
+        elif not is_blank and start is not None:
+            runs.append((start, i - 1))
+            start = None
+    if start is not None:
+        runs.append((start, len(mask) - 1))
+    return runs
 
-    qwen3.5-ocr line boxes can drift on dense math lines (Task18 page1 is the
-    canonical case: Q6 is returned at y=390..409 while its ink is y=377..390).
-    Feeding a drifted box to block snap/ownership causes the next line's ink to
-    be absorbed into the previous text block.  This pass keeps the OCR text and
-    x-range, finds local ink bands around each line, chooses the matching band,
-    and merges an adjacent unclaimed ink band only when it is closer to this
-    line than to any other line (e.g. a wrapped line whose OCR box only covered
-    the second row).
+
+def _find_column_strips(gray: np.ndarray) -> list[tuple[int, int]]:
+    """Detect clean full-height column gutters; fall back to one full-width strip."""
+    H, W = gray.shape[:2]
+    if H < 800 or W < 800:
+        return [(0, W)]
+    ink = gray < 180
+    total_ink = int(ink.sum())
+    if total_ink <= 0:
+        return [(0, W)]
+    col_ink = ink.sum(axis=0)
+    tol = max(1, int(round(H * 0.0005)))
+    near_blank = col_ink <= tol
+    min_gap = max(10, int(round(W * 0.005)))
+    lo, hi = int(W * 0.15), int(W * 0.85)
+    cuts: list[float] = []
+    cand = []
+    for s, e in _blank_runs(near_blank):
+        cs, ce = max(s, lo), min(e, hi)
+        if ce - cs + 1 < min_gap:
+            continue
+        c = (cs + ce) / 2.0
+        left_ink = int(ink[:, :int(c)].sum())
+        right_ink = total_ink - left_ink
+        if left_ink < max(50, total_ink * 0.02) or right_ink < max(50, total_ink * 0.02):
+            continue
+        cand.append((ce - cs + 1, c))
+    cand.sort(reverse=True)
+    for _width, c in cand:
+        if any(abs(c - x) < W * 0.18 for x in cuts):
+            continue
+        cuts.append(c)
+        if len(cuts) >= 2:
+            break
+    if not cuts:
+        return [(0, W)]
+    cuts.sort()
+    bounds = [0] + [int(round(c)) for c in cuts] + [W]
+    strips = []
+    for xa, xb in zip(bounds, bounds[1:]):
+        if xb - xa < W * 0.18:
+            return [(0, W)]
+        if int(ink[:, xa:xb].sum()) < max(50, total_ink * 0.02):
+            return [(0, W)]
+        strips.append((xa, xb))
+    return strips if len(strips) >= 2 else [(0, W)]
+
+
+def _realign_ocr_lines_to_ink(im: Image.Image, qlines: list[dict], font: int):
+    """Global column-wise monotonic alignment of OCR y-ranges to ink-row bands.
+
+    Per-line nearest-band snapping is unsafe on multi-column exam pages: grid
+    OCR chunks can drift by 1-2 line heights, so two adjacent OCR lines in the
+    same column may both snap to the same ink band (or swap order).  This pass
+    groups side-by-side fragments on one row, detects page column strips, and
+    solves an ordered one-to-one (monotonic) assignment between row groups and
+    ink bands inside each column.  A tall band is shared only when it contains
+    a real low-ink valley separating multiple rows; otherwise it is kept as one
+    line (e.g. a single line containing a tall fraction).  Tiny figure labels
+    are left untouched.
     """
     gray = np.array(im.convert("L"))
     H, W = gray.shape
     window = max(24, int(round(3.2 * font)))
     out = [dict(q) for q in qlines]
     original = [(float(q["y0"]), float(q["y1"])) for q in out]
-    local_bands: list[list[tuple[int, int]]] = []
-    primaries: list[tuple[int, int] | None] = []
+    strips = _find_column_strips(gray)
     min_band_h = max(3.0, 0.25 * font)
     max_band_h = max(3.5 * font, 60.0)
+    max_shift = max(8.0, 2.6 * font)
+    gap_limit = max(10.0, 0.8 * font)
+    max_candidate_gap = max(8.0, 1.0 * font)
+    tall_tokens = ("\\frac", "\\dfrac", "\\tfrac", "\\sqrt", "\\sum",
+                   "\\prod", "\\int", "\\begin", "\\left", "\\right",
+                   "\\overline", "\\overrightarrow", "\\underbrace",
+                   "\\overbrace", "\\binom", "\\substack")
 
-    for q in out:
-        x0, x1 = int(round(q["x0"])), int(round(q["x1"]))
-        oy0, oy1 = float(q["y0"]), float(q["y1"])
-        oh = max(1.0, oy1 - oy0)
-        wy0 = max(0, int(round(oy0 - window)))
-        wy1 = min(H, int(round(oy1 + window)))
-        bands = []
-        for by0, by1 in _find_ink_bands(gray, x0, x1, wy0, wy1, min_ink=2, gap_merge=1):
-            bh = by1 - by0
-            if bh < min_band_h or bh > max_band_h:
-                continue
-            # A real text/formula band must contain some horizontal ink; keep
-            # this very loose because short second lines like “为____.” only
-            # occupy a small fraction of a full-width OCR box.
-            cols = (gray[by0:by1, max(0, x0):min(W, x1)] < 170).any(axis=0)
-            if cols.size and float(cols.mean()) < 0.03:
-                continue
-            bands.append((by0, by1))
-        local_bands.append(bands)
-        if not bands:
-            primaries.append(None)
-            continue
-
-        def score(band):
-            by0, by1 = band
-            bh = max(1, by1 - by0)
-            overlap = max(0.0, min(oy1, float(by1)) - max(oy0, float(by0)))
-            ratio = overlap / bh
-            top_dist = abs(float(by0) - oy0)
-            center_dist = abs((by0 + by1) / 2.0 - (oy0 + oy1) / 2.0)
-            if ratio >= 0.35:
-                return (1, ratio, -top_dist, -center_dist)
-            # No convincing overlap: prefer the band whose top edge is nearest the
-            # OCR top edge (more stable than center for dense lower-page drift).
-            return (0, 0.0, -(top_dist + 0.35 * center_dist), -center_dist)
-
-        best = max(bands, key=score)
-        oh = max(1.0, oy1 - oy0)
-        best_overlap = max(0.0, min(oy1, float(best[1])) - max(oy0, float(best[0])))
-        # A tall/multi-line formula box with no overlap to the chosen band must
-        # not be snapped onto a neighboring text line; keep the OCR box instead.
-        if oh > 1.5 * font and best_overlap <= 0:
-            primaries.append(None)
-        else:
-            primaries.append(best)
-
-    # Bands are claimed per x-overlapping OCR line so two columns can share y-bands.
-    claimed: dict[int, tuple[int, int]] = {
-        i: b for i, b in enumerate(primaries) if b is not None
-    }
-
-    def band_claimed_by_other(idx: int, band: tuple[int, int]) -> bool:
-        q = out[idx]
-        x0, x1 = float(q["x0"]), float(q["x1"])
-        by0, by1 = band
-        for j, cb in claimed.items():
-            if j == idx:
-                continue
-            q2 = out[j]
-            if min(x1, float(q2["x1"])) - max(x0, float(q2["x0"])) <= 0:
-                continue
-            cy0, cy1 = cb
-            yov = min(by1, cy1) - max(by0, cy0)
-            if yov > 0.3 * min(by1 - by0, cy1 - cy0):
-                return True
+    def is_tiny_label(q: dict) -> bool:
+        txt = str(q.get("text", "")).strip()
+        w = float(q["x1"]) - float(q["x0"])
+        # Short math labels such as $\alpha$ have a long TeX string but still
+        # occupy only a figure-label-sized box; keep them untouched.
+        if w < max(0.9 * font, 10.0):
+            return True
+        if w < max(1.2 * font, 14.0) and len(txt) <= 2:
+            return True
+        # Small numeric tick labels inside diagrams (e.g. "6.4") are not
+        # text rows; aligning them to the gridline's ink band creates
+        # duplicate boxes.
+        if (w < max(1.6 * font, 20.0) and len(txt) <= 5
+                and any(ch.isdigit() for ch in txt)):
+            return True
+        # Coordinate labels on figures, e.g. B(-1,1), A(1,1), P(x,y), are
+        # diagram annotations rather than text rows; aligning them can steal
+        # the vertically adjacent option line's ink band.
+        if (w < max(3.0 * font, 60.0) and len(txt) <= 12
+                and re.fullmatch(r"[A-Z]\s*\([^()]{1,10}\)", txt)):
+            return True
         return False
 
-    # Attach an adjacent unclaimed band (e.g. first row of a wrapped question)
-    # only when it is very close and clearly closer than to other OCR lines.
-    gap_limit = max(10.0, 0.8 * font)
-    proposals = []
-    for i, primary in enumerate(primaries):
-        if primary is None:
+    def strip_for(q: dict) -> int:
+        x0, x1 = float(q["x0"]), float(q["x1"])
+        best_i, best_ov = 0, -1.0
+        for si, (sa, sb) in enumerate(strips):
+            ov = min(x1, float(sb)) - max(x0, float(sa))
+            if ov > best_ov:
+                best_i, best_ov = si, ov
+        return best_i
+
+    def same_row(a: dict, b: dict) -> bool:
+        ah = max(1.0, float(a["y1"]) - float(a["y0"]))
+        bh = max(1.0, float(b["y1"]) - float(b["y0"]))
+        yov = min(float(a["y1"]), float(b["y1"])) - max(float(a["y0"]), float(b["y0"]))
+        if yov > 0.5 * min(ah, bh):
+            return True
+        ca = (float(a["y0"]) + float(a["y1"])) / 2.0
+        cb = (float(b["y0"]) + float(b["y1"])) / 2.0
+        return abs(ca - cb) <= max(4.0, 0.45 * font)
+
+    def median(vals: list[float]) -> float:
+        vals = sorted(vals)
+        return vals[len(vals) // 2] if vals else 0.0
+
+    def collect_bands(group: dict) -> tuple[list[tuple[int, int, int, int, float]],
+                                            dict[int, list[tuple[int, int, int, int, float]]]]:
+        bands_out = []
+        by_member: dict[int, list[tuple[int, int, int, int, float]]] = {}
+        for idx in group["indices"]:
+            q = out[idx]
+            x0, x1 = int(round(q["x0"])), int(round(q["x1"]))
+            oy0, oy1 = float(q["y0"]), float(q["y1"])
+            wy0 = max(0, int(round(oy0 - window)))
+            wy1 = min(H, int(round(oy1 + window)))
+            local = []
+            for raw_y0, raw_y1 in _find_ink_bands(gray, x0, x1, wy0, wy1, min_ink=2, gap_merge=1):
+                # Adjacent tall math rows can overlap vertically through
+                # fractions/radicals, so no completely blank row exists across
+                # the whole x-span. Split such taller-than-one-line bands at
+                # their low-ink horizontal valleys before discarding edge
+                # clipped bands / applying height limits.
+                pieces = [(raw_y0, raw_y1)]
+                if raw_y1 - raw_y0 > 1.8 * font:
+                    cuts = split_valleys(raw_y0, raw_y1, x0, x1)
+                    if cuts:
+                        bounds = [raw_y0] + cuts + [raw_y1]
+                        pieces = [(bounds[j], bounds[j + 1])
+                                  for j in range(len(bounds) - 1)]
+                # A tall fraction is often returned as numerator band,
+                # 1-4px-thick fraction bar band, denominator band. Merge the
+                # triple so the formula row is not aligned to only one half.
+                merged_pieces: list[tuple[int, int]] = []
+                pi = 0
+                while pi < len(pieces):
+                    if pi + 2 < len(pieces):
+                        a0, a1 = pieces[pi]
+                        m0, m1 = pieces[pi + 1]
+                        b0, b1 = pieces[pi + 2]
+                        max_bar_gap = max(8.0, 0.35 * font)
+                        thin_bar = m1 - m0 <= max(2.0, 0.25 * font)
+                        if thin_bar and m0 - a1 <= max_bar_gap and b0 - m1 <= max_bar_gap:
+                            xa, xb = max(0, x0), min(W, x1)
+                            if xb > xa:
+                                bar_cols = (gray[m0:m1, xa:xb] < 170).any(axis=0)
+                                bar_wide = bar_cols.size > 0 and float(bar_cols.mean()) >= 0.25
+                            else:
+                                bar_wide = False
+                            if bar_wide and b1 - a0 <= max_band_h:
+                                merged_pieces.append((a0, b1))
+                                pi += 3
+                                continue
+                    merged_pieces.append(pieces[pi])
+                    pi += 1
+                pieces = merged_pieces
+                for by0, by1 in pieces:
+                    # A band touching a non-page-boundary window edge is
+                    # clipped by the search window, not a real band boundary;
+                    # ignore that piece. Other interior pieces of a split tall
+                    # band remain valid.
+                    if wy0 > 0 and by0 <= wy0:
+                        continue
+                    if wy1 < H and by1 >= wy1:
+                        continue
+                    bh = by1 - by0
+                    if bh < min_band_h or bh > max_band_h:
+                        continue
+                    cols = (gray[by0:by1, max(0, x0):min(W, x1)] < 170).any(axis=0)
+                    if cols.size and int(cols.sum()) < 3:
+                        continue
+                    item = (by0, by1, x0, x1, float(max(1, x1 - x0)))
+                    local.append(item)
+                    bands_out.append(item)
+            by_member[idx] = local
+        return bands_out, by_member
+
+    def split_valleys(by0: int, by1: int, x0: int, x1: int) -> list[int]:
+        """Low-ink horizontal valleys splitting a tall band into multiple lines."""
+        bh = by1 - by0
+        if bh < 1.45 * font:
+            return []
+        xa, xb = max(0, x0), min(W, x1)
+        if xb <= xa:
+            return []
+        row = (gray[by0:by1, xa:xb] < 170).sum(axis=1)
+        peak = float(row.max()) if row.size else 0.0
+        if peak <= 0:
+            return []
+        thresh = max(1.0, 0.04 * peak)
+        min_part = max(5.0, 0.75 * font)
+        valleys = []
+        start = None
+        for i, v in enumerate(row):
+            is_low = float(v) <= thresh
+            if is_low and start is None:
+                start = i
+            elif not is_low and start is not None:
+                c = by0 + int(round((start + i - 1) / 2.0))
+                if c - by0 >= min_part and by1 - c >= min_part:
+                    valleys.append(c)
+                start = None
+        if start is not None:
+            c = by0 + int(round((start + len(row) - 1) / 2.0))
+            if c - by0 >= min_part and by1 - c >= min_part:
+                valleys.append(c)
+        return sorted(set(valleys))
+
+    def band_cost(ry0: float, ry1: float, band: dict) -> tuple[float, float]:
+        by0, by1 = float(band["y0"]), float(band["y1"])
+        bh = max(1.0, by1 - by0)
+        rh = max(1.0, ry1 - ry0)
+        overlap = max(0.0, min(ry1, by1) - max(ry0, by0))
+        gap = max(0.0, max(ry0, by0) - min(ry1, by1))
+        center = abs((ry0 + ry1) / 2.0 - (by0 + by1) / 2.0)
+        ov_min = overlap / max(1.0, min(rh, bh))
+        if ov_min >= 0.35:
+            cost = -2.5 * ov_min + 0.12 * center + 0.04 * abs(bh - rh)
+        else:
+            cost = gap + 0.28 * center
+        return cost, gap
+
+    # Group indices by column strip, then by original-y row (side-by-side
+    # fragments such as options A/B/C/D or formula pieces stay one row group).
+    by_strip: dict[int, list[int]] = {}
+    for idx, q in enumerate(out):
+        if is_tiny_label(q):
             continue
-        q = out[i]
-        x0, x1 = int(round(q["x0"])), int(round(q["x1"]))
-        for band in local_bands[i]:
-            if band_claimed_by_other(i, band):
-                continue
-            gap = primary[0] - band[1] if band[1] <= primary[0] else band[0] - primary[1]
-            if gap < 0 or gap > gap_limit:
-                continue
-            proposals.append((gap, i, band))
-    proposals.sort(key=lambda z: (z[0], z[1]))
-    extra: dict[int, list[tuple[int, int]]] = {}
-    for gap, i, band in proposals:
-        if band_claimed_by_other(i, band):
+        x0, x1 = float(q["x0"]), float(q["x1"])
+        if x1 - x0 < 2 or float(q["y1"]) - float(q["y0"]) < 2:
             continue
-        claimed[i] = (min(claimed[i][0], band[0]), max(claimed[i][1], band[1]))
-        extra.setdefault(i, []).append(band)
+        by_strip.setdefault(strip_for(q), []).append(idx)
 
     aligned = 0
-    for i, q in enumerate(out):
-        primary = primaries[i]
-        if primary is None:
+    groups_total = 0
+    shared_bands = 0
+    for si in sorted(by_strip):
+        idxs = sorted(by_strip[si], key=lambda i: (
+            (float(out[i]["y0"]) + float(out[i]["y1"])) / 2.0,
+            float(out[i]["x0"]),
+        ))
+        groups: list[dict] = []
+        for idx in idxs:
+            q = out[idx]
+            placed = False
+            for g in groups:
+                # Compare against the median member box of the candidate group.
+                rep = {"y0": g["rep_y0"], "y1": g["rep_y1"]}
+                if same_row(q, rep):
+                    g["indices"].append(idx)
+                    g["rep_y0"] = median([float(out[j]["y0"]) for j in g["indices"]])
+                    g["rep_y1"] = median([float(out[j]["y1"]) for j in g["indices"]])
+                    placed = True
+                    break
+            if not placed:
+                groups.append({
+                    "indices": [idx],
+                    "rep_y0": float(q["y0"]),
+                    "rep_y1": float(q["y1"]),
+                })
+        if not groups:
             continue
-        bands = [primary] + extra.get(i, [])
-        ny0 = min(b[0] for b in bands)
-        ny1 = max(b[1] for b in bands)
-        oy0, oy1 = original[i]
-        if abs(ny0 - oy0) <= 0.05 * font and abs(ny1 - oy1) <= 0.05 * font:
+        groups_total += len(groups)
+        all_entries: list[tuple[int, int, int, int, float, int]] = []
+        member_local_entries: dict[int, list[tuple[int, int, int, int, float]]] = {}
+        for gi, g in enumerate(groups):
+            entries, by_member = collect_bands(g)
+            g["local_entries"] = entries
+            for idx, items in by_member.items():
+                member_local_entries[idx] = items
+            if entries:
+                all_entries.extend([(*e, gi) for e in entries])
+        if not all_entries:
             continue
-        # Refuse implausible jumps (keep the original OCR box as a safe fallback).
-        if abs(ny0 - oy0) > 2.6 * font or abs(ny1 - oy1) > 2.6 * font:
+
+        # Canonicalize ink bands across all row groups in this column so that
+        # same physical band shares one index; use the widest supported box as
+        # representative (keeps correct x-span for valley detection).
+        clusters: list[dict] = []
+        for by0, by1, x0, x1, weight, gi in all_entries:
+            best = None
+            best_score = -1.0
+            for cl in clusters:
+                ov = min(by1, cl["y1"]) - max(by0, cl["y0"])
+                mh = max(1, min(by1 - by0, cl["y1"] - cl["y0"]))
+                near_equal = abs(by0 - cl["y0"]) <= 2 and abs(by1 - cl["y1"]) <= 2
+                if ov >= 0.55 * mh or near_equal:
+                    sc = max(ov / mh, 0.0)
+                    if sc > best_score:
+                        best, best_score = cl, sc
+            if best is None:
+                best = {"y0": by0, "y1": by1, "x0": x0, "x1": x1,
+                        "entries": [(by0, by1, x0, x1, weight)]}
+                clusters.append(best)
+            else:
+                best["entries"].append((by0, by1, x0, x1, weight))
+        def finalize_cluster(cl: dict) -> None:
+            rep = max(cl["entries"], key=lambda e: (e[4], e[1] - e[0]))
+            cl["y0"], cl["y1"], cl["x0"], cl["x1"] = rep[:4]
+            cl["weight"] = rep[4]
+            cl["valleys"] = split_valleys(cl["y0"], cl["y1"], cl["x0"], cl["x1"])
+            cap_h = max(1, int((cl["y1"] - cl["y0"]) // max(1.0, 0.65 * font)))
+            cl["cap"] = min(cap_h, len(cl["valleys"]) + 1)
+
+        for cl in clusters:
+            finalize_cluster(cl)
+        # A wide entry processed later can merge into only one of several
+        # narrow pre-existing clusters (e.g. options A/B/C/D each saw part of
+        # the same fraction row); collapse those duplicate clusters so every
+        # member maps to the canonical band chosen for the whole row group.
+        merged = True
+        while merged:
+            merged = False
+            clusters.sort(key=lambda c: (c["y0"], c["y1"]))
+            for i in range(len(clusters)):
+                for j in range(i + 1, len(clusters)):
+                    a, b = clusters[i], clusters[j]
+                    ov = min(a["y1"], b["y1"]) - max(a["y0"], b["y0"])
+                    mh = max(1, min(a["y1"] - a["y0"], b["y1"] - b["y0"]))
+                    near_equal = abs(a["y0"] - b["y0"]) <= 2 and abs(a["y1"] - b["y1"]) <= 2
+                    if ov >= 0.55 * mh or near_equal:
+                        a["entries"].extend(b["entries"])
+                        clusters.pop(j)
+                        finalize_cluster(a)
+                        merged = True
+                        break
+                if merged:
+                    break
+        clusters.sort(key=lambda c: (c["y0"], c["y1"]))
+
+        def cluster_id_for(by0: int, by1: int) -> int:
+            best_i, best_iou = -1, 0.0
+            for ci, cl in enumerate(clusters):
+                ov = min(by1, cl["y1"]) - max(by0, cl["y0"])
+                near_equal = abs(by0 - cl["y0"]) <= 2 and abs(by1 - cl["y1"]) <= 2
+                if ov <= 0 and not near_equal:
+                    continue
+                mh = max(1, min(by1 - by0, cl["y1"] - cl["y0"]))
+                if not near_equal and ov < 0.5 * mh:
+                    continue
+                union = max(by1, cl["y1"]) - min(by0, cl["y0"])
+                iou = max(ov, 0) / max(1, union)
+                if iou > best_iou:
+                    best_i, best_iou = ci, iou
+            return best_i
+
+        group_cids = []
+        member_cids: dict[int, set[int]] = {}
+        for gi, g in enumerate(groups):
+            cids = set()
+            for by0, by1, *_ in g["local_entries"]:
+                ci = cluster_id_for(by0, by1)
+                if ci >= 0:
+                    cids.add(ci)
+            group_cids.append(sorted(cids))
+        for idx, entries in member_local_entries.items():
+            mset = member_cids.setdefault(idx, set())
+            for by0, by1, *_ in entries:
+                ci = cluster_id_for(by0, by1)
+                if ci >= 0:
+                    mset.add(ci)
+
+        # Ordered DP: each row group picks a band index >= previous band.
+        # Reusing the same band is allowed only up to its valley capacity.
+        init_state = (-1, 0)
+        states: dict[tuple[int, int], float] = {init_state: 0.0}
+        backs: list[dict[tuple[int, int], tuple[tuple[int, int], int]]] = []
+        for gi, g in enumerate(groups):
+            cids = group_cids[gi]
+            ry0, ry1 = g["rep_y0"], g["rep_y1"]
+            gtxt = " ".join(str(out[idx].get("text", "")) for idx in g["indices"])
+            has_tall_content = any(tok in gtxt for tok in tall_tokens)
+            candidates = []
+            gx0 = min(float(out[idx]["x0"]) for idx in g["indices"])
+            gx1 = max(float(out[idx]["x1"]) for idx in g["indices"])
+            gxa, gxb = max(0, int(round(gx0))), min(W, int(round(gx1)))
+            for ci in cids:
+                uc, gap = band_cost(ry0, ry1, clusters[ci])
+                if gap > max_candidate_gap:
+                    continue
+                bh = float(clusters[ci]["y1"]) - float(clusters[ci]["y0"])
+                if bh < 3.0:
+                    continue
+                # A band whose ink spans only a couple of columns across the
+                # text row's width is a figure stroke / stray glyph (e.g. the
+                # apex of a geometry diagram), not a text row.
+                if gxb > gxa:
+                    bby0 = max(0, int(round(float(clusters[ci]["y0"]))))
+                    bby1 = min(H, int(round(float(clusters[ci]["y1"]))))
+                    if bby1 > bby0:
+                        bcols = (gray[bby0:bby1, gxa:gxb] < 170).any(axis=0)
+                        if bcols.size and (int(bcols.sum()) < 4 or float(bcols.mean()) < 0.07):
+                            continue
+                expected_h = max(ry1 - ry0, 1.45 * font) if has_tall_content else (ry1 - ry0)
+                uc += 0.40 * abs(bh - expected_h)
+                if bh > 1.45 * max(ry1 - ry0, 0.75 * font) and not has_tall_content:
+                    # A tall band (fraction/radical row) must not attract the
+                    # next ordinary text row that merely touches its bottom.
+                    uc += max(12.0, 1.2 * font)
+                if gap <= max_shift:
+                    candidates.append((ci, uc))
+            # Lexicographic objective: maximize the number of aligned rows
+            # first, then minimize unary alignment cost. A moderate skip cost
+            # is unsafe on systematically drifted columns: skipping one row
+            # lets every later row map to the previous (overlapping) band and
+            # looks locally cheaper, shifting the whole column one band up.
+            none_pen = 1e6 if candidates else 0.0
+            new_states: dict[tuple[int, int], float] = {}
+            back: dict[tuple[int, int], tuple[tuple[int, int], int]] = {}
+            # Option: keep original OCR y (skip alignment for this group).
+            for st, cost in states.items():
+                nc = cost + none_pen
+                prev = new_states.get(st)
+                if prev is None or nc < prev:
+                    new_states[st] = nc
+                    back[st] = (st, -1)
+            # Option: assign a candidate ink band.
+            for ci, uc in candidates:
+                band = clusters[ci]
+                cap = band["cap"]
+                for (last_b, used), cost in states.items():
+                    if ci < last_b:
+                        continue
+                    if ci == last_b:
+                        if last_b < 0 or used >= cap:
+                            continue
+                        nused = used + 1
+                    else:
+                        nused = 1
+                    ns = (ci, nused)
+                    nc = cost + uc
+                    prev = new_states.get(ns)
+                    if prev is None or nc < prev:
+                        new_states[ns] = nc
+                        back[ns] = ((last_b, used), ci)
+            states = new_states
+            backs.append(back)
+
+        if not states:
             continue
-        q["y0"], q["y1"] = ny0, ny1
-        aligned += 1
+        best_state = min(states, key=lambda st: (states[st], st[0]))
+        choices: list[int] = [-1] * len(groups)
+        st = best_state
+        for gi in range(len(groups) - 1, -1, -1):
+            prev_st, choice = backs[gi][st]
+            choices[gi] = choice
+            st = prev_st
+
+        # Group assignments by chosen band; split shared bands at real valleys.
+        band_groups: dict[int, list[int]] = {}
+        for gi, ci in enumerate(choices):
+            if ci >= 0:
+                band_groups.setdefault(ci, []).append(gi)
+        group_interval: dict[int, tuple[float, float]] = {}
+        for ci, gis in band_groups.items():
+            band = clusters[ci]
+            by0, by1 = float(band["y0"]), float(band["y1"])
+            if len(gis) == 1:
+                group_interval[gis[0]] = (by0, by1)
+                continue
+            shared_bands += 1
+            raw_top = groups[gis[0]]["rep_y0"]
+            raw_bot = groups[gis[-1]]["rep_y1"]
+            raw_span = max(1.0, raw_bot - raw_top)
+            valley_positions = band["valleys"]
+            used_valleys: set[int] = set()
+            bounds = [by0]
+            for k in range(1, len(gis)):
+                r_prev = groups[gis[k - 1]]["rep_y1"]
+                r_cur = groups[gis[k]]["rep_y0"]
+                mid = (r_prev + r_cur) / 2.0
+                target = by0 + (mid - raw_top) / raw_span * (by1 - by0)
+                if valley_positions:
+                    avail = [v for v in valley_positions if v not in used_valleys and v > bounds[-1] + 2]
+                    if avail:
+                        pick = min(avail, key=lambda v: abs(v - target))
+                        used_valleys.add(pick)
+                        bounds.append(float(pick))
+                        continue
+                bounds.append(min(by1 - 1.0, max(bounds[-1] + 1.0, round(target))))
+            bounds.append(by1)
+            for k, gi in enumerate(gis):
+                group_interval[gi] = (round(bounds[k]), round(bounds[k + 1]))
+
+        # Members inherit the group's aligned interval when their own local
+        # band candidates support that chosen band; formula/other sub-fragments
+        # without support keep their original y.
+        aligned_members: dict[int, set[int]] = {}
+        for gi, ci in enumerate(choices):
+            if ci < 0:
+                continue
+            gy0, gy1 = group_interval[gi]
+            for idx in groups[gi]["indices"]:
+                if ci in member_cids.get(idx, set()):
+                    aligned_members.setdefault(gi, set()).add(idx)
+
+        # Attach adjacent unclaimed small bands (superscripts, wrapped rows).
+        assigned_bands = set(choices) - {-1}
+        proposals = []
+        for gi, ci in enumerate(choices):
+            if ci < 0 or gi not in aligned_members:
+                continue
+            gy0, gy1 = group_interval[gi]
+            for lci in group_cids[gi]:
+                if lci in assigned_bands:
+                    continue
+                band = clusters[lci]
+                bh_lci = float(band["y1"]) - float(band["y0"])
+                gap = max(0.0, max(gy0, float(band["y0"])) - min(gy1, float(band["y1"])))
+                # Only fold in a genuinely tiny tail (superscript/fraction
+                # tip), never a diagram protrusion or a neighbouring text row.
+                if bh_lci <= max(4.0, 0.40 * font) and 0.0 <= gap <= min(gap_limit, max(3.0, 0.35 * font)):
+                    proposals.append((gap, gi, lci))
+        proposals.sort(key=lambda z: (z[0], z[1]))
+        for gap, gi, ci in proposals:
+            if ci in assigned_bands:
+                continue
+            gy0, gy1 = group_interval[gi]
+            band = clusters[ci]
+            ny0 = min(gy0, float(band["y0"]))
+            ny1 = max(gy1, float(band["y1"]))
+            g = groups[gi]
+            if abs(ny0 - g["rep_y0"]) > max_shift or abs(ny1 - g["rep_y1"]) > max_shift:
+                continue
+            group_interval[gi] = (ny0, ny1)
+            assigned_bands.add(ci)
+
+        for gi, idxs2 in aligned_members.items():
+            gy0, gy1 = group_interval[gi]
+            for idx in idxs2:
+                q = out[idx]
+                oy0, oy1 = original[idx]
+                my0, my1 = float(gy0), float(gy1)
+                # The cluster representative may come from a wider OCR line
+                # whose glyph tops/bottoms differ slightly from this side-by-side
+                # fragment (e.g. option C containing a tall fraction). Fold in
+                # this member's own contiguous ink bands so its fraction tail is
+                # not clipped while keeping tall figure/brace bands excluded.
+                for ly0, ly1, *_ in member_local_entries.get(idx, []):
+                    # Only fold in a tiny detached ink tail (fraction bar / glyph
+                    # tip); never absorb an adjacent text row that happens to
+                    # overlap this member's x-range (e.g. the section heading).
+                    if float(ly1) - float(ly0) > max(3.0, 0.35 * font):
+                        continue
+                    gap = max(0.0, max(my0, float(ly0)) - min(my1, float(ly1)))
+                    if gap <= max(2.0, 0.25 * font):
+                        my0 = min(my0, float(ly0))
+                        my1 = max(my1, float(ly1))
+                if abs(my0 - oy0) > max_shift or abs(my1 - oy1) > max_shift:
+                    continue
+                if abs(my0 - oy0) <= 0.05 * font and abs(my1 - oy1) <= 0.05 * font:
+                    continue
+                q["y0"], q["y1"] = my0, my1
+                aligned += 1
+
     return out, {"lines": len(qlines), "aligned": aligned,
-                 "font": font, "window_px": window}
+                 "font": font, "window_px": window,
+                 "columns": len(strips), "row_groups": groups_total,
+                 "shared_bands": shared_bands}
 
 
 def _snap_blocks_to_ink_safe(im: Image.Image, page_blocks: list[dict]) -> dict:
