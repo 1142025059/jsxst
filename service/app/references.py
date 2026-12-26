@@ -156,10 +156,13 @@ def save_task_annotation(task_id: int, questions: Any, source: str = "manual",
     if not normalized:
         raise ValueError("请至少框选一个有效的题目片段")
     ts = now_iso()
+    payload = dumps(normalized)
     with db() as conn:
         exists = conn.execute("SELECT id FROM tasks WHERE id=?", (task_id,)).fetchone()
         if not exists:
             raise ValueError("任务不存在")
+        prev = conn.execute("SELECT questions_json FROM task_annotations WHERE task_id=?", (task_id,)).fetchone()
+        content_changed = (prev is None) or (prev["questions_json"] != payload)
         conn.execute(
             """INSERT INTO task_annotations (task_id, questions_json, source, source_name, updated_at)
                VALUES (?, ?, ?, ?, ?)
@@ -168,16 +171,23 @@ def save_task_annotation(task_id: int, questions: Any, source: str = "manual",
                  source=excluded.source,
                  source_name=excluded.source_name,
                  updated_at=excluded.updated_at""",
-            (task_id, dumps(normalized), source or "manual", source_name or "", ts),
+            (task_id, payload, source or "manual", source_name or "", ts),
         )
     _CACHE.pop(task_id, None)
+    if content_changed:
+        from .evaluation import invalidate_task_evaluations
+        invalidate_task_evaluations(task_id)
     return get_task_reference(task_id) or {}
 
 
 def delete_task_annotation(task_id: int) -> dict[str, Any]:
     with db() as conn:
+        prev = conn.execute("SELECT id FROM task_annotations WHERE task_id=?", (task_id,)).fetchone()
         conn.execute("DELETE FROM task_annotations WHERE task_id=?", (task_id,))
     _CACHE.pop(task_id, None)
+    if prev is not None:
+        from .evaluation import invalidate_task_evaluations
+        invalidate_task_evaluations(task_id)
     return {"available": False, "task_id": task_id, "message": "该任务尚未标注"}
 
 

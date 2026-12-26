@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.client
 import io
 import json
@@ -287,11 +288,13 @@ def evaluate_run_strict(run_id: int) -> dict[str, Any]:
             raise ValueError("run 不存在")
         run = dict(run)
         task_id = int(run["task_id"])
+    ref_hash = current_reference_hash(task_id)
     ref = get_task_reference(task_id)
     if not ref or not ref.get("questions"):
         return {
             "available": False,
             "eval_version": EVAL_VERSION,
+            "reference_hash": ref_hash,
             "message": "该任务没有匹配的标准标注（仅 Task1–Task99 已录入）",
             "run_id": run_id,
             "task_id": task_id,
@@ -436,6 +439,7 @@ def evaluate_run_strict(run_id: int) -> dict[str, Any]:
     return {
         "available": True,
         "eval_version": EVAL_VERSION,
+        "reference_hash": ref_hash,
         "run_id": run_id,
         "task_id": task_id,
         "strategy": run.get("strategy"),
@@ -872,6 +876,67 @@ def _create_eval_row(task_id: int, run_id: int, llm_enabled: bool) -> int:
         return int(cur.lastrowid)
 
 
+# ---------------- reference-change cache invalidation ----------------
+
+def current_reference_hash(task_id: int) -> str:
+    """Content hash of the task's stored reference annotation (bypasses in-memory cache)."""
+    from .db import db
+    with db() as conn:
+        row = conn.execute("SELECT questions_json FROM task_annotations WHERE task_id=?", (int(task_id),)).fetchone()
+    raw = row["questions_json"] if row and row["questions_json"] else ""
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def invalidate_task_evaluations(task_id: int) -> int:
+    """Invalidate all cached/running evaluations of a task whose reference changed."""
+    from .db import db
+    with db() as conn:
+        cur = conn.execute(
+            "UPDATE run_evaluations SET status='invalidated' "
+            "WHERE task_id=? AND status IN ('pending','running','completed','unavailable')",
+            (int(task_id),),
+        )
+        return int(cur.rowcount or 0)
+
+
+def _row_ref_hash_and_check(d: dict[str, Any]) -> bool:
+    """Return True if an evaluation row was computed against the current reference.
+
+    Legacy completed rows without a recorded hash are lazily stamped with the
+    current hash (valid as long as no reference write happened since).  Rows
+    that fail the check are marked 'invalidated' in storage so they are never
+    reused as strict/LLM caches.
+    """
+    from .db import db
+    task_id = int(d["task_id"])
+    cur_hash = current_reference_hash(task_id)
+    res = d.get("_parsed_result")
+    if res is None and d.get("result_json"):
+        res = loads(d["result_json"], None)
+    if d.get("status") in ("pending", "running"):
+        # In-flight jobs store the hash in result_json only on completion; a manual
+        # reference write already flips their status to 'invalidated' via
+        # invalidate_task_evaluations, so still-active pending/running rows are current.
+        return True
+    stored_hash = (res or {}).get("reference_hash") if isinstance(res, dict) else None
+    if stored_hash is None:
+        if d.get("status") not in ("completed", "unavailable") or not isinstance(res, dict):
+            return False
+        # Lazy one-time stamp for pre-existing cache rows created before this feature.
+        res = dict(res)
+        res["reference_hash"] = cur_hash
+        with db() as conn:
+            conn.execute("UPDATE run_evaluations SET result_json=? WHERE id=? AND status IN ('completed','unavailable')",
+                         (dumps(res), int(d["id"])))
+        return True
+    if stored_hash == cur_hash:
+        return True
+    with db() as conn:
+        conn.execute("UPDATE run_evaluations SET status='invalidated' WHERE id=? AND status IN ('pending','running','completed','unavailable')",
+                     (int(d["id"]),))
+    return False
+
+
 def _latest_cached_row(run_id: int) -> dict[str, Any] | None:
     from .db import db
     with db() as conn:
@@ -881,11 +946,14 @@ def _latest_cached_row(run_id: int) -> dict[str, Any] | None:
     for r in rows:
         d = dict(r)
         if d.get("status") in ("pending", "running"):
-            return d
+            if _row_ref_hash_and_check(d):
+                return d
+            continue
         if d.get("status") in ("completed", "unavailable") and d.get("result_json"):
             res = loads(d["result_json"], None) or {}
             if res.get("eval_version") == EVAL_VERSION:
-                return d
+                if _row_ref_hash_and_check(d):
+                    return d
     return None
 
 
@@ -1132,6 +1200,13 @@ def get_evaluation(eval_id: int) -> dict[str, Any]:
             raise ValueError("评测记录不存在")
         d = dict(row)
     d["llm_enabled"] = bool(d.get("llm_enabled"))
+    if d.get("status") not in ("invalidated",) and not _row_ref_hash_and_check(d):
+        d["status"] = "invalidated"
+    if d.get("status") == "invalidated":
+        d["result"] = None
+        d.pop("result_json", None)
+        d["error"] = d.get("error") or "标准标注已修改，原评测缓存已失效，请重新评测"
+        return d
     d["result"] = loads(d.pop("result_json", None), None)
     return d
 
@@ -1158,9 +1233,16 @@ def get_batch(batch_id: str) -> dict[str, Any]:
     for r in rows:
         d = dict(r)
         d["llm_enabled"] = bool(d.get("llm_enabled"))
-        d["result"] = loads(d.pop("result_json", None), None)
+        if d.get("status") != "invalidated" and not _row_ref_hash_and_check(d):
+            d["status"] = "invalidated"
+        if d.get("status") == "invalidated":
+            d["result"] = None
+            d["error"] = "标准标注已修改，缓存失效"
+            d.pop("result_json", None)
+        else:
+            d["result"] = loads(d.pop("result_json", None), None)
         out.append(d)
-    done = sum(1 for x in out if x["status"] in ("completed", "unavailable", "failed"))
+    done = sum(1 for x in out if x["status"] in ("completed", "unavailable", "failed", "invalidated"))
     return {
         "batch_id": batch_id,
         "total": len(out),
@@ -1181,8 +1263,12 @@ def list_run_evaluations(run_id: int, limit: int = 20) -> list[dict[str, Any]]:
         d = dict(r)
         d["llm_enabled"] = bool(d.get("llm_enabled"))
         d["result"] = loads(d.pop("result_json", None), None)
-        # 旧版（按原始 bbox 中间态口径）结果不再展示/复用
+        # 旧版（按原始 bbox 中间态口径）或标准标注已修改的结果不再展示/复用
         if d.get("status") in ("completed", "unavailable") and (d["result"] or {}).get("eval_version") != EVAL_VERSION:
+            continue
+        if d.get("status") == "invalidated":
+            continue
+        if not _row_ref_hash_and_check({**d, "result_json": dumps(d["result"]) if d["result"] is not None else None}):
             continue
         out.append(d)
     return out[:limit]

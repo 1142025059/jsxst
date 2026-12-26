@@ -112,7 +112,7 @@ function fmtTime(iso) {
   } catch { return iso; }
 }
 function statusLabel(status) {
-  return status === 'success' ? '成功' : status === 'failed' ? '失败' : status === 'running' ? '运行中' : status === 'queued' ? '排队中' : (status || '—');
+  return status === 'success' ? '成功' : status === 'failed' ? '失败' : status === 'running' ? '运行中' : status === 'queued' ? '排队中' : status === 'invalidated' ? '已失效' : (status || '—');
 }
 function statusPill(status) {
   return `<span class="status-pill status-${escapeHtml(status || '')}">${escapeHtml(statusLabel(status))}</span>`;
@@ -3028,6 +3028,11 @@ function showEvaluationRecord(ev) {
     progress.classList.remove('hidden');
     progress.textContent = ev.llm_enabled ? 'LLM 复测进行中（仅复核严格未通过项，可能需要数十秒）…' : '评测进行中…';
     if (ev.result) wrap.innerHTML = `<div class="eval-meta-line">${escapeHtml(evalMetaLine(ev))}</div>${renderEvalDetailHtml(ev.result, ev)}`;
+    return;
+  }
+  if (ev.status === 'invalidated') {
+    progress.classList.add('hidden');
+    wrap.innerHTML = '<div class="error-box">标准标注已修改，原评测缓存已失效。请点击上方「评测」重新评测（需要 LLM 复核时再点「LLM 复测」）。</div>';
     return;
   }
   progress.classList.add('hidden');
