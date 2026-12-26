@@ -549,22 +549,48 @@ def _global_ocr_cache_key(p):
     return h.hexdigest()
 
 
-def _global_ocr_cache_read(p, dst):
+def _global_ocr_cache_path(p):
     if not GLOBAL_CACHE_DIR:
         return None
+    return Path(GLOBAL_CACHE_DIR) / f"{_global_ocr_cache_key(p)}.json"
+
+
+def _peek_global_ocr_cache(p):
+    """Read-only precheck for task-level 'all-hit or all-rerun' decision.
+
+    Returns the cached doc only when it has valid lines and a positive original OCR wall time
+    to reuse for timing; otherwise returns None (forcing a full-task OCR rerun).
+    """
+    cf = _global_ocr_cache_path(p)
+    if cf is None or not cf.exists():
+        return None
     try:
-        cf = Path(GLOBAL_CACHE_DIR) / f"{_global_ocr_cache_key(p)}.json"
-        if not cf.exists():
-            return None
         doc = json.loads(cf.read_text(encoding="utf8"))
         if not doc.get("lines") or doc.get("error"):
             return None
-        doc = dict(doc)
-        # Never double-count tokens/cost/API calls from a previous run's response.
+        w_sec = float(doc.get("wall_seconds") or doc.get("seconds") or 0.0)
+        if w_sec <= 0:
+            return None
+        return doc
+    except Exception:
+        return None
+
+
+def _global_ocr_cache_read(p, dst):
+    """Reuse cached OCR result AND its original OCR timing.
+
+    Never double-count tokens/cost/real API calls from a previous run's response,
+    but keep `seconds` and `wall_seconds` so timing statistics reflect a real OCR run.
+    """
+    doc_src = _peek_global_ocr_cache(p)
+    if doc_src is None:
+        return None
+    try:
+        doc = dict(doc_src)
+        orig_wall = float(doc.get("wall_seconds") or doc.get("seconds") or 0.0)
         doc["usage"] = {}
         doc["calls"] = 0
-        doc["seconds"] = 0.0
-        doc["wall_seconds"] = 0.0
+        doc["ocr_reused_wall_seconds"] = orig_wall
         doc["ocr_global_cache_hit"] = True
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf8")
@@ -573,8 +599,13 @@ def _global_ocr_cache_read(p, dst):
         return None
 
 
-def _global_ocr_cache_write(p, doc):
-    """First-write-wins atomic insert (os.link fails with FileExistsError if key already exists)."""
+def _global_ocr_cache_write(p, doc, overwrite=False):
+    """Write OCR doc to global cache.
+
+    - overwrite=False (default): first-write-wins atomic insert via os.link.
+    - overwrite=True (task-level full rerun): atomic replace so all pages of this
+      configuration in cache come from the SAME complete OCR run (no mixed generations).
+    """
     if not GLOBAL_CACHE_DIR or not isinstance(doc, dict) or doc.get("error") or not doc.get("lines"):
         return False
     import os
@@ -583,11 +614,27 @@ def _global_ocr_cache_write(p, doc):
         cf_dir.mkdir(parents=True, exist_ok=True)
         ck = _global_ocr_cache_key(p)
         cf = cf_dir / f"{ck}.json"
-        if cf.exists():
-            return False
-        clean_doc = {k: v for k, v in doc.items() if k != "ocr_global_cache_hit"}
+        clean_doc = {k: v for k, v in doc.items()
+                     if k not in ("ocr_global_cache_hit", "ocr_reused_wall_seconds")}
         tmp = cf_dir / f"{ck}.{os.getpid()}.{threading.get_ident()}.tmp"
         tmp.write_text(json.dumps(clean_doc, ensure_ascii=False, indent=2), encoding="utf8")
+        if overwrite:
+            for _ in range(4):
+                try:
+                    os.replace(str(tmp), str(cf))
+                    return True
+                except PermissionError:
+                    time.sleep(0.05)
+                except OSError:
+                    break
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+            return False
+        if cf.exists():
+            tmp.unlink(missing_ok=True)
+            return False
         try:
             os.link(str(tmp), str(cf))
             tmp.unlink(missing_ok=True)
@@ -609,18 +656,21 @@ def _global_ocr_cache_write(p, doc):
         return False
 
 
-def run_page(ti, pi, name):
+def run_page(ti, pi, name, force_rerun=False):
     tag = f"t{ti}_p{pi}"
     dst = OUT / f"{tag}_loc.json"
-    if dst.exists():
-        d = json.loads(dst.read_text(encoding="utf8"))
-        if d.get("lines") and not d.get("error"):
-            return dict(task=ti, page=pi, tag=tag, cached=True, lines=len(d["lines"]))
     p = INPUT / name
-    hit_doc = _global_ocr_cache_read(p, dst)
-    if hit_doc is not None:
-        return dict(task=ti, page=pi, tag=tag, cached=True, global_cache_hit=True,
-                    lines=len(hit_doc["lines"]), finish=hit_doc.get("finish"), seconds=0.0)
+    if not force_rerun:
+        if dst.exists():
+            d = json.loads(dst.read_text(encoding="utf8"))
+            if d.get("lines") and not d.get("error"):
+                return dict(task=ti, page=pi, tag=tag, cached=True, lines=len(d["lines"]),
+                            seconds=d.get("seconds"))
+        hit_doc = _global_ocr_cache_read(p, dst)
+        if hit_doc is not None:
+            return dict(task=ti, page=pi, tag=tag, cached=True, global_cache_hit=True,
+                        lines=len(hit_doc["lines"]), finish=hit_doc.get("finish"),
+                        seconds=hit_doc.get("seconds"))
     w, h = Image.open(p).size
     t0 = time.perf_counter(); content = ""
     last_err = None
@@ -629,7 +679,7 @@ def run_page(ti, pi, name):
             split_doc = _try_split_ocr(p, w, h, name)
             if split_doc:
                 dst.write_text(json.dumps(split_doc, ensure_ascii=False, indent=2), encoding="utf8")
-                _global_ocr_cache_write(p, split_doc)
+                _global_ocr_cache_write(p, split_doc, overwrite=force_rerun)
                 return dict(task=ti, page=pi, tag=tag, lines=len(split_doc["lines"]),
                             finish=split_doc["finish"], seconds=split_doc["seconds"], split=True)
         except Exception:
@@ -643,7 +693,7 @@ def run_page(ti, pi, name):
                        finish=finish, usage=data.get("usage"), request=r["request_meta"],
                        raw_text=content, calls=1)
             dst.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf8")
-            _global_ocr_cache_write(p, doc)
+            _global_ocr_cache_write(p, doc, overwrite=force_rerun)
             return dict(task=ti, page=pi, tag=tag, lines=len(lines), finish=finish, seconds=r["seconds"])
         except Exception as e:
             last_err = e
@@ -654,17 +704,71 @@ def run_page(ti, pi, name):
     return dict(task=ti, page=pi, tag=tag, error=doc["error"])
 
 
+def _run_task_full_rerun(ti, jobs_ti):
+    """Full-task OCR rerun: clear any stale per-page outputs and OCR every page live."""
+    for _, pi, _ in jobs_ti:
+        dst = OUT / f"t{ti}_p{pi}_loc.json"
+        try:
+            dst.unlink(missing_ok=True)
+        except Exception:
+            pass
+    summary = []
+    with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        futs = [ex.submit(run_page, ti, pi, name, True) for ti, pi, name in jobs_ti]
+        for f in as_completed(futs):
+            r = f.result()
+            r["cache_mode"] = "full_rerun"
+            summary.append(r)
+    summary.sort(key=lambda r: (r["task"], r["page"]))
+    return summary
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     jobs = [(ti, pi, name) for ti, imgs in TASKS.items() for pi, name in enumerate(imgs, 1)]
+    jobs_by_task = {}
+    for ti, pi, name in jobs:
+        jobs_by_task.setdefault(ti, []).append((ti, pi, name))
+
     summary = []
-    with ThreadPoolExecutor(max_workers=WORKERS) as ex:
-        futs = [ex.submit(run_page, *j) for j in jobs]
-        for f in as_completed(futs):
-            r = f.result(); summary.append(r)
-            print(r["tag"], "cached" if r.get("cached") else f"lines={r.get('lines')} finish={r.get('finish')} sec={r.get('seconds')} err={r.get('error')}", flush=True)
+    cache_modes = {}
+    for ti in sorted(jobs_by_task):
+        jobs_ti = jobs_by_task[ti]
+        # Per-task rule: either ALL pages hit the global cache, or ALL pages rerun OCR live.
+        prechecked = [GLOBAL_CACHE_DIR is not None and _peek_global_ocr_cache(INPUT / name) is not None
+                      for _, _, name in jobs_ti]
+        task_rows = None
+        if all(prechecked) and jobs_ti:
+            task_rows = []
+            for t_i, p_i, name in jobs_ti:
+                tag = f"t{t_i}_p{p_i}"
+                hit_doc = _global_ocr_cache_read(INPUT / name, OUT / f"{tag}_loc.json")
+                if hit_doc is None:
+                    task_rows = None
+                    break
+                task_rows.append(dict(task=t_i, page=p_i, tag=tag, cached=True, global_cache_hit=True,
+                                      lines=len(hit_doc["lines"]), finish=hit_doc.get("finish"),
+                                      seconds=hit_doc.get("seconds"), cache_mode="full_hit"))
+            if task_rows is not None:
+                task_rows.sort(key=lambda r: (r["task"], r["page"]))
+                cache_modes[str(ti)] = "full_hit"
+                summary.extend(task_rows)
+                print(f"task t{ti}: OCR global cache FULL HIT ({len(task_rows)}/{len(jobs_ti)} pages, "
+                      f"0 API calls, original OCR timing reused)", flush=True)
+                continue
+
+        # Any miss (or invalid cached timing) -> full-task rerun (never partial hit).
+        cache_modes[str(ti)] = "full_rerun"
+        rerun_rows = _run_task_full_rerun(ti, jobs_ti)
+        summary.extend(rerun_rows)
+        for r in rerun_rows:
+            print(r["tag"], f"lines={r.get('lines')} finish={r.get('finish')} sec={r.get('seconds')} err={r.get('error')}",
+                  flush=True)
+        print(f"task t{ti}: OCR FULL RERUN ({len(rerun_rows)} pages rerun live after partial/zero cache hit)", flush=True)
+
     summary.sort(key=lambda r: (r["task"], r["page"]))
-    (OUT / "summary.json").write_text(json.dumps(dict(rows=summary), ensure_ascii=False, indent=2), encoding="utf8")
+    (OUT / "summary.json").write_text(
+        json.dumps(dict(rows=summary, cache_modes=cache_modes), ensure_ascii=False, indent=2), encoding="utf8")
     errs = [r for r in summary if r.get("error")]
     print("OCR DONE", len(summary), "errors", len(errs), flush=True)
 

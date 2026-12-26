@@ -74,6 +74,10 @@ def process_run(run_id: int) -> None:
             usage_records = getattr(exc, "usage") or []
 
     duration_ms = round((time.perf_counter() - t0) * 1000)
+    if result is not None and isinstance(result.meta, dict):
+        # OCR result reuse must also reuse the original OCR wall time in total run duration,
+        # so reported run timing reflects a full OCR run instead of getting an artificial speedup.
+        duration_ms += max(0, int(result.meta.get("ocr_reused_wall_ms") or 0))
     finished_at = now_iso()
     totals = _summarize_usage(usage_records)
 

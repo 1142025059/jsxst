@@ -151,11 +151,13 @@ def _run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] |
         m_ocr.main()
     except Exception as exc:
         raise StrategyError(f"工作流 OCR 阶段异常: {type(exc).__name__}: {exc}") from exc
-    stage_timings_ms["ocr"] = round((time.perf_counter() - t0) * 1000)
+    ocr_real_wall_ms = round((time.perf_counter() - t0) * 1000)
+    stage_timings_ms["ocr"] = ocr_real_wall_ms
 
     q_prompt = q_completion = q_total = 0
     q_seconds = 0.0
     q_call_seconds: list[float] = []
+    q_wall_seconds: list[float] = []
     q_calls = 0
     q_split_pages = 0
     ocr_errors: list[str] = []
@@ -178,10 +180,19 @@ def _run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] |
         page_seconds = float(doc.get("seconds") or 0.0)
         q_seconds += page_seconds
         q_call_seconds.append(page_seconds)
+        q_wall_seconds.append(float(doc.get("wall_seconds") or page_seconds or 0.0))
         q_calls += int(doc.get("calls") or 1)
         if doc.get("split"):
             q_split_pages += 1
         ocr_lines += len(doc.get("lines") or [])
+    # Per-task OCR rule: either all pages hit global cache (reuse results AND original OCR timing)
+    # or all pages rerun OCR live (actual wall time already contains full OCR).
+    ocr_cache_mode = "full_hit" if (total_pages > 0 and ocr_global_cache_hits == total_pages) else "full_rerun"
+    ocr_reused_wall_ms = 0
+    if ocr_cache_mode == "full_hit":
+        # Parallel page OCR wall time is bounded by the slowest page's original wall_seconds.
+        ocr_reused_wall_ms = round(max(q_wall_seconds or [0.0]) * 1000)
+        stage_timings_ms["ocr"] = ocr_real_wall_ms + ocr_reused_wall_ms
     q_cost = qwen_cost_cny(q_prompt, q_completion)
     q_max_seconds = max(q_call_seconds) if q_call_seconds else 0.0
     q_min_seconds = min(q_call_seconds) if q_call_seconds else 0.0
@@ -198,12 +209,15 @@ def _run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] |
         detail={"pages": total_pages, "ocr_lines": ocr_lines, "errors": ocr_errors,
                 "split_accel": ocr_split_accel, "split_pages": q_split_pages,
                 "ocr_global_cache_hits": ocr_global_cache_hits,
+                "ocr_cache_mode": ocr_cache_mode,
+                "ocr_real_wall_ms": ocr_real_wall_ms,
+                "ocr_reused_wall_ms": ocr_reused_wall_ms,
                 "split_calls": max(0, q_calls - total_pages),
                 "min_call_seconds": round(q_min_seconds, 3),
                 "max_call_seconds": round(q_max_seconds, 3),
                 "sum_call_seconds": round(q_seconds, 3),
                 "stage_wall_ms": stage_timings_ms["ocr"],
-                "pricing_note": "按 qwen3.5-ocr 估算价 输入 ¥0.5/M、输出 ¥2/M token 统计。"},
+                "pricing_note": "按 qwen3.5-ocr 估算价 输入 ¥0.5/M、输出 ¥2/M token 统计；缓存命中复用结果与原 OCR 耗时，不重复计 token/费用/API 调用次数。"},
     )
     usage_records.append(q_usage)
     if ocr_errors:
@@ -519,13 +533,19 @@ def _run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] |
     if not questions:
         raise StrategyError("工作流清洗结果中没有有效坐标", usage_records)
 
-    stage_timings_ms["total"] = round((time.perf_counter() - t_all) * 1000)
+    total_real_wall_ms = round((time.perf_counter() - t_all) * 1000)
+    stage_timings_ms["total_real_wall"] = total_real_wall_ms
+    stage_timings_ms["total"] = total_real_wall_ms + ocr_reused_wall_ms
     return StrategyResult(
         questions=questions,
         usage=usage_records,
         total_pages=total_pages,
         meta={
             "stages_ms": stage_timings_ms,
+            "ocr_cache_mode": ocr_cache_mode,
+            "ocr_real_wall_ms": ocr_real_wall_ms,
+            "ocr_reused_wall_ms": ocr_reused_wall_ms,
+            "total_real_wall_ms": total_real_wall_ms,
             "ocr_pages": total_pages,
             "ocr_lines": ocr_lines,
             "candidate_blocks": len(blocks),
