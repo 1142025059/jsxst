@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 import re
+import math
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -771,6 +772,258 @@ def _realign_ocr_lines_to_ink(im: Image.Image, qlines: list[dict], font: int):
                  "shared_bands": shared_bands}
 
 
+_HANGING_QSTART_RE = re.compile(r"^\s*\d{1,3}\s*[\.．、]\s*(?:\D|$)")
+
+
+def _refine_hanging_indent_lines(im: Image.Image, raw_qlines: list[dict],
+                                 base_qlines: list[dict], font: int):
+    """Repair column row assignments under hanging-indent layout with OCR line dropouts.
+
+    OCR location models on split chunks can omit wrapped continuation lines and
+    emit evenly spaced hallucinated y boxes.  Plain nearest-band alignment then
+    pulls question N+1 onto question N's continuation line, cascading through the
+    rest of the column and leaving true stem lines as unowned figure ink.
+
+    In hanging-indent exam typography, question-start rows begin near the column
+    left margin while continuation rows are indented by ~1-1.5 glyphs relative to
+    the immediately preceding ink band.  When a column shows this structure and
+    contains >=2 numbered OCR line groups, align wide text groups monotonically
+    with the hard rule that question-number groups bind only to non-continuation
+    (margin-start) bands and distinct groups never share a band.  Unclaimed
+    continuation bands immediately below a matched question start are folded into
+    that text block so their real ink is cleared as owned text instead of being
+    left behind as deletable figure fragments.
+    """
+    gray = np.array(im.convert("L"))
+    H, W = gray.shape
+    out = [dict(q) for q in base_qlines]
+    changed = 0
+    for si, (sa, sb) in enumerate(_find_column_strips(gray)):
+        sa_i, sb_i = max(0, int(sa)), min(W, int(sb))
+        if sb_i - sa_i < 100:
+            continue
+        bands = []
+        for y0, y1 in _find_ink_bands(gray, sa_i + 4, sb_i - 4, 0, H, min_ink=2, gap_merge=1):
+            bh = y1 - y0
+            if bh < max(5.0, 0.45 * font) or bh > 2.5 * font:
+                continue
+            sub = (gray[y0:y1, sa_i + 4:sb_i - 4] < 170)
+            cols = np.where(sub.any(axis=0))[0]
+            if not cols.size:
+                continue
+            ix0 = int(sa_i + 4 + cols.min())
+            ix1 = int(sa_i + 4 + cols.max())
+            if ix1 - ix0 < max(50.0, 3.2 * font):
+                continue
+            bands.append(dict(y0=float(y0), y1=float(y1), ix0=ix0, ix1=ix1, cont=False))
+        if len(bands) < 5:
+            continue
+        for i in range(1, len(bands)):
+            p, c = bands[i - 1], bands[i]
+            if (c["ix0"] - p["ix0"] >= max(10.0, 0.7 * font)
+                    and 0 <= c["y0"] - p["y1"] <= max(10.0, 0.6 * font)):
+                c["cont"] = True
+        cont_n = sum(1 for b in bands if b["cont"])
+        if cont_n < 2 or (len(bands) - cont_n) < 3:
+            continue
+
+        idxs = []
+        for i, q in enumerate(raw_qlines):
+            x0, x1 = float(q["x0"]), float(q["x1"])
+            y0, y1 = float(q["y0"]), float(q["y1"])
+            if x1 - x0 < max(50.0, 3.2 * font) or y1 - y0 < 2:
+                continue
+            xc = (x0 + x1) / 2.0
+            if sa_i <= xc < sb_i:
+                idxs.append(i)
+        idxs.sort(key=lambda i: ((raw_qlines[i]["y0"] + raw_qlines[i]["y1"]) / 2.0,
+                                 raw_qlines[i]["x0"]))
+        groups: list[dict] = []
+        for i in idxs:
+            y0, y1 = float(raw_qlines[i]["y0"]), float(raw_qlines[i]["y1"])
+            placed = False
+            for g in groups:
+                yov = min(y1, g["y1"]) - max(y0, g["y0"])
+                ca, cb = (y0 + y1) / 2.0, (g["y0"] + g["y1"]) / 2.0
+                if yov > 0.5 * min(y1 - y0, g["y1"] - g["y0"]) or abs(ca - cb) <= max(4.0, 0.4 * font):
+                    g["idxs"].append(i)
+                    g["y0"] = float(np.median([raw_qlines[j]["y0"] for j in g["idxs"]]))
+                    g["y1"] = float(np.median([raw_qlines[j]["y1"] for j in g["idxs"]]))
+                    placed = True
+                    break
+            if not placed:
+                groups.append(dict(idxs=[i], y0=y0, y1=y1))
+        for g in groups:
+            left_i = min(g["idxs"], key=lambda j: float(raw_qlines[j]["x0"]))
+            g["qstart"] = bool(_HANGING_QSTART_RE.match(str(raw_qlines[left_i].get("text", ""))))
+        if sum(1 for g in groups if g["qstart"]) < 2:
+            continue
+        # Only intervene in this strip when the existing alignment actually
+        # mis-snapped a question-number row onto a continuation band; otherwise
+        # leave the strip completely untouched (zero-regression guard).
+        mis_snapped = False
+        for gi_m, gm in enumerate(groups):
+            if not gm["qstart"]:
+                continue
+            by0_b = min(float(base_qlines[idx]["y0"]) for idx in gm["idxs"])
+            by1_b = max(float(base_qlines[idx]["y1"]) for idx in gm["idxs"])
+            bc_b = (by0_b + by1_b) / 2.0
+            for b in bands:
+                if b["cont"] and (b["y0"] - 2 <= bc_b <= b["y1"] + 2):
+                    mis_snapped = True
+                    break
+            if mis_snapped:
+                break
+        if not mis_snapped:
+            continue
+        # Monotonic group-to-band DP.  Question-number groups must bind to
+        # margin-start (non-cont) bands; never skip a question-number group if
+        # non-cont bands exist.  Unary cost combines position distance with
+        # text-length vs physical ink-width compatibility (content length is
+        # far more reliable than hallucinated y coordinates under line dropout).
+        nG, nB = len(groups), len(bands)
+        INF = 1e12
+
+        def est_text_w(txt: str) -> float:
+            clean = re.sub(r"\\[a-zA-Z]+", "X", txt)
+            clean = re.sub(r"[{}$\s\\]", "", clean)
+            han = sum(1 for ch in clean if "\u4e00" <= ch <= "\u9fff")
+            other = max(0, len(clean) - han)
+            return (han + 0.55 * other) * font
+
+        for g in groups:
+            gtxt = " ".join(str(raw_qlines[j].get("text", "")) for j in g["idxs"])
+            g["est_w"] = est_text_w(gtxt)
+
+        dp: list[dict[int, float]] = [dict() for _ in range(nG + 1)]
+        back: list[dict[int, tuple[int, int]]] = [{} for _ in range(nG + 1)]
+        dp[0][0] = 0.0
+        for g in range(1, nG + 1):
+            gr = groups[g - 1]
+            for state, cost0 in dp[g - 1].items():
+                prev_l = state - 1
+                skip_cost = 110.0 if gr["qstart"] else 45.0
+                if cost0 + skip_cost < dp[g].get(state, INF):
+                    dp[g][state] = cost0 + skip_cost
+                    back[g][state] = (prev_l, -1)
+                for bi in range(prev_l + 1, nB):
+                    b = bands[bi]
+                    if gr["qstart"] and b["cont"]:
+                        continue
+                    bc, rc = (b["y0"] + b["y1"]) / 2.0, (gr["y0"] + gr["y1"]) / 2.0
+                    gap = max(0.0, max(gr["y0"], b["y0"]) - min(gr["y1"], b["y1"]))
+                    bw = max(20.0, float(b["ix1"] - b["ix0"]))
+                    wr = abs(math.log(max(10.0, gr["est_w"]) / bw))
+                    c = 0.25 * abs(bc - rc) + 0.35 * gap + 28.0 * wr
+                    if c >= 85.0:
+                        continue
+                    ns = bi + 1
+                    if cost0 + c < dp[g].get(ns, INF):
+                        dp[g][ns] = cost0 + c
+                        back[g][ns] = (prev_l, bi)
+        if not dp[nG]:
+            continue
+        last_state = min(dp[nG], key=lambda s: dp[nG][s])
+        choices = [-1] * nG
+        st = last_state
+        for g in range(nG, 0, -1):
+            prev_st, bi = back[g][st]
+            choices[g - 1] = bi
+            st = prev_st + 1
+
+        assigned = {ci for ci in choices if ci >= 0}
+        intervals: dict[int, list[float]] = {}
+        for gi, ci in enumerate(choices):
+            if ci < 0:
+                continue
+            b = bands[ci]
+            ny0, ny1 = float(b["y0"]), float(b["y1"])
+            gx0 = min(float(raw_qlines[j]["x0"]) for j in groups[gi]["idxs"])
+            gx1 = max(float(raw_qlines[j]["x1"]) for j in groups[gi]["idxs"])
+            nx0 = max(float(sa_i), min(gx0, float(b["ix0"])))
+            nx1 = min(float(sb_i), max(gx1, float(b["ix1"])))
+            nx1 = min(nx1, gx1 + 3.0 * font)
+            if groups[gi]["qstart"] and not b["cont"]:
+                # absorb unassigned continuation bands that follow this band
+                # before the next assigned band (missing continuation OCR rows)
+                later = [c for c in assigned if c > ci]
+                bound = min(later) if later else nB
+                cur_y1 = ny1
+                for lci in range(ci + 1, bound):
+                    lb = bands[lci]
+                    if not lb["cont"] or lci in assigned:
+                        break
+                    if not (0.0 <= lb["y0"] - cur_y1 <= max(10.0, 0.6 * font)):
+                        break
+                    ny1 = max(ny1, float(lb["y1"]))
+                    cur_y1 = lb["y1"]
+                    nx0 = min(nx0, max(float(sa_i), float(lb["ix0"])))
+                    nx1 = min(float(sb_i), max(nx1, float(lb["ix1"])))
+                    assigned.add(lci)
+            intervals[gi] = [nx0, ny0, nx1, ny1]
+        # Reject any proposed box that collides vertically/horizontally with a
+        # neighbouring line that keeps its base position (e.g. narrow option
+        # rows not in groups, or another group's box).  Conflicting entries
+        # revert to base_qlines instead of creating overlapping blocks.
+        member_to_gi = {idx: gi for gi, gr in enumerate(groups) for idx in gr["idxs"]}
+
+        def boxes_collide(bx, ox0, oy0, ox1, oy1):
+            if ox1 - ox0 < 3 or oy1 - oy0 < 2:
+                return False
+            xov = min(bx[2], ox1) - max(bx[0], ox0)
+            yov = min(bx[3], oy1) - max(bx[1], oy0)
+            bh_self = max(1.0, bx[3] - bx[1])
+            bh_o = max(1.0, oy1 - oy0)
+            return xov > 0.4 * min(bx[2] - bx[0], ox1 - ox0) and yov > 0.35 * min(bh_self, bh_o)
+
+        active = set(intervals.keys())
+        while active:
+            drop = set()
+            sorted_act = sorted(active, key=lambda g: intervals[g][1])
+            for gi in sorted_act:
+                if gi in drop:
+                    continue
+                bx = intervals[gi]
+                bad = False
+                for idx2, qb in enumerate(base_qlines):
+                    og = member_to_gi.get(idx2)
+                    if og == gi or (og is not None and og in active and og not in drop):
+                        continue
+                    ox0, oy0, ox1, oy1 = (float(qb[k]) for k in ("x0", "y0", "x1", "y1"))
+                    if boxes_collide(bx, ox0, oy0, ox1, oy1):
+                        bad = True
+                        break
+                if not bad:
+                    for gj in sorted_act:
+                        if gj <= gi or gj in drop:
+                            continue
+                        if boxes_collide(bx, intervals[gj][0], intervals[gj][1], intervals[gj][2], intervals[gj][3]):
+                            # keep earlier-in-reading-order entry, drop later conflicting one
+                            drop.add(gj)
+                if bad:
+                    drop.add(gi)
+            if not drop:
+                break
+            active -= drop
+
+        final_boxes = {gi: intervals[gi] for gi in active}
+
+        for gi, box in final_boxes.items():
+            nx0, ny0, nx1, ny1 = box
+            multi = len(groups[gi]["idxs"]) > 1
+            for idx in groups[gi]["idxs"]:
+                q = out[idx]
+                oy0, oy1 = float(q["y0"]), float(q["y1"])
+                if abs(oy0 - ny0) <= 1 and abs(oy1 - ny1) <= 1 and not (
+                        not multi and (abs(q["x0"] - nx0) > 1 or abs(q["x1"] - nx1) > 1)):
+                    continue
+                q["y0"], q["y1"] = float(round(ny0)), float(round(ny1))
+                if not multi:
+                    q["x0"], q["x1"] = float(round(nx0)), float(round(nx1))
+                changed += 1
+    return out, changed
+
+
 def _snap_blocks_to_ink_safe(im: Image.Image, page_blocks: list[dict]) -> dict:
     """Ink-aware snap with dense-line guards.
 
@@ -947,7 +1200,10 @@ def build_candidates_no_columns(work: Path, input_dir: Path, images: list[str], 
             qlines.append(dict(x0=x0, y0=y0, x1=x1, y1=y1, text=ln["text"]))
         hs = sorted(y1 - y0 for q in qlines if len(q.get("text", "").strip()) > 2)
         font = int(np.median(hs)) if hs else 28
+        raw_ref = [dict(q) for q in qlines]
         qlines, align_stat = _realign_ocr_lines_to_ink(im, qlines, font)
+        qlines, hi_changed = _refine_hanging_indent_lines(im, raw_ref, qlines, font)
+        align_stat["hanging_indent_fixed"] = hi_changed
         alignment_stats.append({"page": pi, **align_stat})
         page_blocks = _build_page_blocks_no_columns(bc, bcs, v6, im, qlines, font, pi)
         page_blocks, _sf_stats, dropped = bcs.split_absorb_furniture(im, page_blocks)
@@ -1427,7 +1683,29 @@ def _protect_adjacent_formula_fragments(removed, rec, by_id):
         if not b or b.get("kind") != "figure":
             continue
         th = heights.get(b.get("page"), fallback)
-        if _formula_fragment_text_hits(b, kept_text, th):
+        same_row_inline = False
+        if b.get("kind") == "figure":
+            bw = max(0.0, float(b["x1"]) - float(b["x0"]))
+            bh = max(1.0, float(b["y1"]) - float(b["y0"]))
+            bc = (float(b["y0"]) + float(b["y1"])) / 2.0
+            if bh <= 1.5 * th and bw <= 8.0 * th:
+                # Short glyph/option-sized figure block sitting on the exact
+                # same visual line as >=2 kept text blocks (e.g. an option word
+                # missed by OCR between (A).. and (C)..).  Deleting it erases a
+                # character/option stroke that cannot be recovered later.
+                same_row_hits = 0
+                for t in kept_text:
+                    tth = max(1.0, float(t["y1"]) - float(t["y0"]))
+                    yov = min(float(b["y1"]), float(t["y1"])) - max(float(b["y0"]), float(t["y0"]))
+                    tc = (float(t["y0"]) + float(t["y1"])) / 2.0
+                    if not (yov >= 0.5 * min(bh, tth) or abs(bc - tc) <= 0.35 * th):
+                        continue
+                    gx = max(0.0, max(float(b["x0"]), float(t["x0"])) -
+                             min(float(b["x1"]), float(t["x1"])))
+                    if gx <= max(6.0 * th, 90.0):
+                        same_row_hits += 1
+                same_row_inline = same_row_hits >= 2
+        if _formula_fragment_text_hits(b, kept_text, th) or same_row_inline:
             removed.discard(bid)
             protected.append(bid)
     return removed, sorted(protected)
