@@ -38,6 +38,8 @@ from .common import (
 )
 
 SCRIPTS = PROJECT_ROOT / "scripts" / "A1-64"
+PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
+GROUP_PROMPT_FILE = PROMPT_DIR / "grouping_v3_3.txt"
 _TASKS_FILE_LOCK = threading.Lock()
 
 
@@ -224,7 +226,7 @@ def _run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] |
         m_group.INPUT = input_dir
         m_group.CANDS = work / "candidates"
         m_group.OUT_DIR = group_out
-        m_group.PROMPT_FILE = SCRIPTS / "prompt_v3_2.txt"
+        m_group.PROMPT_FILE = GROUP_PROMPT_FILE
         m_group.SCHEMA_FILE = SCRIPTS / "schema.json"
         m_group.TASKS = tasks
         m_group.PARAMS = {"thinking": {"type": "enabled" if deepseek_thinking else "disabled"}}

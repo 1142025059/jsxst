@@ -98,6 +98,7 @@ Worker 进程（python -m app.worker，asyncio 调度 + 有界运行线程池）
      - 提交接口不自动重试，避免重复计费；同一 `JobId` 轮询查询不计费。
    - `workflow_7bad`：A1-67 + A1-68 切题工作流（同步策略管线，由异步 Worker 调度并发执行）。
      - `qwen3.5-ocr` 全页行级 OCR → 不分栏候选块与伪图示过滤 → `deepseek-flash` thinking 语义分组（候选表不含栏号）→ 空间聚类片段 + 规则扩框 + `deepseek-flash` 全块 VLM 清洗 → 全局重复墨迹校验与擦除（A1-68，保守保护，无参考标注）；
+     - 提示词与确定性规则均为通用策略，不针对单卷硬编码：分组/清洗提示词位于 `service/app/strategies/prompts/`；分组后会把与唯一题行同行紧邻的 ignored 细小公式残片（括号/分数/根式碎片）召回；清洗前给出同行紧邻公式残片几何提示，清洗后保护与保留文字同行的细公式残片、当前题首个题号/题干锚点，并阻止删空全部可见正文；
      - 每次运行使用独立工作目录 `service/data/runs/run_<id>/workflow`，不会覆盖历史结果；重复墨迹清理后的裁图写入 `clean/crops/predicted_dup/`，并保留 `clean/crops/predicted/` 原图与 `clean/dup_check/decisions.json`。
 3. **异步运行**
    - `POST /api/tasks/{id}/runs` 创建 `queued` 状态的 `parsing_runs` 记录并立即返回 `202`；

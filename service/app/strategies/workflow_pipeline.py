@@ -11,6 +11,7 @@ No OCR/VLM/judge evaluation is done here; callers pass credentials and workers.
 """
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import os
@@ -28,6 +29,8 @@ from ..config import PROJECT_ROOT
 
 SCRIPTS = PROJECT_ROOT / "scripts"
 A64 = SCRIPTS / "A1-64"
+PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
+CLEAN_PROMPT_FILE = PROMPT_DIR / "clean_v2.txt"
 
 
 def _load(path: Path, name: str):
@@ -1288,42 +1291,178 @@ def _clean_result_suspicious(number, removed, owned_visible, by_id, obj, err) ->
     return None
 
 
+def _text_height_by_page(blocks) -> tuple[dict[int, float], float]:
+    """Median text-line height per page plus global fallback."""
+    vals: dict[int, list[float]] = {}
+    all_vals: list[float] = []
+    for b in blocks:
+        if b.get("kind") != "text":
+            continue
+        h = float(b["y1"]) - float(b["y0"])
+        if h <= 3:
+            continue
+        page = int(b.get("page") or 0)
+        vals.setdefault(page, []).append(h)
+        all_vals.append(h)
+    out = {p: float(np.median(v)) for p, v in vals.items()}
+    fallback = float(np.median(all_vals)) if all_vals else 18.0
+    return out, fallback
+
+
+def _is_thin_formula_fragment(b: dict, text_h: float) -> bool:
+    """Whether a figure block is formula-typography-sized, not a real diagram.
+
+    Matches both narrow vertical marks (braces, brackets, radicals, bars) and
+    thin horizontal marks (fraction bars, fraction lines, short rules).
+    """
+    w = max(0.0, float(b["x1"]) - float(b["x0"]))
+    h = max(0.0, float(b["y1"]) - float(b["y0"]))
+    if w <= 0 or h <= 0:
+        return False
+    th = max(8.0, float(text_h))
+    vertical_mark = (w <= max(8.0, 0.85 * h)
+                     and h <= max(2.2 * th, 20.0)
+                     and w <= max(1.2 * th, 10.0))
+    horizontal_mark = (h <= max(6.0, 0.35 * th)
+                       and w <= max(3.5 * th, 40.0))
+    return vertical_mark or horizontal_mark
+
+
+def _formula_fragment_text_hits(b: dict, text_blocks: list[dict], text_h: float) -> list[tuple[float, dict]]:
+    """Kept text blocks on the same visual row, horizontally adjacent to b."""
+    if b.get("kind") != "figure" or not _is_thin_formula_fragment(b, text_h):
+        return []
+    th = max(8.0, float(text_h))
+    bh = max(1.0, float(b["y1"]) - float(b["y0"]))
+    bc = (float(b["y0"]) + float(b["y1"])) / 2.0
+    hits = []
+    for t in text_blocks:
+        if t.get("kind") != "text" or t.get("page") != b.get("page"):
+            continue
+        tth = max(1.0, float(t["y1"]) - float(t["y0"]))
+        yov = min(float(b["y1"]), float(t["y1"])) - max(float(b["y0"]), float(t["y0"]))
+        tc = (float(t["y0"]) + float(t["y1"])) / 2.0
+        if not (yov >= 0.25 * min(bh, tth) or abs(bc - tc) <= max(5.0, 0.6 * th)):
+            continue
+        gap = max(0.0, max(float(b["x0"]), float(t["x0"])) -
+                  min(float(b["x1"]), float(t["x1"])))
+        if gap <= max(6.0, 0.85 * th):
+            hits.append((gap + 0.1 * abs(bc - tc), t))
+    hits.sort(key=lambda x: x[0])
+    return hits
+
+
+def _repair_ignored_formula_fragments(grouping: dict, blocks: list[dict],
+                                      page_number_ids: set[str]):
+    """Rescue ignored tiny formula fragments adjacent to exactly one question row.
+
+    Grouping VLM occasionally puts a narrow brace/bracket/fraction bar into
+    ``ignored_blocks`` even though it touches a question's text line.  This
+    deterministic post-rule reattaches such a fragment only when the same-row
+    hit is unambiguous (exactly one question), leaving all other ignored blocks
+    untouched.  Returns (repaired_grouping, repair_records).
+    """
+    fixed = copy.deepcopy(grouping)
+    by_id = {b["id"]: b for b in blocks}
+    heights, fallback = _text_height_by_page(blocks)
+    questions = fixed.get("questions") or []
+    ignored = list(fixed.get("ignored_blocks") or [])
+    q_texts: list[tuple[int, dict]] = []
+    for qi, q in enumerate(questions):
+        for bid in q.get("block_ids") or []:
+            b = by_id.get(bid)
+            if b and b.get("kind") == "text" and bid not in page_number_ids:
+                q_texts.append((qi, b))
+    repairs = []
+    kept_ignored = []
+    for bid in ignored:
+        b = by_id.get(bid)
+        if not b or b.get("kind") != "figure" or bid in page_number_ids:
+            kept_ignored.append(bid)
+            continue
+        th = heights.get(b.get("page"), fallback)
+        if not _is_thin_formula_fragment(b, th):
+            kept_ignored.append(bid)
+            continue
+        hits: dict[int, float] = {}
+        for qi, t in q_texts:
+            if t.get("page") != b.get("page"):
+                continue
+            same = _formula_fragment_text_hits(b, [t], th)
+            if same:
+                hits[qi] = min(hits.get(qi, 1e9), same[0][0])
+        if len(hits) != 1:
+            kept_ignored.append(bid)
+            continue
+        qi = next(iter(hits))
+        q = questions[qi]
+        if bid not in q.setdefault("block_ids", []):
+            q["block_ids"].append(bid)
+        repairs.append(dict(block_id=bid, page=b.get("page"),
+                            to_question_no=q.get("number"),
+                            reason="thin_formula_fragment_adjacent_text",
+                            score=round(hits[qi], 2)))
+    fixed["ignored_blocks"] = kept_ignored
+    return fixed, repairs
+
+
 def _protect_adjacent_formula_fragments(removed, rec, by_id):
     """Keep thin residual-ink figure blocks that are part of a kept text row.
 
-    OCR frequently splits a right brace/bracket/superscript fragment into a
-    separate tiny figure block next to the text line.  The cleanup VLM may
-    wrongly propose deleting that block; protecting same-row horizontally
-    adjacent thin marks prevents silent truncation (e.g. ``{x | x > -1}``).
+    OCR frequently splits a right/left brace, bracket, fraction bar or radical
+    into a separate tiny figure block next to the text line.  The cleanup VLM
+    may wrongly propose deleting that block; protecting same-row adjacent thin
+    marks prevents silent truncation without protecting real diagrams.
     """
     removed = set(removed or [])
     protected = []
+    heights, fallback = _text_height_by_page(by_id.values())
     keep_ids = set(rec.get("owned") or []) | set(rec.get("owned_visible") or [])
     keep_ids |= set(rec.get("extras_surviving") or [])
     keep_ids -= removed
+    kept_text = [by_id[tid] for tid in keep_ids
+                 if tid in by_id and by_id[tid].get("kind") == "text"]
     for bid in list(removed):
         b = by_id.get(bid)
         if not b or b.get("kind") != "figure":
             continue
-        bw = max(0, int(b["x1"]) - int(b["x0"]))
-        bh = max(1, int(b["y1"]) - int(b["y0"]))
-        # Only thin vertical marks (brace, bracket, bar), never large figures.
-        if bw > max(8, int(round(0.75 * bh))):
-            continue
-        for tid in keep_ids:
-            t = by_id.get(tid)
-            if (not t or t.get("page") != b.get("page")
-                    or t.get("kind") != "text"):
-                continue
-            th = max(1, int(t["y1"]) - int(t["y0"]))
-            yov = min(b["y1"], t["y1"]) - max(b["y0"], t["y0"])
-            if yov < 0.5 * min(bh, th):
-                continue
-            gap = max(0, max(b["x0"], t["x0"]) - min(b["x1"], t["x1"]))
-            if gap <= max(6, int(round(0.6 * th))):
-                removed.discard(bid)
-                protected.append(bid)
-                break
+        th = heights.get(b.get("page"), fallback)
+        if _formula_fragment_text_hits(b, kept_text, th):
+            removed.discard(bid)
+            protected.append(bid)
+    return removed, sorted(protected)
+
+
+def _protect_core_question_blocks(removed, rec, by_id):
+    """Never let clean delete the question's anchor stem or all visible text.
+
+    - Protect the earliest visible text block whose OCR starts with the current
+      question number (fallback: earliest visible text block).
+    - If the VLM removal would delete every visible text block of the question,
+      restore all visible text blocks (recall-first: an extra line is recoverable
+      noise, a missing stem/body is a truncation/missing-element failure).
+    """
+    removed = set(removed or [])
+    protected = []
+    num = str(rec.get("number") or "").strip()
+    visible_text = [by_id[bid] for bid in (rec.get("owned_visible") or [])
+                    if bid in by_id and by_id[bid].get("kind") == "text"]
+    visible_text.sort(key=lambda b: (int(b.get("page") or 0),
+                                     float(b["y0"]), float(b["x0"])))
+    if not visible_text:
+        return removed, protected
+    if all(b["id"] in removed for b in visible_text):
+        for b in visible_text:
+            if b["id"] in removed:
+                removed.discard(b["id"])
+                protected.append(b["id"])
+        return removed, sorted(protected)
+    numbered = [b for b in visible_text
+                if num and re.match(rf"^\s*{re.escape(num)}\s*[\.、．)）]", str(b.get("text") or ""))]
+    anchor = numbered[0] if numbered else visible_text[0]
+    if anchor["id"] in removed:
+        removed.discard(anchor["id"])
+        protected.append(anchor["id"])
     return removed, sorted(protected)
 
 
@@ -1334,6 +1473,7 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
     pe = _load(A64 / "postprocess_expand.py", f"wf_pe_{work.name}")
     cc = _load(A64 / "crop_compose.py", f"wf_cc_{work.name}")
     rc = _load(A64 / "run_clean.py", f"wf_rc_{work.name}")
+    clean_prompt = CLEAN_PROMPT_FILE.read_text(encoding="utf8")
 
     group_dir = work / "group_think"
     clean_dir = work / "clean"
@@ -1349,6 +1489,8 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
     by_id = {b["id"]: b for b in blocks}
     furniture = blocks_doc.get("furniture", [])
     pages, page_number_ids, base_imgs = pe.prepare_task_pages(images, blocks, furniture, input_dir)
+    grouping, formula_fragment_repairs = _repair_ignored_formula_fragments(
+        grouping, blocks, page_number_ids)
 
     clean_dir.mkdir(parents=True, exist_ok=True)
     (clean_dir / "crops/predicted").mkdir(parents=True, exist_ok=True)
@@ -1360,6 +1502,7 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
         group_mod = _load(A64 / "run_grouping_v32.py", f"wf_rg_{work.name}")
     if key is None:
         key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    page_text_h, fallback_text_h = _text_height_by_page(blocks)
 
     jobs = []
     states = []
@@ -1375,6 +1518,8 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
         "rescued_missing_blocks": len(rescue_owner),
         "rescued_missing_ids": sorted(rescue_owner),
         "unrescued_missing_ids": sorted(missing_ids - set(rescue_owner)),
+        "formula_fragment_repairs": formula_fragment_repairs,
+        "formula_fragment_repaired": len(formula_fragment_repairs),
         "recall_first_expansion": True,
     }
     for qi, g in enumerate(grouping_qs, 1):
@@ -1423,12 +1568,24 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
                    extras=[b["id"] for b in extras], extras_surviving=survivors,
                    called=False, removed=[], checks=None, rule_image=rule_rel)
         lines = []
+        vis_text_blocks = [by_id[bid] for bid in vis_ids if by_id[bid].get("kind") == "text"]
         for bid in vis_ids:
             b = by_id[bid]
             txt = re.sub(r"\s+", " ", b.get("text", "")).strip()
             kind = "图/公式残片(figure)" if b["kind"] == "figure" else "文字"
-            lines.append(f"- {b['id']} | p{b['page']} | {kind} | bbox(原页)=[{b['x0']},{b['y0']},{b['x1']},{b['y1']}] | 内容: {txt or '（无OCR文字，需从图中读取实际像素内容）'}")
-        prompt = rc.PROMPT.format(num=num, lines="\n".join(lines)) if lines else ""
+            hint = ""
+            if b["kind"] == "figure":
+                fb = [t for t in vis_text_blocks if t.get("page") == b.get("page")]
+                hits = _formula_fragment_text_hits(
+                    b, fb, page_text_h.get(b.get("page"), fallback_text_h))
+                if hits:
+                    nb = hits[0][1]
+                    hint = (f" | 几何提示: 细小公式残片，与文字块 {nb['id']} "
+                            f"同一行紧邻（见像素）")
+            lines.append(
+                f"- {b['id']} | p{b['page']} | {kind} | bbox(原页)=[{b['x0']},{b['y0']},{b['x1']},{b['y1']}]"
+                f"{hint} | 内容: {txt or '（无OCR文字，需从图中读取实际像素内容）'}")
+        prompt = clean_prompt.format(num=num, lines="\n".join(lines)) if lines else ""
         if vis_ids:
             rec["called"] = True
             jobs.append(dict(rec=rec, prompt=prompt, image=rule_dir / rule_rel))
@@ -1472,6 +1629,8 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
                         obj, cont, res, err, removed = obj2, cont2, res2, err2, removed2
                         protected = protected2
                         rec["thinking_retry"]["accepted"] = True
+        removed, protected_core = _protect_core_question_blocks(removed, rec, by_id)
+        protected = sorted(set(protected) | set(protected_core))
         rec.update(removed=sorted(removed), protected_removed=protected,
                    checks=(obj or {}).get("checks"),
                    summary=(obj or {}).get("summary"), prompt=job["prompt"],
