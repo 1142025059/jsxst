@@ -27,6 +27,8 @@ JUDGE_PATH = "/chat/completions"
 JUDGE_MODEL = "deepseek-flash"
 JUDGE_PROMPT = SERVICE_DIR.parent / "scripts" / "A1-64" / "prompt_judge_v2.txt"
 JUDGE_VERSION = 2  # 2: 题号不检查/题号残缺按 pass
+STRICT_ENGINE_VERSION = 2  # 2: _a64_placements 精确镜像 compose_fragments（修复多 panel 映射错位）
+_STRICT_REFRESH_LOCK = threading.Lock()
 EVAL_DIR = DATA_DIR / "evaluations"
 _RUNNING_LOCK = threading.Lock()
 _RUNNING_IDS: set[int] = set()
@@ -141,45 +143,66 @@ def _overlap(a: list[int], b: list[int]) -> bool:
 
 
 def _a64_placements(frags: list[dict[str, Any]], pad: int = 12, gap: int = 12):
-    """Mirror scripts/A1-64/crop_compose.py::compose_fragments layout."""
-    items = [{"page": int(f["page"]), "bbox": [int(round(float(v))) for v in f["bbox"]]} for f in frags]
-    by_page: dict[int, list[dict]] = {}
-    for it in items:
-        by_page.setdefault(it["page"], []).append(it)
-    panels = []
+    """Mirror scripts/A1-64/crop_compose.py::compose_fragments layout EXACTLY.
+
+    Returns tuples (page, x0, y0, x1, y1, px, py) where (px, py) is the fragment's
+    paste position inside the canvas EXCLUDING the outer `pad` margin (callers add pad).
+    Must match compose_fragments on: (1) 1D-projection overlap union-find grouping,
+    (2) panel sort by (page, x0, y0), (3) cursor_y accumulation including `gap` between panels.
+    """
+    fr_items = [{"page": int(f["page"]), "bbox": [int(round(float(v))) for v in f["bbox"]]} for f in frags]
+    by_page: dict[int, list[dict[str, Any]]] = {}
+    for f in fr_items:
+        by_page.setdefault(f["page"], []).append(f)
+
+    def _ov1(a0: float, a1: float, b0: float, b1: float) -> bool:
+        return min(a1, b1) - max(a0, b0) > 0
+
+    panels: list[dict[str, Any]] = []
     for page in sorted(by_page):
-        cells = sorted(by_page[page], key=lambda f: (f["bbox"][1], f["bbox"][0]))
-        merged: list[list[int]] = []
-        for cell in cells:
-            b = list(cell["bbox"])
-            changed = True
-            while changed:
-                changed = False
-                for mb in merged:
-                    if _overlap(b, mb):
-                        b = [min(b[0], mb[0]), min(b[1], mb[1]), max(b[2], mb[2]), max(b[3], mb[3])]
-                        merged.remove(mb)
-                        changed = True
-                        break
-            merged.append(b)
-        merged.sort(key=lambda b: (b[0], b[1]))
-        for b in merged:
-            panels.append((page, b[0], b[1], b[2], b[3]))
-    panels.sort(key=lambda p: (p[0], p[2], p[1]))
+        group_frags = by_page[page]
+        n = len(group_frags)
+        parent = list(range(n))
+
+        def _find(i: int) -> int:
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        for i in range(n):
+            xi0, yi0, xi1, yi1 = group_frags[i]["bbox"]
+            for j in range(i + 1, n):
+                xj0, yj0, xj1, yj1 = group_frags[j]["bbox"]
+                if _ov1(xi0, xi1, xj0, xj1) or _ov1(yi0, yi1, yj0, yj1):
+                    ri, rj = _find(i), _find(j)
+                    if ri != rj:
+                        parent[rj] = ri
+        groups: dict[int, list[dict[str, Any]]] = {}
+        for i in range(n):
+            groups.setdefault(_find(i), []).append(group_frags[i])
+        for grp in groups.values():
+            panels.append({
+                "page": page,
+                "frags": grp,
+                "x0": min(f["bbox"][0] for f in grp),
+                "y0": min(f["bbox"][1] for f in grp),
+                "x1": max(f["bbox"][2] for f in grp),
+                "y1": max(f["bbox"][3] for f in grp),
+            })
+    panels.sort(key=lambda p: (p["page"], p["x0"], p["y0"]))
+
     placements = []
     cursor_y = 0
-    for page, px0, py0, px1, py1 in panels:
-        panel_items = [it for it in by_page[page] if _overlap(it["bbox"], [px0, py0, px1, py1])]
-        if not panel_items:
-            continue
-        panel_items.sort(key=lambda it: (it["bbox"][1], it["bbox"][0]))
-        panel_w = px1 - px0
-        max_h = 0
-        for it in panel_items:
-            x0, y0, x1, y1 = it["bbox"]
-            placements.append((page, x0, y0, x1, y1, x0 - px0, y0 - py0))
-            max_h = max(max_h, (y0 - py0) + (y1 - y0))
-        cursor_y += max_h + gap
+    for i, p in enumerate(panels):
+        if i > 0:
+            cursor_y += gap
+        h = p["y1"] - p["y0"]
+        for f in p["frags"]:
+            x0, y0, x1, y1 = f["bbox"]
+            placements.append((p["page"], x0, y0, x1, y1,
+                               x0 - p["x0"], cursor_y + (y0 - p["y0"])))
+        cursor_y += h
     return placements
 
 
@@ -294,6 +317,7 @@ def evaluate_run_strict(run_id: int) -> dict[str, Any]:
         return {
             "available": False,
             "eval_version": EVAL_VERSION,
+            "strict_engine_version": STRICT_ENGINE_VERSION,
             "reference_hash": ref_hash,
             "message": "该任务没有匹配的标准标注（仅 Task1–Task99 已录入）",
             "run_id": run_id,
@@ -439,6 +463,7 @@ def evaluate_run_strict(run_id: int) -> dict[str, Any]:
     return {
         "available": True,
         "eval_version": EVAL_VERSION,
+        "strict_engine_version": STRICT_ENGINE_VERSION,
         "reference_hash": ref_hash,
         "run_id": run_id,
         "task_id": task_id,
@@ -899,6 +924,104 @@ def invalidate_task_evaluations(task_id: int) -> int:
         return int(cur.rowcount or 0)
 
 
+def _refresh_strict_row_if_stale(d: dict[str, Any]) -> None:
+    """Locally refresh strict0 cache rows built with an older strict engine.
+
+    - Pure local pixel recomputation; NEVER calls LLM / judge API.
+    - Reuses previously paid LLM verdicts only for questions that STILL fail strict
+      (matched by order_idx via old flags -> old judged index correspondence), so
+      summary.passed + llm.pass never double-counts a question that now passes strict.
+    - Newly flagged items with no prior judge verdict get verdict=None/pending_llm
+      and are not counted as pass; user-triggered LLM review remains opt-in.
+    Updates both the DB row and the passed-in row dict (result_json and columns).
+    """
+    from .db import db
+    if d.get("status") != "completed" or not d.get("result_json"):
+        return
+    old_res = loads(d["result_json"], None)
+    if not isinstance(old_res, dict) or not old_res.get("available"):
+        return
+    if int(old_res.get("strict_engine_version") or 1) >= STRICT_ENGINE_VERSION:
+        return
+    with _STRICT_REFRESH_LOCK:
+        # Re-check under lock in case another thread just refreshed it.
+        with db() as conn:
+            row = conn.execute("SELECT result_json, status FROM run_evaluations WHERE id=?", (int(d["id"]),)).fetchone()
+        if row and row["result_json"] and row["status"] != "completed":
+            return
+        if row and row["result_json"]:
+            cur_res = loads(row["result_json"], None)
+            if isinstance(cur_res, dict) and int(cur_res.get("strict_engine_version") or 1) >= STRICT_ENGINE_VERSION:
+                d["result_json"] = row["result_json"]
+                return
+        new_res = evaluate_run_strict(int(d["run_id"]))
+        if not new_res.get("available"):
+            return
+        old_llm = old_res.get("llm") or {}
+        has_old_llm = bool(old_llm.get("enabled"))
+        llm_pass = llm_fail = llm_pending = llm_err = llm_reused = 0
+        if has_old_llm:
+            old_flags = old_res.get("flags") or []
+            old_judged = old_llm.get("judged") or []
+            jmap: dict[int, dict] = {}
+            for i, fl in enumerate(old_flags):
+                if i < len(old_judged) and isinstance(old_judged[i], dict) and fl.get("order_idx") is not None:
+                    jmap[int(fl["order_idx"])] = old_judged[i]
+            new_judged: list[dict[str, Any]] = []
+            for fl in new_res.get("flags") or []:
+                oidx = fl.get("order_idx")
+                base = {
+                    "question_no": _norm_no(fl.get("question_no")),
+                    "occurrence": int(fl.get("occurrence") or 0),
+                    "raw_type": fl.get("type"),
+                    "reasons": fl.get("reasons"),
+                    "miss_px": fl.get("miss_px"),
+                    "extra_px": fl.get("extra_px"),
+                }
+                prev = jmap.get(int(oidx)) if oidx is not None else None
+                if prev is not None and prev.get("verdict") in ("pass", "fail"):
+                    nr = {**base,
+                          "verdict": prev.get("verdict"), "category": prev.get("category"),
+                          "confidence": prev.get("confidence"), "reason": prev.get("reason"),
+                          "source": prev.get("source"), "reused_judge": True}
+                    llm_reused += 1
+                    if nr["verdict"] == "pass":
+                        llm_pass += 1
+                    else:
+                        llm_fail += 1
+                else:
+                    nr = {**base, "verdict": None, "category": None, "confidence": None,
+                          "reason": "strict 映射引擎修正后需复核此项，尚未重新调用 LLM（未自动扣费）；可点击 LLM 复核补判",
+                          "source": "pending_llm", "pending_reason": "strict_engine_refresh"}
+                    llm_pending += 1
+                new_judged.append(nr)
+            new_res["llm"] = {
+                "enabled": True, "judge_version": int(old_llm.get("judge_version") or JUDGE_VERSION),
+                "used": 0, "pass": llm_pass, "fail": llm_fail, "errors": llm_err,
+                "pending": llm_pending, "reused": llm_reused,
+                "judged": new_judged, "model": old_llm.get("model") or JUDGE_MODEL,
+                "note": "strict 引擎本地重算；已保留原 LLM 复核结论（对仍 flag 项复用，不重调 API）",
+            }
+        summ = new_res.get("summary") or {}
+        llm_doc = new_res.get("llm") or {}
+        with db() as conn:
+            conn.execute(
+                "UPDATE run_evaluations SET total_ref=?, passed=?, flagged=?, llm_enabled=?, "
+                "llm_used=?, llm_pass=?, llm_fail=?, result_json=? WHERE id=? AND status='completed'",
+                (int(summ.get("total_ref_questions") or 0), int(summ.get("passed") or 0),
+                 int(summ.get("flagged") or 0) + int(summ.get("extra_pred_questions") or 0),
+                 1 if (has_old_llm or d.get("llm_enabled")) else 0,
+                 0, llm_pass, llm_fail, dumps(new_res), int(d["id"])),
+            )
+        d["result_json"] = dumps(new_res)
+        d["total_ref"] = int(summ.get("total_ref_questions") or 0)
+        d["passed"] = int(summ.get("passed") or 0)
+        d["flagged"] = int(summ.get("flagged") or 0) + int(summ.get("extra_pred_questions") or 0)
+        d["llm_used"] = 0
+        d["llm_pass"] = llm_pass
+        d["llm_fail"] = llm_fail
+
+
 def _row_ref_hash_and_check(d: dict[str, Any]) -> bool:
     """Return True if an evaluation row was computed against the current reference.
 
@@ -928,8 +1051,13 @@ def _row_ref_hash_and_check(d: dict[str, Any]) -> bool:
         with db() as conn:
             conn.execute("UPDATE run_evaluations SET result_json=? WHERE id=? AND status IN ('completed','unavailable')",
                          (dumps(res), int(d["id"])))
+        d["result_json"] = dumps(res)
+        if d.get("status") == "completed":
+            _refresh_strict_row_if_stale(d)
         return True
     if stored_hash == cur_hash:
+        if d.get("status") == "completed":
+            _refresh_strict_row_if_stale(d)
         return True
     with db() as conn:
         conn.execute("UPDATE run_evaluations SET status='invalidated' WHERE id=? AND status IN ('pending','running','completed','unavailable')",
@@ -960,7 +1088,8 @@ def _latest_cached_row(run_id: int) -> dict[str, Any] | None:
 def _llm_done(res: dict[str, Any] | None) -> bool:
     llm = (res or {}).get("llm") or {}
     return (bool(llm.get("enabled")) and not llm.get("error")
-            and int(llm.get("judge_version") or 0) == JUDGE_VERSION)
+            and int(llm.get("judge_version") or 0) == JUDGE_VERSION
+            and not int(llm.get("pending") or 0))
 
 
 def _update_llm_fields(conn, eval_id: int, res: dict[str, Any], duration_ms: int | None = None) -> None:
@@ -1262,14 +1391,14 @@ def list_run_evaluations(run_id: int, limit: int = 20) -> list[dict[str, Any]]:
     for r in rows:
         d = dict(r)
         d["llm_enabled"] = bool(d.get("llm_enabled"))
-        d["result"] = loads(d.pop("result_json", None), None)
         # 旧版（按原始 bbox 中间态口径）或标准标注已修改的结果不再展示/复用
-        if d.get("status") in ("completed", "unavailable") and (d["result"] or {}).get("eval_version") != EVAL_VERSION:
+        if d.get("status") in ("completed", "unavailable") and (loads(d.get("result_json"), None) or {}).get("eval_version") != EVAL_VERSION:
             continue
         if d.get("status") == "invalidated":
             continue
-        if not _row_ref_hash_and_check({**d, "result_json": dumps(d["result"]) if d["result"] is not None else None}):
+        if not _row_ref_hash_and_check(d):
             continue
+        d["result"] = loads(d.pop("result_json", None), None)
         out.append(d)
     return out[:limit]
 

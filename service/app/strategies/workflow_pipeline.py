@@ -31,7 +31,9 @@ from ..config import PROJECT_ROOT
 SCRIPTS = PROJECT_ROOT / "scripts"
 A64 = SCRIPTS / "A1-64"
 PROMPT_DIR = Path(__file__).resolve().parent / "prompts"
-CLEAN_PROMPT_FILE = PROMPT_DIR / "clean_v2.txt"
+CLEAN_PROMPT_FILE = PROMPT_DIR / "clean_v3.txt"
+ARBITER_PROMPT_FILE = PROMPT_DIR / "ownership_arbiter.txt"
+from . import ownership as ow_mod
 
 
 def _load(path: Path, name: str):
@@ -1785,6 +1787,11 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
     jobs = []
     states = []
     qs_out = []
+    group_owner_num = {}
+    for _gq in grouping.get("questions") or []:
+        _gnum = str(_gq.get("number") or "")
+        for _gb in _gq.get("block_ids") or []:
+            group_owner_num.setdefault(_gb, _gnum)
     grouping_qs = grouping.get("questions", [])
     raw_missing_ids = set(grouping.get("missing_blocks") or [])
     missing_ids = raw_missing_ids - set(page_number_ids)
@@ -1842,7 +1849,7 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
         cid = f"T{task_id}-Q{num}-{oi}"
         rec = dict(case_id=cid, task=task_id, number=num, occurrence=oi, id=qi,
                    fragments=frags, frag_members=[f["members"] for f in frags_meta],
-                   owned=sorted(kept), owned_visible=owned_visible,
+                   owned=sorted(kept), owned_visible=owned_visible, vis_ids=vis_ids,
                    extras=[b["id"] for b in extras], extras_surviving=survivors,
                    called=False, removed=[], checks=None, rule_image=rule_rel)
         lines = []
@@ -1860,9 +1867,15 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
                     nb = hits[0][1]
                     hint = (f" | 几何提示: 细小公式残片，与文字块 {nb['id']} "
                             f"同一行紧邻（见像素）")
+            if b["id"] in kept:
+                own_lbl = "当前分组归属: 本题"
+            elif b["id"] in group_owner_num:
+                own_lbl = f"当前分组归属: 第{group_owner_num[b['id']]}题"
+            else:
+                own_lbl = "当前分组归属: 未分配/忽略"
             lines.append(
                 f"- {b['id']} | p{b['page']} | {kind} | bbox(原页)=[{b['x0']},{b['y0']},{b['x1']},{b['y1']}]"
-                f"{hint} | 内容: {txt or '（无OCR文字，需从图中读取实际像素内容）'}")
+                f"{hint} | 内容: {txt or '（无OCR文字，需从图中读取实际像素内容）'} | {own_lbl}")
         prompt = clean_prompt.format(num=num, lines="\n".join(lines)) if lines else ""
         if vis_ids:
             rec["called"] = True
@@ -1909,10 +1922,39 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
                         rec["thinking_retry"]["accepted"] = True
         removed, protected_core = _protect_core_question_blocks(removed, rec, by_id)
         protected = sorted(set(protected) | set(protected_core))
+        raw_adopt = (obj or {}).get("adopt_block_ids") if isinstance(obj, dict) else None
+        adopted_final = []
+        adopt_ignored = []
+        if isinstance(raw_adopt, list):
+            owned_set = set(rec.get("owned") or [])
+            vis_set = set(rec.get("vis_ids") or [])
+            seen_ad = set()
+            rem_final_set = set(removed)
+            for x in raw_adopt:
+                if not (isinstance(x, str) and x in by_id):
+                    if isinstance(x, str):
+                        adopt_ignored.append({"block_id": x, "why": "unknown_or_invalid_id"})
+                    continue
+                if x in owned_set:
+                    continue  # already owned by this question under grouping (no need to adopt)
+                if x in page_number_ids or x not in vis_set:
+                    adopt_ignored.append({"block_id": x, "why": "page_number_or_outside_shown_candidates"})
+                    continue
+                if x in rem_final_set:
+                    adopt_ignored.append({"block_id": x, "why": "also_in_remove_block_ids"})
+                    continue
+                if x not in seen_ad:
+                    seen_ad.add(x)
+                    adopted_final.append(x)
+            adopted_final.sort(key=lambda s: int(s[1:]) if s[1:].isdigit() else 0)
         rec.update(removed=sorted(removed), protected_removed=protected,
+                   adopted=adopted_final, adopt_raw=(raw_adopt if isinstance(raw_adopt, list) else []),
+                   adopt_ignored=adopt_ignored,
                    checks=(obj or {}).get("checks"),
                    summary=(obj or {}).get("summary"), prompt=job["prompt"],
                    response=res, content=cont, error=err, retry_log=all_attempts)
+        (clean_dir / "vlm" / f"{rec['case_id']}.json").write_text(
+            json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf8")
         return rec
 
     if jobs:
@@ -1921,98 +1963,60 @@ def run_clean_no_columns(work: Path, input_dir: Path, images: list[str], task_id
             for f in as_completed(futs):
                 f.result()
 
-    for st in states:
-        q = st["q"]
+    # ---- Unified ownership resolution + single-source-of-truth delivery builder ----
+    final_owner, final_blocks, arb_info = ow_mod.resolve_ownership(
+        grouping=grouping, states=states, by_id=by_id, page_number_ids=page_number_ids,
+        pages=pages, base_imgs=base_imgs,
+        font_by_page={pi: pages[pi].font for pi in pages}, fallback_font=pe.median_font(blocks),
+        group_mod=group_mod, key=key, thinking=thinking, workers=workers,
+        prompt_file=ARBITER_PROMPT_FILE, out_dir=clean_dir, allow_api=True,
+    )
+    for _qi_r, _res in rescue_by_q.items():
+        if 1 <= _qi_r <= len(states):
+            states[_qi_r - 1]["rescue_ids"] = set(_res)
+
+    qs_out, states_out, delivery_trace = ow_mod.build_final_delivery(
+        states=states, blocks=blocks, by_id=by_id, page_number_ids=page_number_ids,
+        pages=pages, base_imgs=base_imgs, final_owner=final_owner, final_blocks=final_blocks,
+        pe=pe, cc=cc, make_fragments=_make_fragments,
+        block_trace=arb_info["blocks"], rescue_owner=rescue_owner,
+    )
+
+    for st_out, q2 in zip(states_out, qs_out):
+        st_out["final_img"].save(clean_dir / st_out["full_image"])
+
+    for qi, st in enumerate(states, 1):
         rec = st["rec"]
-        frags = st["frags"]
-        removed = set(rec.get("removed", []))
-        cleaned_pages = {pi: arr.copy() for pi, arr in st["rule_pages"].items()}
-        if removed:
-            kept_eff = st["kept"] - removed
-            for f in frags:
-                pi = f["page"]
-                ctx = pages[pi]
-                lab, stats, owners = ctx.owners()
-                kept_boxes = [[by_id[k]["x0"], by_id[k]["y0"], by_id[k]["x1"], by_id[k]["y1"]]
-                              for k in kept_eff if k in by_id and by_id[k]["page"] == pi]
-                removed_boxes = [by_id[k] for k in removed
-                                 if k in by_id and by_id[k]["page"] == pi]
-                rem_comps = []
-                for comp_id, ow in owners.items():
-                    if ow in removed:
-                        x, y, w, h, _a = [int(v) for v in stats[comp_id]]
-                        cb = [x, y, x + w, y + h]
-                        if not pe._intersects_frag(cb, [f["bbox"]]):
-                            continue
-                        if pe._tiny_component_near_kept(ctx, cb, kept_boxes):
-                            continue
-                        rem_comps.append(comp_id)
-                # OCR can miss one glyph of a removed neighbour line (e.g. one answer
-                # bracket while its partner is a removed figure block).  Erase tiny
-                # unowned components sitting on a removed neighbour's y-band, but
-                # keep anything protected near/inside kept blocks.
-                for comp_id, ow in owners.items():
-                    if ow is not None:
-                        continue
-                    x, y, w, h, _a = [int(v) for v in stats[comp_id]]
-                    cb = [x, y, x + w, y + h]
-                    if not pe._intersects_frag(cb, [f["bbox"]]):
-                        continue
-                    if w > 0.8 * ctx.font or h > 1.2 * ctx.font:
-                        continue
-                    if any(cb[0] < kb[2] and cb[2] > kb[0] and cb[1] < kb[3] and cb[3] > kb[1]
-                           for kb in kept_boxes):
-                        continue
-                    if pe._tiny_component_near_kept(ctx, cb, kept_boxes):
-                        continue
-                    if not any(cb[1] < rb["y1"] + 1 and cb[3] > rb["y0"] - 1
-                               for rb in removed_boxes):
-                        continue
-                    rem_comps.append(comp_id)
-                if rem_comps:
-                    raw_bad = np.isin(lab, rem_comps)
-                    bad_mask = cv2.dilate(raw_bad.astype(np.uint8),
-                                          cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))).astype(bool)
-                    bad_mask &= ~((ctx.ink > 0) & ~raw_bad)
-                    bad_mask &= pe.frag_range_mask([f["bbox"]], ctx.H, ctx.W)
-                    cleaned_pages[pi][bad_mask] = 255
-                # Removed neighbour text on a disjoint y-band: clear the whole band
-                # inside this fragment as well, including light anti-aliased ink
-                # not covered by dark connected components.
-                for rb in removed_boxes:
-                    if rb.get("kind") != "text":
-                        continue
-                    by0, by1 = rb["y0"] - 2, rb["y1"] + 2
-                    if any(kb[1] < by1 and kb[3] > by0 for kb in kept_boxes):
-                        continue
-                    yr0, yr1 = max(f["bbox"][1], by0), min(f["bbox"][3], by1)
-                    if yr1 <= yr0:
-                        continue
-                    band_mask = pe.frag_range_mask(
-                        [[f["bbox"][0], yr0, f["bbox"][2], yr1]], ctx.H, ctx.W)
-                    for kb in kept_boxes:
-                        band_mask[max(0, kb[1] - 2):kb[3] + 2,
-                                  max(0, kb[0] - 2):kb[2] + 2] = False
-                    cleaned_pages[pi][band_mask] = 255
-        pages_im = [Image.fromarray(cleaned_pages[pi]).convert("RGB") if pi in cleaned_pages
-                    else Image.fromarray(base_imgs[pi]).convert("RGB")
-                    for pi in range(1, len(images) + 1)]
-        final = cc.compose_fragments(pages_im, frags)
-        out_rel = f"crops/predicted/t{task_id}-multi-{q['id']:02d}.png"
-        final.save(clean_dir / out_rel)
-        q2 = dict(id=q["id"], number=q["number"], fragments=frags, full_image=out_rel,
-                  vlm_clean_called=rec["called"], removed=rec["removed"],
-                  rule_image=rec["rule_image"])
-        qs_out.append(q2)
-        rec["fragments_meta"] = [dict(f, members=m) for f, m in zip(frags, st["frag_members"])]
-        (clean_dir / "vlm" / f"{rec['case_id']}.json").write_text(
-            json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf8")
+        rec["final_block_ids"] = final_blocks.get(qi, [])
+        rec["final_erased_blocks"] = qs_out[qi - 1]["removed"]
+        vpath = clean_dir / "vlm" / f"{rec['case_id']}.json"
+        vpath.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf8")
+
+    grouping_final = json.loads(json.dumps(grouping, ensure_ascii=False))
+    for qi, gq in enumerate(grouping_final.get("questions") or [], 1):
+        gq["block_ids"] = list(final_blocks.get(qi, []))
+
+    trace_doc = {
+        "schema_version": 1,
+        "method": "unique_ownership_ledger_v1",
+        "summary": {**arb_info["summary"], **arb_info["arbiter_stats"]},
+        "blocks": arb_info["blocks"],
+        "questions_delivery": delivery_trace,
+    }
+    (clean_dir / "ownership_trace.json").write_text(
+        json.dumps(trace_doc, ensure_ascii=False, indent=2), encoding="utf8")
+
+    reliability["conflict_blocks"] = arb_info["arbiter_stats"]["conflict_blocks"]
+    reliability["ownership_transfers"] = arb_info["summary"]["ownership_changed_blocks"]
+    reliability["ownership_changed_blocks"] = arb_info["summary"]["ownership_changed_blocks"]
+    reliability["ownership_unassigned_blocks"] = arb_info["summary"]["final_unassigned_blocks"]
+    reliability["adopted_blocks_total"] = sum(len(st["rec"].get("adopted") or []) for st in states)
 
     out = dict(experiment="service_sync",
-               variant="a1_67_no_columns_plus_a1_68_dup_clean",
+               variant="ownership_resolved_delivery_v3",
                source_group=str(group_dir / "predictions.json"),
                reliability=reliability,
-               tasks=[dict(task=task_id, images=list(images), questions=qs_out, grouping=grouping)])
+               tasks=[dict(task=task_id, images=list(images), questions=qs_out, grouping=grouping_final)])
     (clean_dir / "predictions.json").write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf8")
     return out
 
@@ -2108,11 +2112,11 @@ def _local_hit(C_local, blocks, page, bx0, by0, bx1, by1):
 
 
 def apply_global_duplicate_cleanup(work: Path, input_dir: Path, images: list[str], task_id: int = 1):
-    """A1-68 global duplicate-ink cleanup over a finished clean run.
+    """Read-only cross-question overlap audit (Stage 5, non-destructive).
 
-    Reads only workspace artifacts (candidates / grouping / clean crops / clean VLM records) and
-    original input pages. Writes modified crops to clean/crops/predicted_dup and updates
-    clean/predictions.json only for questions whose delivered crop changed.
+    Ownership conflicts and cross-question bleed are resolved upstream by the
+    unique ownership ledger (final_owner) and build_final_delivery. Letting a
+    rule-based eraser override clean/VLM decisions previously destroyed valid ink.
     """
     clean_dir = work / "clean"
     pred_path = clean_dir / "predictions.json"
@@ -2120,279 +2124,38 @@ def apply_global_duplicate_cleanup(work: Path, input_dir: Path, images: list[str
     t = next((x for x in pred.get("tasks", []) if x.get("task") == task_id), None)
     if t is None:
         raise RuntimeError("clean 结果中未找到任务")
-    imgs = list(images)
+    qs = t.get("questions") or []
 
-    blocks_doc = json.loads((work / "candidates" / f"t{task_id}" / "blocks.json").read_text(encoding="utf8"))
-    blocks = blocks_doc.get("blocks") or []
-    by = {b["id"]: b for b in blocks}
-    grp = json.loads((work / "group_think/predictions.json").read_text(encoding="utf8"))
-    gtasks = [x for x in grp.get("tasks", []) if x.get("task") == task_id]
-    gt = gtasks[0]["grouping"]["questions"] if gtasks else []
+    overlap_pairs = []
+    for i in range(len(qs)):
+        qi_num = str(qs[i].get("number") or "")
+        fi = qs[i].get("fragments") or []
+        for j in range(i + 1, len(qs)):
+            qj_num = str(qs[j].get("number") or "")
+            fj = qs[j].get("fragments") or []
+            for a in fi:
+                for b in fj:
+                    if a.get("page") != b.get("page"):
+                        continue
+                    ax0, ay0, ax1, ay1 = a["bbox"]
+                    bx0, by0, bx1, by1 = b["bbox"]
+                    iw = max(0, min(ax1, bx1) - max(ax0, bx0))
+                    ih = max(0, min(ay1, by1) - max(ay0, by0))
+                    if iw > 0 and ih > 0:
+                        overlap_pairs.append({
+                            "q_a": qi_num, "q_b": qj_num, "page": a["page"],
+                            "overlap_w": round(iw, 1), "overlap_h": round(ih, 1),
+                            "overlap_area": round(iw * ih, 1),
+                        })
 
-    recs = {}
-    for p in (clean_dir / "vlm").glob(f"T{task_id}-Q*-*.json"):
-        r = json.loads(p.read_text(encoding="utf8"))
-        recs[(str(r["number"]), r.get("occurrence", 0))] = r
+    audit_dir = clean_dir / "dup_check"
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    (audit_dir / "audit_only.json").write_text(json.dumps({
+        "mode": "audit_only",
+        "overlap_pairs_count": len(overlap_pairs),
+        "overlapping_fragment_pairs": overlap_pairs[:200],
+        "note": "归属冲突已在统一归属账本与交付构建阶段收敛；全局去重不再执行像素擦除。",
+    }, ensure_ascii=False, indent=2), encoding="utf8")
 
-    cnt = {}
-    items = []
-    for qi, q in enumerate(t.get("questions", []), 1):
-        n = str(q["number"])
-        occ = cnt.get(n, 0)
-        cnt[n] = occ + 1
-        g = gt[qi - 1] if qi - 1 < len(gt) and str(gt[qi - 1].get("number")) == n else None
-        items.append(dict(q=q, qi=qi, num=n, occ=occ, rec=recs.get((n, occ)), g=g))
-
-    pages = {pi: np.array(Image.open(input_dir / fn).convert("L")) for pi, fn in enumerate(imgs, 1)}
-    M = {}
-    placements = {}
-    for it in items:
-        q = it["q"]
-        pls, size = _placements_for_frags(q["fragments"])
-        placements[q["id"]] = (pls, size)
-        im = np.array(Image.open(clean_dir / q["full_image"]).convert("L"))
-        if im.shape != (size[1], size[0]):
-            raise RuntimeError(f"clean crop 尺寸不匹配 Q{q['num']}: {im.shape} != {size}")
-        dark = im < 170
-        for pi in pages:
-            # Pages in one task may have different pixel sizes; keep one mask per page shape.
-            M[(q["id"], pi)] = np.zeros(pages[pi].shape, bool)
-        for page, x0, y0, x1, y1, cx, cy in pls:
-            if page not in pages:
-                continue
-            target = M[(q["id"], page)]
-            Hp, Wp = target.shape
-            # Guard against a block/fragment bbox slightly outside the page boundary
-            # (Task98/run214 used to fail here with a shape mismatch on mixed-size pages).
-            ax0, ay0 = max(0, x0), max(0, y0)
-            ax1, ay1 = min(Wp, x1), min(Hp, y1)
-            if ax1 <= ax0 or ay1 <= ay0:
-                continue
-            sx0, sy0 = cx + (ax0 - x0), cy + (ay0 - y0)
-            sx1, sy1 = sx0 + (ax1 - ax0), sy0 + (ay1 - ay0)
-            if sy0 < 0 or sx0 < 0 or sy1 > dark.shape[0] or sx1 > dark.shape[1]:
-                continue
-            sub = dark[sy0:sy1, sx0:sx1]
-            target[ay0:ay1, ax0:ax1] |= sub
-
-    qids = [it["q"]["id"] for it in items]
-    it_by_id = {it["q"]["id"]: it for it in items}
-    q_gblocks: dict[tuple[int, int], list[dict]] = {}
-    for it in items:
-        qid = it["q"]["id"]
-        g = it["g"]
-        gids = set(g.get("block_ids", [])) if g else set()
-        for pi in pages:
-            q_gblocks[(qid, pi)] = [by[bid] for bid in gids
-                                    if bid in by and by[bid].get("page") == pi]
-    decisions = []
-    erase_candidates = []
-    for pi, gray in pages.items():
-        ink = gray < 170
-        H, W = ink.shape
-        _nlab, lab, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), 8)
-        comp_vis = {}
-        for qid in qids:
-            m = M.get((qid, pi))
-            if m is None or m.shape != lab.shape or not m.any():
-                continue
-            ids, cnts = np.unique(lab[m], return_counts=True)
-            for cid, c in zip(ids, cnts):
-                if cid == 0:
-                    continue
-                comp_vis.setdefault(int(cid), {})[qid] = int(c)
-        for cid, vis in comp_vis.items():
-            if len(vis) < 2:
-                continue
-            area = int(stats[cid, 4])
-            x, y, w, h = [int(v) for v in stats[cid, :4]]
-            x1, y1 = x + w, y + h
-            C_local = lab[y:y1, x:x1] == cid
-            cover = {}
-            for it in items:
-                qid = it["q"]["id"]
-                gb = q_gblocks.get((qid, pi), [])
-                cover[qid] = _local_hit(C_local, gb, pi, x, y, x1, y1) / max(1, area)
-            winners = [qid for qid, c in cover.items() if c >= 0.90]
-            rec = dict(task=task_id, page=pi, cid=cid, area=area, bbox=[x, y, x1, y1],
-                       visible={str(qid): c for qid, c in vis.items()},
-                       cover={str(qid): round(c, 3) for qid, c in cover.items()})
-            reason = None
-            action = "keep"
-            owner = None
-            dup = None
-            if len(vis) != 2:
-                reason = "not_pair"
-            elif len(winners) != 1:
-                reason = "no_unique_owner"
-            elif any(c > 0.10 for qid, c in cover.items() if qid != winners[0]):
-                reason = "cover_conflict"
-            else:
-                A = winners[0]
-                B = next(qid for qid in vis if qid != A)
-                owner, dup = A, B
-                a_full = vis.get(A, 0) >= 0.98 * area
-                mb = M.get((B, pi))
-                ma = M.get((A, pi))
-                if mb is not None and ma is not None and mb.shape == lab.shape and ma.shape == lab.shape:
-                    b_subset = int((C_local & mb[y:y1, x:x1] & ~ma[y:y1, x:x1]).sum()) == 0
-                else:
-                    b_subset = False
-                recA = it_by_id[A]["rec"] or {}
-                recB = it_by_id[B]["rec"] or {}
-                ownA = set(recA.get("owned", []) or []) | set(recA.get("owned_visible", []) or [])
-                remA = set(recA.get("removed", []) or [])
-                ownB = set(recB.get("owned", []) or []) | set(recB.get("owned_visible", []) or [])
-                remB = set(recB.get("removed", []) or [])
-                extB = set(recB.get("extras_surviving", []) or [])
-                ownA_blocks = [by[bid] for bid in (ownA - remA) if bid in by and by[bid].get("page") == pi]
-                a_block_hit = _local_hit(C_local, ownA_blocks, pi, x, y, x1, y1)
-                ownB_blocks = [by[bid] for bid in ownB if bid in by and by[bid].get("page") == pi]
-                b_own_hit = _local_hit(C_local, ownB_blocks, pi, x, y, x1, y1)
-                ev_blocks = [by[bid] for bid in (extB | remB) if bid in by and by[bid].get("page") == pi]
-                ev_hit = _local_hit(C_local, ev_blocks, pi, x, y, x1, y1)
-                rec.update(owner=int(A), duplicate_in=int(B), a_full=a_full, b_subset=b_subset,
-                           a_block_hit=a_block_hit, b_own_hit=b_own_hit, ev_hit=ev_hit)
-                if not a_full:
-                    reason = "owner_not_full"
-                elif not b_subset:
-                    reason = "dup_not_subset"
-                elif a_block_hit <= 0:
-                    reason = "owner_block_not_visible"
-                elif b_own_hit > 0:
-                    reason = "dup_in_owned"
-                elif len(it_by_id[B]["q"]["fragments"]) > 1:
-                    reason = "dup_multi_fragment_review"
-                elif ev_hit <= 0:
-                    reason = "no_clean_evidence"
-                else:
-                    action = "erase_duplicate"
-                    linked = []
-                    for bid in (extB | remB):
-                        b = by.get(bid)
-                        if b is None or b.get("page") != pi:
-                            continue
-                        bx0 = max(0, int(b["x0"]))
-                        by0 = max(0, int(b["y0"]))
-                        bx1 = min(W, int(b["x1"]))
-                        by1 = min(H, int(b["y1"]))
-                        if bx1 <= x or bx0 >= x1 or by1 <= y or by0 >= y1:
-                            continue
-                        lx0, ly0 = max(x, bx0), max(y, by0)
-                        lx1, ly1 = min(x1, bx1), min(y1, by1)
-                        if lx1 > lx0 and ly1 > ly0 and C_local[ly0 - y:ly1 - y, lx0 - x:lx1 - x].any():
-                            linked.append(b)
-                    if linked:
-                        ev_region = np.zeros((H, W), bool)
-                        for b in linked:
-                            bx0 = max(0, int(b["x0"]) - 4)
-                            by0 = max(0, int(b["y0"]) - 4)
-                            bx1 = min(W, int(b["x1"]) + 4)
-                            by1 = min(H, int(b["y1"]) + 4)
-                            ev_region[by0:by1, bx0:bx1] = True
-                        gB = it_by_id[B]["g"]
-                        protect_ids = (set(recB.get("owned", []) or []) |
-                                       set(recB.get("owned_visible", []) or []) |
-                                       set((gB or {}).get("block_ids", []) or []))
-                        protect = _bbox_mask([by[bid] for bid in protect_ids if bid in by and by[bid].get("page") == pi],
-                                             (H, W), pi)
-                        erase_mask = ev_region & (gray < 250) & ~protect
-                        rec["linked_blocks"] = [b["id"] for b in linked]
-                        rec["protected_blocks"] = sorted(protect_ids)
-                    else:
-                        light = gray < 250
-                        _nlab2, lab2, _, _ = cv2.connectedComponentsWithStats(light.astype(np.uint8), 8)
-                        lids = np.unique(lab2[y:y1, x:x1][C_local])
-                        lids = lids[lids != 0]
-                        erase_mask = np.isin(lab2, lids) if lids.size else np.zeros((H, W), bool)
-                    erase_candidates.append((len(decisions), B, pi, erase_mask.copy()))
-            rec["action"] = action
-            rec["reason"] = reason or "ok"
-            decisions.append(rec)
-
-        # Protect multi-question duplicate clusters (same rule as A1-68: >=3 questions -> review).
-    adj = {}
-    for d in decisions:
-        if d["action"] == "erase_duplicate":
-            A, B = int(d["owner"]), int(d["duplicate_in"])
-            adj.setdefault(A, set()).add(B)
-            adj.setdefault(B, set()).add(A)
-    seen = set()
-    big_cluster = set()
-    for node in list(adj):
-        if node in seen:
-            continue
-        stack = [node]
-        comp = set()
-        while stack:
-            u = stack.pop()
-            if u in comp:
-                continue
-            comp.add(u)
-            seen.add(u)
-            stack.extend(adj.get(u, ()))
-        if len(comp) > 2:
-            big_cluster |= comp
-    if big_cluster:
-        for d in decisions:
-            if d["action"] == "erase_duplicate" and (int(d["owner"]) in big_cluster or int(d["duplicate_in"]) in big_cluster):
-                d["action"] = "review"
-                d["reason"] = "multi_pair_cluster"
-
-    # Build final erase masks only from decisions still approved after protection.
-    erase_page = {qid: {} for qid in qids}
-    for idx, B, pi, mask in erase_candidates:
-        if decisions[idx]["action"] == "erase_duplicate":
-            erase_page[B][pi] = erase_page[B].get(pi, np.zeros(mask.shape, bool)) | mask
-
-    # Apply erases to copies of clean crop PNGs.
-    dup_dir = clean_dir / "crops" / "predicted_dup"
-    dup_dir.mkdir(parents=True, exist_ok=True)
-    changed_questions = []
-    changed_pixels = 0
-    for it in items:
-        q = it["q"]
-        qid = q["id"]
-        pls, _size = placements[q["id"]]
-        im = Image.open(clean_dir / q["full_image"]).convert("RGB")
-        arr = np.array(im)
-        if erase_page.get(qid):
-            for page, x0, y0, x1, y1, cx, cy in pls:
-                em = erase_page[qid].get(page)
-                if em is None:
-                    continue
-                He, We = em.shape
-                ax0, ay0 = max(0, x0), max(0, y0)
-                ax1, ay1 = min(We, x1), min(He, y1)
-                if ax1 <= ax0 or ay1 <= ay0:
-                    continue
-                sub = em[ay0:ay1, ax0:ax1]
-                if sub.any():
-                    yy, xx = np.where(sub)
-                    ys_c = cy + (ay0 - y0) + yy
-                    xs_c = cx + (ax0 - x0) + xx
-                    ok = ((ys_c >= 0) & (ys_c < arr.shape[0]) &
-                          (xs_c >= 0) & (xs_c < arr.shape[1]))
-                    ys_c, xs_c = ys_c[ok], xs_c[ok]
-                    arr[ys_c, xs_c] = 255
-                    changed_pixels += int(ok.sum())
-            out_rel = f"crops/predicted_dup/{Path(q['full_image']).name}"
-            Image.fromarray(arr).save(clean_dir / out_rel)
-            q["full_image"] = out_rel
-            changed_questions.append(str(q["number"]))
-
-    # Persist decisions and updated clean predictions (pre-dup copy kept for audit).
-    (clean_dir / "dup_check").mkdir(parents=True, exist_ok=True)
-    (clean_dir / "dup_check" / "decisions.json").write_text(
-        json.dumps(decisions, ensure_ascii=False, indent=2), encoding="utf8")
-    pre = clean_dir / "predictions.pre_dup.json"
-    if not pre.exists():
-        pre.write_text(pred_path.read_text(encoding="utf8"), encoding="utf8")
-    pred_path.write_text(json.dumps(pred, ensure_ascii=False, indent=2), encoding="utf8")
-    return dict(
-        decisions=len(decisions),
-        erase=sum(1 for d in decisions if d.get("action") == "erase_duplicate"),
-        review=sum(1 for d in decisions if d.get("action") == "review"),
-        changed_questions=changed_questions,
-        changed_pixels=changed_pixels,
-    )
+    return dict(decisions=0, erase=0, review=0, changed_questions=[], changed_pixels=0,
+                mode="audit_only", overlapping_fragment_pairs=len(overlap_pairs))

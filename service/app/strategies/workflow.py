@@ -343,6 +343,8 @@ def _run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] |
                     q_seconds += sec
                     c_min_call_seconds = min(c_min_call_seconds, sec)
                     c_max_call_seconds = max(c_max_call_seconds, sec)
+                    if a.get("reported_model"):
+                        c_reported_models.append(str(a["reported_model"]))
             else:
                 resp = rec.get("response") or {}
                 c_calls += 1
@@ -360,6 +362,44 @@ def _run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] |
             if rec.get("error"):
                 c_errors.append(f"{rec.get('case_id')}: {rec.get('error')}")
             c_removed_total += len(rec.get("removed") or [])
+    # Ownership-conflict arbiter calls (only emitted when >=2 questions claim a block).
+    arbiter_groups = 0
+    arbiter_calls = 0
+    arbiter_max_group_seconds = 0.0
+    arbiter_errors: list[str] = []
+    arb_dir = clean_dir / "arbiter"
+    if arb_dir.exists():
+        for af in sorted(arb_dir.glob("group_*/result.json")):
+            try:
+                arec = json.loads(af.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            arbiter_groups += 1
+            log = arec.get("retry_log") or []
+            g_sec = 0.0
+            for a in log:
+                c_calls += 1
+                arbiter_calls += 1
+                _merge_usage(clean_usage_all, a.get("usage"))
+                sec = float(a.get("seconds") or 0.0)
+                c_seconds += sec
+                g_sec += sec
+                c_min_call_seconds = min(c_min_call_seconds, sec)
+                c_max_call_seconds = max(c_max_call_seconds, sec)
+                if a.get("reported_model"):
+                    c_reported_models.append(str(a["reported_model"]))
+            arbiter_max_group_seconds = max(arbiter_max_group_seconds, g_sec)
+            if arec.get("error"):
+                arbiter_errors.append(f"group_{arec.get('group')}: {arec.get('error')}")
+
+    ownership_summary: dict[str, Any] = {}
+    trace_path = clean_dir / "ownership_trace.json"
+    if trace_path.exists():
+        try:
+            ownership_summary = (json.loads(trace_path.read_text(encoding="utf-8")) or {}).get("summary") or {}
+        except Exception:
+            ownership_summary = {}
+
     if c_calls == 0:
         c_min_call_seconds = 0.0
         c_min_question_seconds = 0.0
@@ -380,6 +420,10 @@ def _run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] |
         cost_usd=0.0,
         detail={"called_questions": c_called_questions,
                 "removed_blocks": c_removed_total,
+                "arbiter_groups": arbiter_groups,
+                "arbiter_calls": arbiter_calls,
+                "arbiter_max_group_seconds": round(arbiter_max_group_seconds, 3),
+                "arbiter_errors": arbiter_errors,
                 "errors": c_errors,
                 "reported_models": sorted(set(c_reported_models)),
                 "thinking": deepseek_thinking,
@@ -485,12 +529,15 @@ def _run_workflow(page_rows: list[dict], run_dir: Path, config: dict[str, Any] |
             "clean_calls": c_calls,
             "clean_questions": c_called_questions,
             "clean_errors": c_errors,
+            "arbiter_groups": arbiter_groups,
+            "arbiter_calls": arbiter_calls,
+            "ownership_summary": ownership_summary,
             "dup_check": dup_stats,
             "reliability": post_pred.get("reliability"),
             "deepseek_thinking": deepseek_thinking,
             "ocr_split_accel": ocr_split_accel,
             "ocr_split_pages": q_split_pages,
             "config": {"deepseek_thinking": deepseek_thinking, "ocr_split_accel": ocr_split_accel},
-            "strategy_note": f"切题工作流（A1-67 + A1-68）：qwen3.5-ocr 全页行定位{'（密集页空白带切块并行）' if ocr_split_accel else ''} → 不分栏候选块 + 伪图示过滤 → deepseek-flash {'thinking' if deepseek_thinking else 'non-thinking'} 分组（不含栏号）→ 空间聚类片段 + 全块 VLM 清洗 → 全局重复墨迹校验与擦除。",
+            "strategy_note": f"切题工作流（唯一归属账本架构）：qwen3.5-ocr 全页行定位{'（密集页空白带切块并行）' if ocr_split_accel else ''} → 不分栏候选块 + 伪图示过滤 → deepseek-flash {'thinking' if deepseek_thinking else 'non-thinking'} 分组 → 逐题 VLM 清洗与认领(adopt/remove) → 唯一归属解析（冲突上下文仲裁）→ 按最终保留块重算框与精确涂白交付 → 只读跨题重叠审计。",
         },
     )
