@@ -2085,15 +2085,16 @@ def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[
                 mask = np.zeros((pages[pi].H, pages[pi].W), dtype=bool)
 
             # G3: Voronoi boundary spillover cleanup (pixel-level, never changes frame geometry).
-            # Remove a small foreign fragment connected component ONLY when ALL hold:
-            #   (1) main owner is a block explicitly owned by ANOTHER question (never None/unowned,
-            #       never any block we retain in support_set);
-            #   (2) it is not part of a paired narrow-stroke "( )" answer bracket;
-            #   (3) <50% of its area lies inside our retained support block boxes;
-            #   (4) in reading-band geometry (_vband_dist) it sits with ANOTHER question's retained
-            #       text line (d_other is not None) while being either outside all of our non-shell
-            #       text line bands (d_self is None) or clearly closer to theirs (d_other+3 < d_self);
-            #   (5) small glyph scale (width <= 3*font, height <= 1.6*font).
+            # Remove a small glyph-scale fragment ONLY when ALL hold:
+            #   (1) solid glyph dimensions (height >= 0.38*font, width >= 3, area >= 10, <= 3*font x 1.6*font)
+            #       so tiny 1-3px anti-aliasing specks are never touched;
+            #   (2) main owner is either a block of ANOTHER question OR one of our own shell (empty)
+            #       text boxes -- never unowned ink (None) and never our solid retained blocks;
+            #   (3) not part of a paired slender "( )" answer-bracket stroke pair;
+            #   (4) <50% of its area lies inside our solid retained support block boxes;
+            #   (5) sits with ANOTHER question's retained text line in reading-band geometry
+            #       (_vband_dist: d_other is not None) while being outside our non-shell text line
+            #       bands (d_self is None) or clearly closer to theirs (d_other + 3 < d_self).
             # Paint ONLY the exact component ink pixels (no dilation -> zero collateral to our strokes).
             ctx_g3 = pages[pi]
             fnt_g3 = float(ctx_g3.font or 16.0)
@@ -2107,9 +2108,9 @@ def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[
             own_support_boxes_g3 = [
                 [by_id[b]["x0"], by_id[b]["y0"], by_id[b]["x1"], by_id[b]["y1"]]
                 for b in support_set
-                if b in by_id and by_id[b].get("page") == pi
+                if b in by_id and by_id[b].get("page") == pi and b not in shell_text_ids_global
             ]
-            non_shell_keep_ids_g3 = set(support_set)
+            non_shell_keep_ids_g3 = {b for b in support_set if b not in shell_text_ids_global}
             if oth_txts_g3 and own_nonshell_txts_g3 and ctx_g3.ink.any():
                 frag_mask_g3 = pe.frag_range_mask(fp_boxes, ctx_g3.H, ctx_g3.W)
                 lab_g3, st_g3, owners_g3 = ctx_g3.owners()
@@ -2124,27 +2125,30 @@ def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[
                         continue
                     if cw > 3.0 * fnt_g3 or ch > 1.6 * fnt_g3:
                         continue
+                    if ch < 0.38 * fnt_g3 or cw < 3 or int(ca) < 10:
+                        continue
                     ow_g3 = owners_g3.get(cid)
-                    # Strict foreign ownership only: never touch unowned residual ink (ow is None)
-                    # and never touch ink owned by any block we retain (even shell text boxes).
+                    # Only clean fragments owned by ANOTHER question, or small glyphs swallowed
+                    # inside our OWN shell/misplaced text box (empty OCR box with virtually no ink).
+                    # Never touch unowned residual ink (ow is None) or solid retained blocks.
                     if not isinstance(ow_g3, str) or ow_g3 in non_shell_keep_ids_g3:
                         continue
-                    if final_owner.get(ow_g3) in (None, qi):
+                    ow_q3 = final_owner.get(ow_g3)
+                    if ow_q3 in (None, qi) and ow_g3 not in shell_text_ids_global:
                         continue
-                    # Answer-bracket pair protection: a narrow vertical stroke paired with a similar
-                    # vertical stroke 0.5~2.5*font away on the same horizontal band is part of a
-                    # "( )" answer bracket, never a stray foreign glyph.
-                    if cw <= 0.4 * fnt_g3 and ch >= 0.45 * fnt_g3:
+                    # Answer-bracket pair protection: narrow slender strokes (aspect >= 3) paired
+                    # with another slender stroke 0.6~2.5*font apart on the same band form "( )".
+                    if cw <= 0.3 * fnt_g3 and ch >= 3.0 * cw and ch >= 0.5 * fnt_g3:
                         paired = False
                         for cj in range(1, len(st_g3)):
                             if cj == cid:
                                 continue
                             ox, oy, ow2, oh2, _ = [int(v) for v in st_g3[cj]]
-                            if ow2 <= 0 or ow2 > 0.4 * fnt_g3 or oh2 < 0.45 * fnt_g3:
+                            if ow2 <= 0 or ow2 > 0.3 * fnt_g3 or oh2 < 3.0 * ow2 or oh2 < 0.5 * fnt_g3:
                                 continue
                             hgap_c = max(ox - x1c, x0c - (ox + ow2), 0)
                             vov_c = min(y1c, oy + oh2) - max(y0c, oy)
-                            if 0.5 * fnt_g3 <= hgap_c <= 2.5 * fnt_g3 and vov_c >= 0.5 * min(ch, oh2):
+                            if 0.6 * fnt_g3 <= hgap_c <= 2.5 * fnt_g3 and vov_c >= 0.5 * min(ch, oh2):
                                 paired = True
                                 break
                         if paired:
