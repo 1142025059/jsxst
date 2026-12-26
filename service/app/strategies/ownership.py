@@ -1401,6 +1401,22 @@ def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[
         if not own_main:
             continue
         font_f = float(pages[pg_f].font)
+        # Keep a figure that sits in the same physical line band as ANY retained text block of its
+        # owner (e.g. option rows / short formula lines spilled into a neighbouring column). Using
+        # only the wide main-stem lines made denominators hugging those option lines look "far from
+        # own body" and let the question right below steal them.
+        own_text_all = tboxes_map_init.get(qi_own, {}).get(pg_f, [])
+        hugs_own_text = False
+        for t in own_text_all:
+            xov_t = min(fb["x1"], t[2]) - max(fb["x0"], t[0])
+            if xov_t <= 0:
+                continue
+            vgap_t = max(0.0, max(t[1] - fb["y1"], fb["y0"] - t[3]))
+            if vgap_t <= max(24.0, 1.6 * font_f):
+                hugs_own_text = True
+                break
+        if hugs_own_text:
+            continue
         h_ov_own = max(min(fb["x1"], t[2]) - max(fb["x0"], t[0]) for t in own_main)
         h_gap_own = min(max(0.0, max(t[0] - fb["x1"], fb["x0"] - t[2])) for t in own_main)
         if h_ov_own > 0 or h_gap_own <= max(36.0, 2.4 * font_f):
@@ -1837,10 +1853,29 @@ def build_final_delivery(*, states: list[dict], blocks: list[dict], by_id: dict[
             shell_fence_ids = {
                 fid for fid_set in shell_bound_keep.values() for fid in fid_set
             }
+            # Diagram-scale figure blocks owned by OTHER questions are physical ink walls: the
+            # expansion envelope must stop at their ink bounds instead of cutting into a neighbour's
+            # diagram annotations (e.g. a vertex label sitting at the bottom edge of its graph).
+            # Small formula fragments (braces / fraction bars) stay non-blocking for recall.
+            diagram_fence_ids: set[str] = set()
+            for fbid_f, fo_f in final_owner.items():
+                if fo_f is None or fo_f == qi or fbid_f in sset:
+                    continue
+                fbb = by_id.get(fbid_f)
+                if not fbb or fbb.get("kind") != "figure" or fbid_f in page_number_ids:
+                    continue
+                fpg = int(fbb["page"])
+                if fpg not in pages:
+                    continue
+                fnt_f = float(getattr(pages[fpg], "font", None) or 16.0)
+                if ((fbb["x1"] - fbb["x0"]) >= 3.0 * fnt_f
+                        and (fbb["y1"] - fbb["y0"]) >= 1.2 * fnt_f):
+                    diagram_fence_ids.add(fbid_f)
             fm = make_fragments(
                 sel, pages, pe, page_number_ids, all_blocks=blocks,
                 rescue_ids=rescue_ids_this - cand_erase,
-                foreign_ids=(foreign_ids - sset) | ((shell_fence_ids - sset) & set(final_owner.keys())),
+                foreign_ids=(foreign_ids - sset) | ((shell_fence_ids - sset) & set(final_owner.keys()))
+                             | (diagram_fence_ids - sset),
             )
             return [dict(page=f["page"], column=f["column"], bbox=f["bbox"]) for f in fm]
 

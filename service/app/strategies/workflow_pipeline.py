@@ -1753,6 +1753,21 @@ def _make_fragments(selected_blocks, pages, pe, page_number_ids, all_blocks=None
                 frag = prop
                 used_rescues.add(rid)
             frag = [int(v) for v in frag]
+            # Never expand into a page-number / footer block's ink: page numbers belong to no
+            # question, and a tight bottom/top margin would otherwise let EY swallow their glyphs.
+            pn_blocks = [b for b in all_blocks
+                         if b.get("page") == pi and b.get("id") in page_number_ids]
+            for pnb in pn_blocks:
+                if pnb["x1"] <= frag[0] or pnb["x0"] >= frag[2]:
+                    continue
+                ib_pn = ink_by_block.get(pnb["id"]) or [pnb["x0"], pnb["y0"], pnb["x1"], pnb["y1"]]
+                if frag[1] <= ib_pn[1] < frag[3]:
+                    frag[3] = min(frag[3], float(ib_pn[1]))
+                elif frag[1] < ib_pn[3] <= frag[3]:
+                    frag[1] = max(frag[1], float(ib_pn[3]))
+                else:
+                    continue
+                frag = [int(round(v)) for v in frag]
             frags.append(dict(page=pi, column=1, bbox=frag,
                               members=[b["id"] for b in comp]))
     return frags
