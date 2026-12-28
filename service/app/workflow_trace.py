@@ -65,16 +65,20 @@ def _artifact(run_id: int, work: Path, rel: str | None, label: str | None = None
 
 
 def resolve_trace_artifact(run_id: int, rel_path: str) -> Path:
-    """Resolve an artifact path strictly inside run_<id>/workflow."""
-    work = (RUN_DIR / f"run_{int(run_id)}" / "workflow").resolve()
-    if not work.is_dir():
-        raise ValueError("该 run 没有 workflow 产物目录")
+    """Resolve a Trace artifact path safely inside run_<id>/workflow or agent_react/crops."""
+    run_dir = (RUN_DIR / f"run_{int(run_id)}").resolve()
     raw = str(rel_path or "").replace("\\", "/").strip()
     if not raw or raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
         raise ValueError("非法 Trace 产物路径")
-    p = (work / raw).resolve()
+    if raw.startswith("agent_react/") or raw.startswith("crops/"):
+        base = run_dir
+    else:
+        base = (run_dir / "workflow").resolve()
+        if not base.is_dir():
+            raise ValueError("该 run 没有 workflow 产物目录")
+    p = (base / raw).resolve()
     try:
-        p.relative_to(work)
+        p.relative_to(base)
     except ValueError as exc:
         raise ValueError("非法 Trace 产物路径") from exc
     if not p.is_file():
@@ -117,8 +121,12 @@ def build_run_trace(run_id: int) -> dict[str, Any]:
         "task_name": row.get("task_name"),
         "strategy": strategy,
     }
+    if strategy == "agent_react":
+        from .agent_trace import build_agent_run_trace
+
+        return build_agent_run_trace(run_id, row)
     if strategy != "workflow_7bad":
-        return {**base_out, "reason": f"当前仅 workflow_7bad 工作流支持分阶段 Trace（本次策略：{strategy or '未知'}）"}
+        return {**base_out, "reason": f"当前仅 workflow_7bad / agent_react 策略支持 Trace（本次策略：{strategy or '未知'}）"}
 
     run_dir = RUN_DIR / f"run_{run_id}"
     work = run_dir / "workflow"

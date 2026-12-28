@@ -1055,6 +1055,7 @@ class ReactAgent:
                     obs = f"ACTION_FORMAT_ERROR: {type(exc).__name__}: {exc}。请只输出一个 JSON 对象，包含 thought/action/action_input。"
                     step_rec["parse_error"] = str(exc)
                     step_rec["observation"] = obs
+                    step_rec["candidates_after"] = _sanitize_for_trace(self.candidates)
                     self.trace_steps.append(step_rec)
                     messages.append({"role": "assistant", "content": content})
                     self._append_observation(messages, obs, [], step)
@@ -1073,6 +1074,7 @@ class ReactAgent:
                     step_rec["tool_error"] = obs_text
                 step_rec["observation"] = _sanitize_for_trace(obs_text)
                 step_rec["observation_images"] = [str(p.relative_to(self.work)) for p in obs_images]
+                step_rec["candidates_after"] = _sanitize_for_trace(self.candidates)
                 self.trace_steps.append(step_rec)
                 # persist step incrementally
                 self._write_trace(stop_reason="running")
