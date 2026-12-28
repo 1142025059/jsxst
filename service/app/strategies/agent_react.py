@@ -1086,7 +1086,7 @@ class ReactAgent:
                 # only for diagnostics; raise so the run is marked failed.
                 self._write_trace(stop_reason=stop_reason)
                 raise StrategyError(
-                    f"ReAct Agent 未在 {self.max_steps} 步内通过 finish 提交结果（{stop_reason}）。"
+                    f"切题 Agent 未在 {self.max_steps} 步内通过 finish 提交结果（{stop_reason}）。"
                     f"最后候选 {len(self.candidates)} 题，请查看 trace。",
                     self._usage_records(),
                 )
@@ -1094,7 +1094,7 @@ class ReactAgent:
             raise
         except Exception as exc:
             self._write_trace(stop_reason=f"exception: {type(exc).__name__}: {exc}")
-            raise StrategyError(f"ReAct Agent 执行异常: {type(exc).__name__}: {exc}", self._usage_records()) from exc
+            raise StrategyError(f"切题 Agent 执行异常: {type(exc).__name__}: {exc}", self._usage_records()) from exc
         self._write_trace(stop_reason=stop_reason)
         trace_meta = {
             "steps": len(self.trace_steps),
@@ -1171,7 +1171,7 @@ def run_agent_react(page_rows: list[dict[str, Any]], run_dir: Path, config: dict
     if not (get_env("DASHSCOPE_API_KEY") or "").strip():
         raise StrategyError("DASHSCOPE_API_KEY 未配置，无法调用 qwen3.5-ocr")
     if not (get_env("DEEPSEEK_API_KEY") or "").strip():
-        raise StrategyError("DEEPSEEK_API_KEY 未配置，无法调用 ReAct 控制器 deepseek-flash")
+        raise StrategyError("DEEPSEEK_API_KEY 未配置，无法调用切题 Agent 控制器 deepseek-flash")
     run_dir = Path(run_dir)
     work = run_dir / "agent_react"
     if work.exists():

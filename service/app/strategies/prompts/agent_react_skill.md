@@ -1,4 +1,4 @@
-# 试卷切题 ReAct Agent SOP
+# 试卷切题 Agent SOP
 
 ## 角色与目标
 
