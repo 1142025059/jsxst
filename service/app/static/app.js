@@ -17,6 +17,9 @@ const state = {
   parseStrategies: [],
   selectedStrategy: null,
   strategyConfigValues: {},
+  strategyDetail: null,
+  strategyDetailId: null,
+  strategyPromptActive: null,
   parsing: false,
   parsingTaskId: null,
   parsingCollectionId: null,
@@ -651,14 +654,293 @@ async function loadStrategiesPage() {
   el.innerHTML = '<div class="list-loading muted">加载中…</div>';
   try {
     const list = await api('/api/strategies');
-    el.innerHTML = list.map(s => `
-      <div class="strategy-info-card">
-        <h3>${escapeHtml(s.name)} ${s.available ? '<span class="status-pill status-success">可用</span>' : '<span class="status-pill status-failed">缺少配置</span>'}</h3>
+    el.innerHTML = list.map(s => {
+      const modelLine = s.id === 'workflow_7bad'
+        ? 'qwen3.5-ocr · deepseek-flash（分类 / 清洗 / 仲裁）'
+        : (s.id === 'tencent_async' ? '腾讯云试卷切题 QuestionSplitJob' : '');
+      return `
+      <button type="button" class="strategy-info-card" onclick="openStrategyDetail('${escapeHtml(s.id)}')">
+        <div class="strategy-info-card-top">
+          <h3>${escapeHtml(s.name)} ${s.available ? '<span class="status-pill status-success">可用</span>' : '<span class="status-pill status-failed">缺少配置</span>'}</h3>
+          <span class="strategy-info-open">查看工作流程与提示词 →</span>
+        </div>
         ${s.available ? '' : `<div class="unavailable">缺少环境变量：${escapeHtml((s.missing_env || []).join(', '))}</div>`}
-      </div>`).join('');
+        <p>${escapeHtml(s.description || '')}</p>
+        <div class="strategy-info-meta">
+          ${modelLine ? `<span class="strategy-info-tag">${escapeHtml(modelLine)}</span>` : ''}
+          ${s.cost_hint ? `<span class="strategy-info-tag strategy-info-tag-soft">${escapeHtml(s.cost_hint)}</span>` : ''}
+        </div>
+      </button>`;
+    }).join('');
   } catch (e) {
     el.innerHTML = `<div class="empty-tip">加载切题策略失败：${escapeHtml(e.message)}</div>`;
   }
+}
+
+function strategyKindMeta(kind) {
+  const map = {
+    model: ['模型', 'model'],
+    vlm: ['VLM', 'vlm'],
+    mixed: ['规则 + VLM', 'mixed'],
+    rule: ['规则', 'rule'],
+    external: ['外部 API', 'external'],
+  };
+  return map[kind] || [kind || '步骤', 'rule'];
+}
+
+async function openStrategyDetail(strategyId) {
+  state.strategyDetail = null;
+  state.strategyDetailId = strategyId;
+  state.strategyPromptActive = null;
+  const nameEl = $('#strategyDetailName');
+  const statusEl = $('#strategyDetailStatus');
+  const descEl = $('#strategyDetailDesc');
+  const metaEl = $('#strategyDetailMeta');
+  const bodyEl = $('#strategyDetailBody');
+  if (nameEl) nameEl.textContent = '加载中…';
+  if (statusEl) statusEl.innerHTML = '';
+  if (descEl) descEl.textContent = '';
+  if (metaEl) metaEl.innerHTML = '';
+  if (bodyEl) bodyEl.innerHTML = '<div class="list-loading muted">加载策略详情…</div>';
+  openModal('#strategyDetailModal');
+  try {
+    const detail = await api(`/api/strategies/${encodeURIComponent(strategyId)}`);
+    if (state.strategyDetailId !== strategyId) return;
+    state.strategyDetail = detail;
+    if (detail.prompts && detail.prompts.length) state.strategyPromptActive = detail.prompts[0].id;
+    renderStrategyDetail();
+  } catch (e) {
+    closeModal('#strategyDetailModal');
+    toast(`加载策略详情失败: ${e.message}`, true);
+  }
+}
+
+function renderStrategyDetail() {
+  const d = state.strategyDetail;
+  if (!d) return;
+  const nameEl = $('#strategyDetailName');
+  const statusEl = $('#strategyDetailStatus');
+  const descEl = $('#strategyDetailDesc');
+  const metaEl = $('#strategyDetailMeta');
+  const bodyEl = $('#strategyDetailBody');
+  if (nameEl) nameEl.textContent = d.name || d.id || '';
+  if (statusEl) {
+    statusEl.innerHTML = d.available
+      ? '<span class="status-pill status-success">可用</span>'
+      : '<span class="status-pill status-failed">缺少配置</span>';
+  }
+  if (descEl) descEl.textContent = d.description || '';
+  const models = (d.workflow && d.workflow.models) || [];
+  const prompts = d.prompts || [];
+  if (metaEl) {
+    const chips = [`<span class="strategy-detail-chip">${escapeHtml(d.id || '')}</span>`];
+    models.forEach(m => {
+      chips.push(`<span class="strategy-detail-chip"><b>${escapeHtml(m.role || '')}</b> ${escapeHtml(m.model || '')}</span>`);
+    });
+    if (prompts.length) chips.push(`<span class="strategy-detail-chip">提示词 ${prompts.length} 个</span>`);
+    metaEl.innerHTML = chips.join('');
+  }
+  if (!bodyEl) return;
+  const missing = d.available
+    ? ''
+    : `<div class="strategy-detail-missing">缺少环境变量：${escapeHtml((d.missing_env || []).join(', '))}</div>`;
+  bodyEl.innerHTML = `${missing}${renderStrategyWorkflow(d)}${renderStrategyPrompts(d)}${renderStrategyDetailConfig(d)}`;
+  if (prompts.length) {
+    renderStrategyPromptTabs();
+    renderStrategyPromptViewer();
+  }
+}
+
+function renderStrategyWorkflow(d) {
+  const stages = (d.workflow && d.workflow.stages) || [];
+  if (!stages.length) return '';
+  return `
+    <section class="strategy-detail-section">
+      <div class="strategy-section-head">
+        <div>
+          <h3>工作流程</h3>
+          <p>按实际执行顺序展示 · 共 ${stages.length} 步 · 含模型 / 规则与输入输出</p>
+        </div>
+      </div>
+      <div class="strategy-stage-list">
+        ${stages.map((st, idx) => {
+          const [kindLabel, kindClass] = strategyKindMeta(st.kind);
+          const modelHtml = st.model ? `<span class="strategy-stage-model">${escapeHtml(st.model)}</span>` : '';
+          const promptBtn = st.prompt_id
+            ? `<button type="button" class="strategy-inline-link" onclick="switchStrategyPrompt('${escapeHtml(st.prompt_id)}', true)">查看此步提示词 →</button>`
+            : '';
+          return `
+          <div class="strategy-stage-row">
+            <div class="strategy-stage-rail">
+              <span class="strategy-stage-index">${escapeHtml(st.index != null ? st.index : idx + 1)}</span>
+              ${idx < stages.length - 1 ? '<span class="strategy-stage-connector" aria-hidden="true"></span>' : ''}
+            </div>
+            <div class="strategy-stage-card">
+              <div class="strategy-stage-head">
+                <div class="strategy-stage-title">
+                  <b>${escapeHtml(st.name || '')}</b>
+                  <span class="strategy-kind-badge kind-${escapeHtml(kindClass)}">${escapeHtml(kindLabel)}</span>
+                  ${modelHtml}
+                </div>
+                ${promptBtn}
+              </div>
+              <p class="strategy-stage-desc">${escapeHtml(st.description || '')}</p>
+              <div class="strategy-stage-io">
+                <div><span class="strategy-io-label">输入</span>${escapeHtml(st.input || '—')}</div>
+                <div><span class="strategy-io-label">输出</span>${escapeHtml(st.output || '—')}</div>
+              </div>
+              ${st.module ? `<div class="strategy-stage-module"><code>${escapeHtml(st.module)}</code></div>` : ''}
+            </div>
+          </div>`;
+        }).join('')}
+      </div>
+    </section>`;
+}
+
+function renderStrategyPrompts(d) {
+  const prompts = d.prompts || [];
+  if (!prompts.length) {
+    return `
+      <section class="strategy-detail-section" id="strategyPromptSection">
+        <div class="strategy-section-head">
+          <div>
+            <h3>提示词管理</h3>
+            <p>该策略通过外部 API 完成切题，不调用本地提示词。</p>
+          </div>
+        </div>
+        <div class="strategy-empty-box">此策略没有提示词配置。</div>
+      </section>`;
+  }
+  return `
+    <section class="strategy-detail-section" id="strategyPromptSection">
+      <div class="strategy-section-head">
+        <div>
+          <h3>提示词管理</h3>
+          <p>展示当前运行实际读取的提示词文件；点击工作流步骤中的“查看此步提示词”也会定位到这里。</p>
+        </div>
+      </div>
+      <div id="strategyPromptTabs" class="strategy-prompt-tabs"></div>
+      <div id="strategyPromptViewer" class="strategy-prompt-viewer"></div>
+    </section>`;
+}
+
+function renderStrategyPromptTabs() {
+  const tabsEl = $('#strategyPromptTabs');
+  if (!tabsEl) return;
+  const prompts = (state.strategyDetail && state.strategyDetail.prompts) || [];
+  tabsEl.innerHTML = prompts.map(p => {
+    const active = p.id === state.strategyPromptActive;
+    return `
+      <button type="button" class="strategy-prompt-tab ${active ? 'active' : ''}" onclick="switchStrategyPrompt('${escapeHtml(p.id)}')">
+        <span class="strategy-prompt-tab-role">${escapeHtml(p.short_role || p.role || '')}</span>
+        <span class="strategy-prompt-tab-title">${escapeHtml(p.title || '')}</span>
+        <span class="strategy-prompt-tab-meta">${escapeHtml(p.model || '')}${p.filename ? ` · ${escapeHtml(p.filename)}` : ''}</span>
+      </button>`;
+  }).join('');
+}
+
+function renderStrategyPromptViewer() {
+  const viewer = $('#strategyPromptViewer');
+  if (!viewer) return;
+  const prompts = (state.strategyDetail && state.strategyDetail.prompts) || [];
+  if (!prompts.length) {
+    viewer.innerHTML = '';
+    return;
+  }
+  const activeId = state.strategyPromptActive || prompts[0].id;
+  const p = prompts.find(x => x.id === activeId) || prompts[0];
+  const placeholders = (p.placeholders || []).map(x => `<code>${escapeHtml(x)}</code>`).join(' ');
+  viewer.innerHTML = `
+    <div class="strategy-prompt-viewer-head">
+      <div>
+        <div class="strategy-prompt-title">
+          <b>${escapeHtml(p.title || '')}</b>
+          <span class="strategy-kind-badge kind-vlm">${escapeHtml(p.role || '')}</span>
+        </div>
+        <div class="strategy-prompt-file"><code>${escapeHtml(p.path || '')}</code></div>
+      </div>
+      <button type="button" class="btn btn-ghost-blue btn-sm" onclick="copyStrategyPrompt()">复制全文</button>
+    </div>
+    <p class="strategy-prompt-desc">${escapeHtml(p.description || '')}</p>
+    <div class="strategy-prompt-meta">
+      <span>模型：<b>${escapeHtml(p.model || '—')}</b></span>
+      <span>字数：${escapeHtml(p.chars != null ? p.chars : '—')}</span>
+      <span>行数：${escapeHtml(p.lines != null ? p.lines : '—')}</span>
+      <span>更新：${escapeHtml(p.updated_at || '—')}</span>
+      <span>sha256：<code>${escapeHtml(p.sha256_short || '')}</code></span>
+      <span>占位符：${placeholders || '无'}</span>
+    </div>
+    ${p.available === false ? '<div class="strategy-detail-missing">提示词文件不存在</div>' : ''}
+    <pre class="strategy-prompt-pre">${escapeHtml(p.content || '')}</pre>`;
+}
+
+function switchStrategyPrompt(promptId, scrollToSection) {
+  state.strategyPromptActive = promptId;
+  renderStrategyPromptTabs();
+  renderStrategyPromptViewer();
+  if (scrollToSection) {
+    const sec = $('#strategyPromptSection');
+    if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+}
+
+function copyStrategyPrompt() {
+  const prompts = (state.strategyDetail && state.strategyDetail.prompts) || [];
+  const p = prompts.find(x => x.id === state.strategyPromptActive) || prompts[0];
+  if (!p) return;
+  const text = p.content || '';
+  const fallback = () => {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      toast('已复制提示词全文');
+    } catch {
+      toast('复制失败，请手动选择文本复制', true);
+    }
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => toast('已复制提示词全文')).catch(fallback);
+  } else {
+    fallback();
+  }
+}
+
+function renderStrategyDetailConfig(d) {
+  const fields = d.config_fields || [];
+  const configHtml = fields.length
+    ? `<div class="strategy-detail-config">${fields.map(f => {
+        const def = f.type === 'checkbox' ? (f.default ? '开启' : '关闭') : String(f.default != null ? f.default : '—');
+        return `
+          <div class="strategy-config-card">
+            <div class="strategy-config-card-head">
+              <b>${escapeHtml(f.label || f.key || '')}</b>
+              <code>${escapeHtml(f.key || '')}</code>
+              <span class="strategy-config-default">默认：${escapeHtml(def)}</span>
+            </div>
+            <p>${escapeHtml(f.hint || '')}</p>
+          </div>`;
+      }).join('')}</div>`
+    : '<div class="strategy-empty-box">该策略没有可调运行配置。</div>';
+  const costHtml = d.cost_hint
+    ? `<div class="strategy-cost-box"><b>计费说明</b><span>${escapeHtml(d.cost_hint)}</span></div>`
+    : '';
+  return `
+    <section class="strategy-detail-section">
+      <div class="strategy-section-head">
+        <div>
+          <h3>运行配置与计费</h3>
+          <p>提交切题任务时可调整的配置项与计费口径。</p>
+        </div>
+      </div>
+      ${configHtml}
+      ${costHtml}
+    </section>`;
 }
 
 /* ---------- paper modal: files order + page order ---------- */

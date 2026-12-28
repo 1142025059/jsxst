@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>jsxst 试卷切题工作台</title>
   <link rel="icon" href="/static/favicon.ico" />
-  <link rel="stylesheet" href="/static/style.css?v=20261227f" />
+  <link rel="stylesheet" href="/static/style.css?v=20261228c" />
 </head>
 <body>
   <aside class="sidebar">
@@ -414,6 +414,22 @@
     </div>
   </div>
 
+  <!-- 切题策略详情：工作流程 + 提示词管理 + 运行配置 -->
+  <div id="strategyDetailModal" class="modal hidden">
+    <div class="modal-card modal-strategy-detail">
+      <div class="strategy-detail-head">
+        <div class="strategy-detail-head-main">
+          <div class="strategy-detail-eyebrow">切题策略详情</div>
+          <h2><span id="strategyDetailName">加载中…</span> <span id="strategyDetailStatus"></span></h2>
+          <p id="strategyDetailDesc" class="strategy-detail-desc"></p>
+          <div id="strategyDetailMeta" class="strategy-detail-meta"></div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="closeModal('#strategyDetailModal')">✕</button>
+      </div>
+      <div id="strategyDetailBody" class="strategy-detail-body"></div>
+    </div>
+  </div>
+
   <!-- 计价说明 -->
   <div id="pricingModal" class="modal hidden">
     <div class="modal-card modal-pricing">
@@ -557,7 +573,7 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261228a"></script>
+  <script src="/static/app.js?v=20261228c"></script>
   <script src="/static/trace.js?v=20261228b"></script>
 </body>
 </html>

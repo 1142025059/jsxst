@@ -167,6 +167,16 @@ async def strategies():
     return out
 
 
+@app.get("/api/strategies/{strategy_id}")
+async def strategy_detail(strategy_id: str):
+    """Strategy detail: workflow stages, live prompt files, models and config fields."""
+    from .strategy_details import get_strategy_detail
+    detail = await asyncio.to_thread(get_strategy_detail, strategy_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="未找到切题策略")
+    return detail
+
+
 @app.get("/api/parse-preferences")
 async def parse_preferences():
     """Last-used parsing hyperparameters (latest run per strategy + latest strategy)."""
