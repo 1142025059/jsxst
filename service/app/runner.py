@@ -11,6 +11,7 @@ from .db import db, dumps, loads, now_iso
 from .files import crop_image_from_pages, get_page_previews, media_url
 from .strategies.common import StrategyError, StrategyResult
 from .strategies.tencent import run_tencent_async
+from .strategies.aliyun_cut import run_aliyun_cut
 from .strategies.workflow import run_workflow
 from .strategies.workflow2 import run_workflow2
 from .strategies.agent_react import run_agent_react
@@ -63,6 +64,8 @@ def process_run(run_id: int) -> None:
     try:
         if strategy == "tencent_async":
             result = run_tencent_async(page_rows, run_dir, config)
+        elif strategy == "aliyun_cut":
+            result = run_aliyun_cut(page_rows, run_dir, config)
         elif strategy == "workflow_7bad":
             result = run_workflow(page_rows, run_dir, config)
         elif strategy == "workflow2":

@@ -82,6 +82,7 @@ Worker 进程（python -m app.worker，asyncio 调度 + 分策略隔离线程池
 | 策略 | 环境变量 |
 |---|---|
 | 腾讯云异步试卷切题 | `TENCENTCLOUD_SECRET_ID`、`TENCENTCLOUD_SECRET_KEY`（可选 `TENCENTCLOUD_REGION`，默认 `ap-guangzhou`） |
+| 阿里云百炼试卷切题 | `ALIBABA_CLOUD_ACCESS_KEY_ID`、`ALIBABA_CLOUD_ACCESS_KEY_SECRET`（RAM 授权 `edututor:CutQuestions`）、`BAILIAN_WORKSPACE_ID`；图片公网托管二选一：`ALIYUN_OSS_BUCKET`（可选 `ALIYUN_OSS_ENDPOINT` 默认 `https://oss-cn-hangzhou.aliyuncs.com`、`ALIYUN_OSS_PREFIX` 默认 `jsxst/aliyun_cut/`、`ALIYUN_OSS_ACCESS_KEY_ID`/`ALIYUN_OSS_ACCESS_KEY_SECRET` 默认复用上面的 AK/SK）或 `JSXST_PUBLIC_BASE_URL`（公网可访问的本服务地址，如 `https://xxx.example.com`，映射 `{base}/media/<preview_path>`） |
 | 切题工作流 | `DASHSCOPE_API_KEY`（调用 `qwen3.5-ocr`）、`DEEPSEEK_API_KEY`（调用 `deepseek-flash`） |
 
 服务会先读进程环境变量；在 Windows 本地运行时也会尝试读取当前用户环境变量（不落盘、不返回前端）。前端只显示策略是否可用以及缺失的变量名。
@@ -98,6 +99,12 @@ Worker 进程（python -m app.worker，asyncio 调度 + 分策略隔离线程池
      - **轻量结果整理规则**：同一个 `ResultList` 中的多个 `Coord` 按其 `CoordPageIndex` 合并为同一道题的多个片段（覆盖跨栏/跨页）；如果 `Question[].ResultList` 外层条目自身没有文本/选项/图示/表格（空壳容器），自动展开为内层子题，并把错挂的子题图示按「文字提及图示 + 纵向重叠」重新归属到对应子题，同时复用外层容器左边界补回嵌套子题缺失的题号边距；如果父题本身有题干，则把内层子题的文本合并回父题，不拆分复合题；重叠且文本包含的重复条目（如嵌套里的局部残行与后续完整题）合并到较完整条目；如果某个 `ResultList` 条目只识别出选项（如单独的 `D. ...`），按坐标重叠/下方相邻规则合并到所属题，避免多出一条假题；题号按切题结果顺序 1..N 重新编号，不使用 OCR 识别出的表面题号；不做扩框、空白涂白、孤儿合并等额外后处理。
      - 提交接口不自动重试，避免重复计费；同一 `JobId` 轮询查询不计费；最终 `Describe` 响应保存到 run 目录的 `tencent_raw_response.json`。
      - **强制串行**：独立于工作流并发的单独通道，最多同时运行 1 个腾讯云异步任务（含进程内锁 + 队列数据库级全局约束）；其余腾讯云任务排队等待，不占用工作流槽位。
+   - `aliyun_cut`：阿里云百炼 EduTutor `CutQuestions`（同步单页接口，公测免费 1000 次/天、5 QPS）。
+     - `image` 只接受公网图片 URL：每页预览 JPEG 先上传 `ALIYUN_OSS_BUCKET` 生成 600s 临时签名 URL（调用结束即删对象）；未配置 OSS 时可用 `JSXST_PUBLIC_BASE_URL` 走本服务 `/media/<preview_path>`；
+     - 每页调用 1 次 `/service/cutApi`（`workspaceId` 走 query，body `image` + `parameters: {struct: true, extract_images: false}`），`data` 是 JSON 字符串需二次解析；
+     - **轻量结果整理规则**：每题 `pos_list` 的每个 8 元组四边形（4 个点）转轴对齐 bbox 并各生成一个片段（同题多框保留为多片段）；坐标系自动识别原图像素 / 归一化（可用 `ALIYUN_CUT_COORD_SPACE=pixel|norm1000|norm1` 强制）；`info` 的题干 + 选项 + 子题拼为题目 text，答案单列为 `answer_text`，题型记为 `question_type`；题号按返回顺序 1..N 重新编号；不做扩框、空白涂白等后处理；
+     - 原始响应保存到 run 目录 `aliyun_cut/page_XXX_response.json`；公测免费，成本按 0 元统计（`usage.detail` 记录每页 request_id / 耗时 / input_tokens / output_tokens）；
+     - 走通用 Worker 并发池（非腾讯云串行通道），模块内用全局节流保证不超过 5 QPS。
    - `workflow_7bad`：A1-67 + A1-68 切题工作流（同步策略管线，由异步 Worker 调度并发执行）。
      - `qwen3.5-ocr` 全页行级 OCR → 不分栏候选块与伪图示过滤 → `deepseek-flash` thinking 语义分组（候选表不含栏号）→ 空间聚类片段 + 规则扩框 + `deepseek-flash` 全块 VLM 清洗 → 全局重复墨迹校验与擦除（A1-68，保守保护，无参考标注）；
      - 提示词与确定性规则均为通用策略，不针对单卷硬编码：分组/清洗提示词位于 `service/app/strategies/prompts/`；分组后会把与唯一题行同行紧邻的 ignored 细小公式残片（括号/分数/根式碎片）召回；清洗前给出同行紧邻公式残片几何提示，清洗后保护与保留文字同行的细公式残片、当前题首个题号/题干锚点，并阻止删空全部可见正文；
@@ -134,6 +141,7 @@ Worker 进程（python -m app.worker，asyncio 调度 + 分策略隔离线程池
 | 资源 | 单价口径 | 说明 |
 |---|---|---|
 | 腾讯云异步试卷切题 | ¥0.24/页（后付费刊例价） | 按实际提交页数统计；首次开通可能有共享免费资源包，实际现金支出可能为 0，账单以腾讯云为准 |
+| 阿里云百炼试卷切题 CutQuestions | ¥0（公测免费） | 单账号单接口 1000 次/天、5 QPS；每页 1 次调用；商用价格以阿里云官方为准 |
 | `qwen3.5-ocr` | 输入 ¥0.5/百万 token，输出 ¥2/百万 token | 工作流估算口径，从响应 usage 统计 |
 | `deepseek-flash` | 高峰：缓存命中 ¥0.04/M、未命中 ¥2/M、输出 ¥8/M；空闲时段 5 折：¥0.02/M、¥1/M、¥4/M | 人民币官方价；高峰为北京时间周一至周五 9:00–12:00、14:00–18:00（不含法定节假日），其余时段为空闲时段 |
 
@@ -167,6 +175,7 @@ service/
 │   ├── strategies/
 │   │   ├── common.py    # StrategyResult / 成本计算
 │   │   ├── tencent.py   # 腾讯云异步试卷切题
+│   │   ├── aliyun_cut.py # 阿里云百炼 CutQuestions（同步单页 + OSS 临时签名 URL）
 │   │   ├── workflow.py  # A1-67 + A1-68 工作流封装
 │   │   └── workflow_pipeline.py  # 不分栏候选/空间聚类清洗/全局重复墨迹校验
 │   └── static/          # 前端 index.html / app.js / style.css

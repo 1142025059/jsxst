@@ -283,7 +283,68 @@ _TENCENT_STAGES: list[dict[str, Any]] = [
     },
 ]
 
+_ALIYUN_CUT_STAGES: list[dict[str, Any]] = [
+    {
+        "id": "publish_image",
+        "index": 1,
+        "name": "页面图片公网化",
+        "kind": "external",
+        "executor": "阿里云 OSS",
+        "model": None,
+        "module": "service/app/strategies/aliyun_cut.py",
+        "input": "页面预览 JPEG",
+        "output": "临时签名 URL（或 JSXST_PUBLIC_BASE_URL /media 地址）",
+        "description": "CutQuestions 只接受公网图片 URL：优先上传阿里云 OSS 生成 600s 签名 URL，调用结束即删除对象；未配置 OSS 时可用 JSXST_PUBLIC_BASE_URL 指向本服务的 /media。",
+        "prompt_id": None,
+    },
+    {
+        "id": "cut",
+        "index": 2,
+        "name": "调用 CutQuestions 切题",
+        "kind": "external",
+        "executor": "阿里云百炼 API",
+        "model": "EduTutor CutQuestions（2025-07-07）",
+        "module": "service/app/strategies/aliyun_cut.py",
+        "input": "页面图片 URL（每页 1 次调用，5 QPS 限流）",
+        "output": "questions[]：pos_list 多边形 + info 结构化信息",
+        "description": "同步 POST /service/cutApi：struct=true、extract_images=false；返回 data 为 JSON 字符串，含每题 pos_list（8 元组四边形，可多个）与题干/选项/图示/答案/子题及其坐标。",
+        "prompt_id": None,
+    },
+    {
+        "id": "normalize",
+        "index": 3,
+        "name": "坐标归一化与题号重排",
+        "kind": "rule",
+        "executor": "规则",
+        "model": None,
+        "module": "service/app/strategies/aliyun_cut.py",
+        "input": "questions[].pos_list + info",
+        "output": "归一化后的题目与多片段坐标",
+        "description": "每个 pos_list 四边形转轴对齐 bbox 并归一化（自动识别像素/归一化坐标系，可用 ALIYUN_CUT_COORD_SPACE 覆盖）；同题多个 pos_list 保留为多个片段；题干+选项+子题拼为 text，答案单列；题号按返回顺序 1..N。",
+        "prompt_id": None,
+    },
+    {
+        "id": "delivery",
+        "index": 4,
+        "name": "最终交付",
+        "kind": "rule",
+        "executor": "规则",
+        "model": None,
+        "module": "service/app/strategies/aliyun_cut.py",
+        "input": "归一化题目与片段坐标",
+        "output": "题目片段 bbox、裁图、最终 predictions",
+        "description": "按归一化后的片段坐标生成交付结果；不做扩框/涂白等额外后处理。",
+        "prompt_id": None,
+    },
+]
+
+
 _STRATEGY_WORKFLOWS: dict[str, dict[str, Any]] = {
+    "aliyun_cut": {
+        "stages": _ALIYUN_CUT_STAGES,
+        "models": [{"role": "试卷切题", "model": "阿里云百炼 EduTutor CutQuestions"}],
+        "prompts": [],
+    },
     "workflow2": {
         "stages": _WORKFLOW2_STAGES,
         "models": [

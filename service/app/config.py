@@ -49,6 +49,12 @@ PRICING_ROWS = [
         "note": "后付费刊例价，不扣减免费资源包",
     },
     {
+        "model": "阿里云百炼试卷切题 CutQuestions",
+        "billing": "按页（公测免费）",
+        "price": "公测免费：1000 次/天/账号",
+        "note": "阿里云百炼 EduTutor 公测阶段免费（单账号单接口每天 1000 次、5 QPS）；商用价格以阿里云官方为准",
+    },
+    {
         "model": "qwen3.5-ocr",
         "billing": "按 token",
         "price": f"输入 ¥{QWEN_INPUT_PER_M_CNY:g}/M；输出 ¥{QWEN_OUTPUT_PER_M_CNY:g}/M",
@@ -106,6 +112,13 @@ STRATEGIES = {
         "cost_hint": "按页计费：每页调用 qwen3.5-ocr 2 次（题目框识别 + 行定位），按 token 估算（输入 ¥0.5/M、输出 ¥2/M）。",
         "config_fields": [],
     },
+    "aliyun_cut": {
+        "id": "aliyun_cut",
+        "name": "阿里云百炼试卷切题",
+        "description": "阿里云百炼 EduTutor CutQuestions 同步单页接口：每页预览图上传阿里云 OSS 生成临时签名 URL（或经 JSXST_PUBLIC_BASE_URL 暴露 /media），提交 CutQuestions 返回每道题的 pos_list 多边形坐标框与结构化题干/选项/答案/子题；同题多个 pos_list 展开为多个片段，题号按返回顺序 1..N 编号，不做扩框/涂白等后处理。",
+        "cost_hint": "公测阶段免费：单账号单接口 1000 次/天、5 QPS；每页 1 次调用（单页图片，一页一次）。",
+        "config_fields": [],
+    },
     "agent_react": {
         "id": "agent_react",
         "name": "切题 ReAct Agent",
@@ -118,6 +131,18 @@ STRATEGIES = {
 TENCENT_SID_NAMES = ("TENCENTCLOUD_SECRET_ID", "TENCENT_SECRET_ID", "TC_SECRET_ID")
 TENCENT_KEY_NAMES = ("TENCENTCLOUD_SECRET_KEY", "TENCENT_SECRET_KEY", "TC_SECRET_KEY")
 TENCENT_REGION_NAMES = ("TENCENTCLOUD_REGION", "TENCENT_REGION")
+
+# Aliyun Bailian EduTutor CutQuestions + temporary public image hosting.
+ALIYUN_AK_NAMES = ("ALIBABA_CLOUD_ACCESS_KEY_ID", "ALIYUN_ACCESS_KEY_ID")
+ALIYUN_SK_NAMES = ("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "ALIYUN_ACCESS_KEY_SECRET")
+ALIYUN_WORKSPACE_NAMES = ("BAILIAN_WORKSPACE_ID", "DASHSCOPE_WORKSPACE_ID")
+ALIYUN_OSS_BUCKET_NAMES = ("ALIYUN_OSS_BUCKET", "ALIBABA_CLOUD_OSS_BUCKET")
+ALIYUN_OSS_ENDPOINT_NAMES = ("ALIYUN_OSS_ENDPOINT",)
+ALIYUN_OSS_PREFIX_NAMES = ("ALIYUN_OSS_PREFIX",)
+ALIYUN_OSS_AK_NAMES = ("ALIYUN_OSS_ACCESS_KEY_ID",)
+ALIYUN_OSS_SK_NAMES = ("ALIYUN_OSS_ACCESS_KEY_SECRET",)
+ALIYUN_PUBLIC_BASE_NAMES = ("JSXST_PUBLIC_BASE_URL",)
+ALIYUN_CUT_COORD_SPACE_NAMES = ("ALIYUN_CUT_COORD_SPACE",)
 
 
 def _read_windows_env(name: str) -> str | None:
@@ -156,6 +181,16 @@ def ensure_runtime_env() -> None:
         TENCENT_REGION_NAMES,
         ("DASHSCOPE_API_KEY", "QWEN_API_KEY"),
         ("DEEPSEEK_API_KEY",),
+        ALIYUN_AK_NAMES,
+        ALIYUN_SK_NAMES,
+        ALIYUN_WORKSPACE_NAMES,
+        ALIYUN_OSS_BUCKET_NAMES,
+        ALIYUN_OSS_ENDPOINT_NAMES,
+        ALIYUN_OSS_PREFIX_NAMES,
+        ALIYUN_OSS_AK_NAMES,
+        ALIYUN_OSS_SK_NAMES,
+        ALIYUN_PUBLIC_BASE_NAMES,
+        ALIYUN_CUT_COORD_SPACE_NAMES,
     ):
         value = get_env(*names)
         if value:
@@ -178,6 +213,15 @@ def missing_credentials(strategy: str) -> list[str]:
     elif strategy == "workflow2":
         if not get_env("DASHSCOPE_API_KEY", "QWEN_API_KEY"):
             missing.append("DASHSCOPE_API_KEY")
+    elif strategy == "aliyun_cut":
+        if not get_env(*ALIYUN_AK_NAMES):
+            missing.append("ALIBABA_CLOUD_ACCESS_KEY_ID")
+        if not get_env(*ALIYUN_SK_NAMES):
+            missing.append("ALIBABA_CLOUD_ACCESS_KEY_SECRET")
+        if not get_env(*ALIYUN_WORKSPACE_NAMES):
+            missing.append("BAILIAN_WORKSPACE_ID")
+        if not get_env(*ALIYUN_OSS_BUCKET_NAMES) and not get_env(*ALIYUN_PUBLIC_BASE_NAMES):
+            missing.append("ALIYUN_OSS_BUCKET")
     elif strategy == "agent_react":
         if not get_env("DASHSCOPE_API_KEY", "QWEN_API_KEY"):
             missing.append("DASHSCOPE_API_KEY")

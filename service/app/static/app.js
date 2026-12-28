@@ -276,6 +276,14 @@ function hyperParamRows(run) {
     }
   } else if (run.strategy === 'tencent_async') {
     rows.push(['OCR / 切题接口', '腾讯云试卷切题 QuestionSplitJob']);
+  } else if (run.strategy === 'aliyun_cut') {
+    rows.push(['OCR / 切题接口', '阿里云百炼 EduTutor CutQuestions（同步单页）']);
+    if (meta.image_hosting) {
+      rows.push(['图片托管', meta.image_hosting === 'oss' ? '阿里云 OSS 临时签名 URL' : 'JSXST_PUBLIC_BASE_URL /media']);
+    }
+    if (meta.input_tokens != null || meta.output_tokens != null) {
+      rows.push(['接口 Token 用量', `输入 ${meta.input_tokens ?? 0} / 输出 ${meta.output_tokens ?? 0}`]);
+    }
   }
   Object.entries(cfg).forEach(([k, v]) => {
     if (k === 'deepseek_thinking' || k === 'deepseek_disable_thinking' || k === 'ocr_split_accel') return;
@@ -1669,6 +1677,7 @@ function renderHistoryList(runs) {
     ['workflow2', 0],
     ['workflow_7bad', 1],
     ['tencent_async', 2],
+    ['aliyun_cut', 3],
   ]);
   const orderedGroups = [...groups.entries()].sort(([ka], [kb]) => {
     const oa = strategyOrder.has(ka) ? strategyOrder.get(ka) : Number.MAX_SAFE_INTEGER;
