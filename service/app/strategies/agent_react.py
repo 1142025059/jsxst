@@ -688,6 +688,48 @@ class ReactAgent:
             summary += "\n发现 " + str(len(issues)) + " 个问题：\n" + "\n".join(issues[:60])
         else:
             summary += "\n未发现越界、重复题号或不同题之间的重叠框。"
+        # Generic coverage audit against OCR lines previously obtained by ocr_lines.
+        # This is evidence only: headers/notes/footers may legitimately remain uncovered,
+        # while option/stem lines left outside every box reveal an omitted boundary.
+        if self.lines_cache:
+            merged_by_page: dict[int, list[dict[str, Any]]] = {}
+            for (pg, _roi), lns in self.lines_cache.items():
+                bucket = merged_by_page.setdefault(pg, [])
+                for ln in lns:
+                    bucket.append(ln)
+            uncovered: list[str] = []
+            partial: list[str] = []
+            seen_ln: set[tuple] = set()
+            for pg in sorted(merged_by_page):
+                page_boxes = [b for (_n, p, b) in flat if p == pg]
+                for ln in merged_by_page[pg]:
+                    b = [float(v) for v in ln["bbox_px"]]
+                    text = str(ln.get("text") or "").strip()
+                    if not text:
+                        continue
+                    key = (pg, tuple(round(v, 1) for v in b), text)
+                    if key in seen_ln:
+                        continue
+                    seen_ln.add(key)
+                    fully_inside = any(
+                        b[0] >= qb[0] - 4 and b[1] >= qb[1] - 4
+                        and b[2] <= qb[2] + 4 and b[3] <= qb[3] + 4
+                        for qb in page_boxes
+                    )
+                    cx, cy = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
+                    center_inside = any(qb[0] <= cx <= qb[2] and qb[1] <= cy <= qb[3] for qb in page_boxes)
+                    if not center_inside:
+                        uncovered.append(f"p{pg} [{int(b[0])},{int(b[1])},{int(b[2])},{int(b[3])}] {text[:80]}")
+                    elif not fully_inside:
+                        partial.append(f"p{pg} [{int(b[0])},{int(b[1])},{int(b[2])},{int(b[3])}] {text[:80]}")
+            if uncovered or partial:
+                summary += "\n\nOCR 文字行覆盖审计（仅使用你已调用 ocr_lines 得到的行；大题标题/注意事项/页眉页脚/页码可保持未覆盖，但选项/题干/题号行若未覆盖或仅部分覆盖说明框不完整）："
+                if uncovered:
+                    summary += f"\n未被任何题目框覆盖的行（{len(uncovered)}）：\n" + "\n".join(uncovered[:80])
+                if partial:
+                    summary += f"\n仅部分被框覆盖的边界行（{len(partial)}）：\n" + "\n".join(partial[:40])
+            else:
+                summary += "\nOCR 文字行覆盖审计：所有已缓存的 OCR 文字行均被某个题目框完整覆盖。"
         return summary, []
 
     def tool_finish(self, args: dict[str, Any]) -> tuple[str, list[Path]]:
