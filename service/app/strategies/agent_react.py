@@ -38,7 +38,7 @@ STRATEGY_ID = "agent_react"
 MODEL_OCR = w2.MODEL
 MODEL_AGENT = "deepseek-flash"
 SOP_FILE = Path(__file__).resolve().parent / "prompts" / "agent_react_skill.md"
-DEFAULT_MAX_STEPS = 36
+DEFAULT_MAX_STEPS = 64
 MAX_DS_TOKENS = 8192
 DEEPSEEK_HOST = "api.deepseek.com"
 DEEPSEEK_PATH = "/chat/completions"
@@ -328,7 +328,7 @@ class ReactAgent:
                                  or os.environ.get("JSXST_REACT_MAX_STEPS", DEFAULT_MAX_STEPS))
         except Exception:
             self.max_steps = DEFAULT_MAX_STEPS
-        self.max_steps = max(1, min(48, self.max_steps))
+        self.max_steps = max(1, min(64, self.max_steps))
 
     # ---- qwen wrapper -------------------------------------------------
     def _qwen_call(self, image_path: Path, prompt: str, max_tokens: int,
