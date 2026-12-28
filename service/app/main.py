@@ -330,6 +330,29 @@ async def get_run(run_id: int):
     return await get_repository().get_run(run_id)
 
 
+@app.get("/api/runs/{run_id}/trace")
+async def get_run_trace_api(run_id: int):
+    """Workflow stage-by-stage trace (OCR -> blocks -> grouping -> clean -> ownership -> delivery)."""
+    from .workflow_trace import build_run_trace
+    try:
+        return await asyncio.to_thread(build_run_trace, run_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.get("/api/runs/{run_id}/trace/artifact")
+async def get_run_trace_artifact_api(run_id: int, path: str = Query(..., description="workflow 目录下的相对路径")):
+    """Open a raw workflow artifact referenced by the trace view."""
+    from .workflow_trace import resolve_trace_artifact
+    try:
+        artifact = await asyncio.to_thread(resolve_trace_artifact, run_id, path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if artifact is None:
+        raise HTTPException(status_code=404, detail="Trace 产物文件不存在")
+    return FileResponse(str(artifact))
+
+
 # ---------- standard annotations + one-click evaluation ----------
 @app.get("/api/tasks/{task_id}/reference")
 async def get_task_reference_api(task_id: int):
