@@ -651,6 +651,36 @@ def segment_page_by_anchors(
              max(0, b[0] - pad):min(width, b[2] + pad)] = False
     clean = ink & mask
 
+    # Suppress scanner border lines / long rules sitting in the outer page
+    # margin. A continuous vertical line at the page edge makes every scan row
+    # "contain ink", which destroys blank-gap splitting between questions.
+    edge_x = max(4, int(round(0.04 * width)))
+    edge_y = max(4, int(round(0.04 * height)))
+    col_cover = clean.sum(axis=0)
+    for x in list(range(0, min(width, edge_x))) + list(range(max(0, width - edge_x), width)):
+        if col_cover[x] > 0.10 * height:
+            clean[:, x] = False
+    row_cover = clean.sum(axis=1)
+    for y in list(range(0, min(height, edge_y))) + list(range(max(0, height - edge_y), height)):
+        if row_cover[y] > 0.10 * width:
+            clean[y, :] = False
+    # Remove small isolated scan marks / broken border fragments that live
+    # entirely inside the outer 4% page margin.
+    try:
+        import cv2
+        num, labels, cstats, _ = cv2.connectedComponentsWithStats(
+            clean.astype(np.uint8), 8
+        )
+        drop_labels = []
+        for l in range(1, num):
+            lx, ly, lw, lh, _area = [int(v) for v in cstats[l]]
+            if lx + lw <= edge_x or lx >= width - edge_x or ly + lh <= edge_y or ly >= height - edge_y:
+                drop_labels.append(l)
+        if drop_labels:
+            clean[np.isin(labels, drop_labels)] = False
+    except Exception:
+        pass
+
     anchors = [
         ln for ln in lines
         if ln.get("_anchor") is not None
@@ -773,6 +803,8 @@ def segment_page_by_anchors(
             pxhi = min(xhi, content_x1 + content_pad)
             limit = prefix_end if prefix_limit is None else min(prefix_limit, prefix_end)
             b = ink_bbox(pxlo, pxhi, 0, limit)
+            if b is not None and (b[3] - b[1]) <= max(3, int(round(0.004 * height))):
+                b = None  # thin horizontal rule / scan artifact, not text
             if b is not None:
                 frags.append({
                     "bbox_px": b, "question_no": prev_q, "col": ci,
@@ -783,28 +815,170 @@ def segment_page_by_anchors(
                     "assigned_to": prev_q, "bbox_px": b,
                 })
 
+        # Build vertical bands first. When full-width ink projection has no
+        # real blank gap between two adjacent anchors (e.g. next question's
+        # side figure reaches up beside the previous question's tail), fall
+        # back to the gap between their OCR text lines and mark both bands for
+        # component-aware bbox extraction.
+        bands: list[dict[str, Any]] = []
         top = prefix_end
+        fallback_band_idxs: set[int] = set()
         for i, a in enumerate(c):
-            qno = a["_anchor"]
             if i == len(c) - 1:
                 bottom = height
             else:
-                nxt_top = int(round(c[i + 1]["bbox_px"][1]))
+                nxt = c[i + 1]
+                nxt_top = int(round(nxt["bbox_px"][1]))
                 bottom = _split_bottom(rows, top, nxt_top)
-            b = ink_bbox(xlo, xhi, top, bottom)
-            if b is not None:
-                frags.append({
-                    "bbox_px": b, "question_no": qno, "col": ci,
-                    "src": "anchor",
-                })
-                audit.append({
-                    "page_col": ci + 1, "kind": "anchor", "anchor": qno,
-                    "anchor_text": a.get("text", "").strip()[:80],
-                    "band": [xlo, int(top), xhi, int(bottom)],
-                    "bbox_px": b, "col": ci,
-                })
-            prev_q = qno
+                if bottom <= int(round(a["bbox_px"][1])) + 1:
+                    last_bottom = int(round(a["bbox_px"][3]))
+                    for ln in lines:
+                        if ln is a or ln is nxt:
+                            continue
+                        if ln.get("_header") or ln.get("_footer") or ln.get("_ignored"):
+                            continue
+                        lb = ln["bbox_px"]
+                        lcy = (lb[1] + lb[3]) / 2.0
+                        if top < lcy < nxt_top - 1:
+                            last_bottom = max(last_bottom, int(round(lb[3])))
+                    bottom = (last_bottom + nxt_top) // 2
+                    bottom = max(top + 1, min(nxt_top - 1, bottom))
+                    fallback_band_idxs.add(i)
+                    fallback_band_idxs.add(i + 1)
+            bands.append({"i": i, "anchor": a, "top": int(top), "bottom": int(bottom)})
             top = bottom
+
+        comp_pix: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        if fallback_band_idxs:
+            try:
+                import cv2
+                sub_mask = clean[:, xlo:xhi].astype(np.uint8)
+                num, labels, _stats, cents = cv2.connectedComponentsWithStats(sub_mask, 8)
+                for bi in sorted(fallback_band_idxs):
+                    bd = bands[bi]
+                    sel = [
+                        l for l in range(1, num)
+                        if bd["top"] <= float(cents[l][1]) < bd["bottom"]
+                    ]
+                    if not sel:
+                        continue
+                    mask = np.isin(labels, sel)
+                    ys, xs_ = np.where(mask)
+                    comp_pix[bi] = (ys, xs_ + xlo)
+            except Exception:
+                comp_pix = {}
+
+        def pix_bbox(ys: np.ndarray, xs_: np.ndarray) -> list[int] | None:
+            if len(xs_) == 0 or len(ys) == 0:
+                return None
+            return [int(xs_.min()), int(ys.min()), int(xs_.max()) + 1, int(ys.max()) + 1]
+
+        def gutter_groups(ys: np.ndarray, xs_: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+            """Split one question's pixels along a wide blank vertical gutter
+            (side figure next to text), preserving left-to-right order."""
+            if len(xs_) == 0:
+                return []
+            gap_thr = max(12, int(round(0.02 * width)))
+            present = np.zeros(width, dtype=bool)
+            present[xs_] = True
+            idxs = np.where(present)[0]
+            if len(idxs) == 0:
+                return []
+            gaps = []
+            prev = idxs[0]
+            for xv in idxs[1:]:
+                if int(xv) - int(prev) - 1 >= gap_thr:
+                    gaps.append((int(prev) + 1, int(xv)))
+                prev = xv
+            if not gaps:
+                return [(ys, xs_)]
+            cuts = [((g0 + g1) // 2) for g0, g1 in gaps]
+            out = []
+            lo = -1
+            for cut in cuts + [width + 1]:
+                m = (xs_ > lo) & (xs_ < cut)
+                if m.any():
+                    out.append((ys[m], xs_[m]))
+                lo = cut
+            return out
+
+        col_frag_recs: list[dict[str, Any]] = []
+        for bi, bd in enumerate(bands):
+            a = bd["anchor"]
+            qno = a["_anchor"]
+            btop, bbot = bd["top"], bd["bottom"]
+            pieces: list[tuple[np.ndarray | None, np.ndarray | None, list[int]]] = []
+            if bi in comp_pix:
+                ys, xs_ = comp_pix[bi]
+                for gy, gx in gutter_groups(ys, xs_):
+                    gb = pix_bbox(gy, gx)
+                    if gb is not None:
+                        pieces.append((gy, gx, gb))
+            else:
+                b = ink_bbox(xlo, xhi, btop, bbot)
+                if b is not None:
+                    pieces.append((None, None, b))
+            for py, px, pb in pieces:
+                col_frag_recs.append({
+                    "question_no": qno, "anchor": a, "band": [xlo, btop, xhi, bbot],
+                    "bbox": pb, "ys": py, "xs": px, "col": ci,
+                })
+
+        # If a later question's side figure starts above the earlier question's
+        # bottom (rectangles overlap), split the earlier question's own pixels
+        # at the figure top so the two questions don't cover each other.
+        changed = True
+        guard = 0
+        while changed and guard < 10:
+            changed = False
+            guard += 1
+            for ia in range(len(col_frag_recs)):
+                A = col_frag_recs[ia]
+                if A.get("ys") is None:
+                    continue
+                for ib in range(len(col_frag_recs)):
+                    if ia == ib:
+                        continue
+                    B = col_frag_recs[ib]
+                    if str(B["question_no"]) == str(A["question_no"]):
+                        continue
+                    ax0, ay0, ax1, ay1 = A["bbox"]
+                    bx0, by0, bx1, by1 = B["bbox"]
+                    if min(ax1, bx1) <= max(ax0, bx0):
+                        continue
+                    if ay0 < by0 < ay1 and ay0 < by1:
+                        ays, axs = A["ys"], A["xs"]
+                        m_up = ays < by0
+                        m_dn = ~m_up
+                        repl = []
+                        for m in (m_up, m_dn):
+                            if m.any():
+                                bbx = pix_bbox(ays[m], axs[m])
+                                if bbx is not None:
+                                    repl.append({**A, "bbox": bbx, "ys": ays[m], "xs": axs[m]})
+                        if len(repl) >= 2:
+                            col_frag_recs[ia:ia + 1] = repl
+                            changed = True
+                            break
+                if changed:
+                    break
+
+        for rec in col_frag_recs:
+            a = rec["anchor"]
+            qno = rec["question_no"]
+            b = rec["bbox"]
+            frags.append({
+                "bbox_px": b, "question_no": qno, "col": ci,
+                "src": "anchor",
+            })
+            audit.append({
+                "page_col": ci + 1, "kind": "anchor", "anchor": qno,
+                "anchor_text": a.get("text", "").strip()[:80],
+                "band": rec["band"],
+                "bbox_px": b, "col": ci,
+            })
+        if bands:
+            prev_q = bands[-1]["anchor"]["_anchor"]
 
     return frags, audit, prev_q, stats
 
