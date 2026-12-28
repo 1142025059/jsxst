@@ -23,7 +23,7 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from ..config import get_env
+from ..config import DATA_DIR, get_env
 from . import workflow2 as w2
 from .common import (
     StrategyError,
@@ -958,7 +958,12 @@ def run_agent_react(page_rows: list[dict[str, Any]], run_dir: Path, config: dict
     input_dir.mkdir(parents=True, exist_ok=True)
     page_paths: list[Path] = []
     for idx, row in enumerate(page_rows, 1):
-        src = Path(row.get("preview_path") or row.get("file_path") or row.get("path"))
+        local_preview = row.get("local_preview_path")
+        if local_preview:
+            src = Path(local_preview)
+        else:
+            pv = Path(row.get("preview_path") or row.get("file_path") or row.get("path"))
+            src = pv if pv.is_absolute() else (DATA_DIR / pv)
         dst = input_dir / f"page{idx:04d}{src.suffix.lower() or '.jpg'}"
         shutil.copyfile(src, dst)
         page_paths.append(dst)
