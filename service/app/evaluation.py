@@ -26,7 +26,7 @@ JUDGE_HOST = "api.deepseek.com"
 JUDGE_PATH = "/chat/completions"
 JUDGE_MODEL = "deepseek-flash"
 JUDGE_PROMPT = SERVICE_DIR.parent / "scripts" / "A1-64" / "prompt_judge_v2.txt"
-JUDGE_VERSION = 3  # 3: 混入他题文字/公式块判 fail；题号残缺、仅缺末尾答题括号按 pass
+JUDGE_VERSION = 4  # 4: 复核图2/图1复用人类看到的交付/参考裁图字节；图3/图4只显示参考框/预测框内内容，避免暴露图2外的邻题文字
 STRICT_ENGINE_VERSION = 2  # 2: _a64_placements 精确镜像 compose_fragments（修复多 panel 映射错位）
 _STRICT_REFRESH_LOCK = threading.Lock()
 EVAL_DIR = DATA_DIR / "evaluations"
@@ -532,6 +532,13 @@ def _make_overview(page_img: Image.Image, ref_frags: list[dict], pred_frags: lis
     else:
         miss = ink & rmask & ~pmask
         extra = ink & pmask & ~rmask
+    # Judge must see only the content visible in the reference/prediction crops
+    # (human view). Mask neighboring page text outside both boxes, and for
+    # workflow delivered crops also mask pixels that were whited out on delivery.
+    visible = rmask | pmask
+    if delivered_mask is not None:
+        visible = rmask | (pmask & (delivered_mask[ry1:ry2, rx1:rx2] | ~ink))
+    arr[~visible] = (255, 255, 255)
     arr[miss] = (0, 220, 255)
     arr[extra] = (255, 0, 220)
     ov = Image.fromarray(arr, "RGB")
@@ -581,13 +588,16 @@ def _build_evidence(task_id: int, run_id: int, order_idx: int, out_dir: Path,
         return None
     rf = rq.get("fragments") or []
     pf = pq.get("fragments") or []
-    ref_crop = _crop_question(imgs, rf)
+    # Use exactly the same crop rendering bytes that the human compare view uses.
+    ref_crop = _crop_with_boxes(imgs, rf, None, upscale_to=1500) or _crop_question(imgs, rf)
     # 预测侧直接使用最终交付裁图（已做 VLM 清洗/去重），不能再用原页 bbox 重画
     crop_rel = pq.get("crop_path")
     pred_crop = None
+    pred_src = None
     if crop_rel:
         fp = DATA_DIR / str(crop_rel)
         if fp.is_file():
+            pred_src = fp
             try:
                 pred_crop = Image.open(fp).convert("RGB")
             except Exception:
@@ -620,6 +630,13 @@ def _build_evidence(task_id: int, run_id: int, order_idx: int, out_dir: Path,
         zoom = zoom.resize((zoom.width * scale, zoom.height * scale), Image.Resampling.NEAREST)
     paths = [out_dir / "1_ref.jpg", out_dir / "2_pred.jpg", out_dir / "3_overview.jpg", out_dir / "4_zoom.jpg"]
     for img, p in zip([ref_crop, pred_crop, ov, zoom], paths):
+        if p.name == "1_ref.jpg":
+            img.convert("RGB").save(p, format="JPEG", quality=93)
+            continue
+        if p.name == "2_pred.jpg" and pred_src is not None and pred_src.suffix.lower() in (".jpg", ".jpeg"):
+            # Byte-identical copy: judge sees exactly the delivered crop file served to humans.
+            p.write_bytes(pred_src.read_bytes())
+            continue
         _save_jpg(img, p)
     return paths
 
@@ -875,6 +892,8 @@ def render_compare_jpeg(run_id: int, question_no: str, occurrence: int = 0, side
         fp = DATA_DIR / str(q["crop_path"])
         if fp.is_file():
             try:
+                if fp.suffix.lower() in (".jpg", ".jpeg"):
+                    return fp.read_bytes()
                 im = Image.open(fp).convert("RGB")
                 buf = io.BytesIO()
                 im.save(buf, format="JPEG", quality=92)
