@@ -350,27 +350,45 @@ def _mark_non_question_blocks(lines: list[dict], width: int, height: int) -> Non
             continue
         ln["_header_start"] = True
         cur = ln
-        if _ends_sentence(str(cur.get("text") or "")):
-            continue
-        for nxt in ordered[i + 1:i + 4]:
+        for _ in range(3):
+            cur_text = str(cur.get("text") or "").strip()
+            if _ends_sentence(cur_text):
+                break
+            if (not cur.get("_header_cont")
+                    and "：" not in cur_text and ":" not in cur_text
+                    and len(cur_text) < 12):
+                break
+            cur_b = cur["bbox_px"]
+            tol = 0.05 * width
+            below = []
+            for cand in ordered:
+                if cand is cur:
+                    continue
+                cb = cand["bbox_px"]
+                if cb[1] <= cur_b[1] + 1:
+                    continue
+                ccx = (cb[0] + cb[2]) / 2.0
+                if not (cur_b[0] - tol <= ccx <= cur_b[2] + tol):
+                    continue
+                below.append(cand)
+            if not below:
+                break
+            nxt = min(below, key=lambda c: (c["bbox_px"][1], c["bbox_px"][0]))
             if nxt.get("_header") or nxt.get("_footer"):
                 break
             if nxt.get("_anchor") is not None:
                 break
-            gap = nxt["bbox_px"][1] - cur["bbox_px"][3]
+            gap = nxt["bbox_px"][1] - cur_b[3]
             if gap < -4 or gap > max_gap:
                 break
             t = str(nxt.get("text") or "").strip()
-            if not t or OPTION_RE.match(t) or SUBPART_RE.match(t):
-                break
-            cx = (nxt["bbox_px"][0] + nxt["bbox_px"][2]) / 2.0
-            if not (ln["bbox_px"][0] - 0.05 * width <= cx <= ln["bbox_px"][2] + 0.05 * width):
+            if (not t or "$" in t or not re.match(r"^[\u4e00-\u9fff]", t)
+                    or t.startswith(("(", "（"))
+                    or OPTION_RE.match(t) or SUBPART_RE.match(t)):
                 break
             nxt["_header"] = True
             nxt["_header_cont"] = True
             cur = nxt
-            if _ends_sentence(t):
-                break
 
     header_tops = [
         ln["bbox_px"][1] for ln in ordered
@@ -385,8 +403,15 @@ def _mark_non_question_blocks(lines: list[dict], width: int, height: int) -> Non
         if not below_headers or ln["bbox_px"][1] > 0.6 * height:
             continue
         stop_y = min(below_headers)
+        inst_x0 = float(ln["bbox_px"][0])
+        x_tol = max(40.0, 0.20 * width)
         for other in ordered:
             if other.get("_header"):
+                continue
+            # Restrict to the instruction block's column: on two-column exam
+            # pages, the other column starts higher and its questions can sit
+            # in the same y-range as the instructions.
+            if float(other["bbox_px"][0]) > inst_x0 + x_tol:
                 continue
             if ln["bbox_px"][1] - 2 <= other["bbox_px"][1] < stop_y:
                 other["_ignored"] = True
@@ -831,50 +856,156 @@ def segment_page_by_anchors(
         bands: list[dict[str, Any]] = []
         top = prefix_end
         fallback_band_idxs: set[int] = set()
+        block_lines_all = headers + ignored
         for i, a in enumerate(c):
             if i == len(c) - 1:
                 bottom = height
+                interval_end = height
             else:
                 nxt = c[i + 1]
                 nxt_top = int(round(nxt["bbox_px"][1]))
+                interval_end = nxt_top
                 bottom = _split_bottom(rows, top, nxt_top)
-                if bottom <= int(round(a["bbox_px"][1])) + 1:
-                    last_bottom = int(round(a["bbox_px"][3]))
-                    for ln in lines:
-                        if ln is a or ln is nxt:
-                            continue
-                        if ln.get("_header") or ln.get("_footer") or ln.get("_ignored"):
-                            continue
-                        lb = ln["bbox_px"]
-                        lcy = (lb[1] + lb[3]) / 2.0
-                        if top < lcy < nxt_top - 1:
-                            last_bottom = max(last_bottom, int(round(lb[3])))
+                last_bottom = int(round(a["bbox_px"][3]))
+                for ln in lines:
+                    if ln is a or ln is nxt:
+                        continue
+                    if ln.get("_header") or ln.get("_footer") or ln.get("_ignored"):
+                        continue
+                    lb = ln["bbox_px"]
+                    lcx = (lb[0] + lb[2]) / 2.0
+                    lcy = (lb[1] + lb[3]) / 2.0
+                    if xlo <= lcx <= xhi and top < lcy < nxt_top - 1:
+                        last_bottom = max(last_bottom, int(round(lb[3])))
+                if bottom <= last_bottom:
                     bottom = (last_bottom + nxt_top) // 2
                     bottom = max(top + 1, min(nxt_top - 1, bottom))
                     fallback_band_idxs.add(i)
                     fallback_band_idxs.add(i + 1)
+            a_top = int(round(a["bbox_px"][1]))
+            blocks_in_col = []
+            for bln in block_lines_all:
+                lb = bln["bbox_px"]
+                lcx = (lb[0] + lb[2]) / 2.0
+                if not (xlo <= lcx <= xhi):
+                    continue
+                if lb[1] >= a_top - 2 and lb[1] < interval_end:
+                    blocks_in_col.append(lb)
+            skip_bottom = bottom
+            if blocks_in_col:
+                b_top = min(int(round(lb[1])) for lb in blocks_in_col)
+                b_bot = max(int(round(lb[3])) for lb in blocks_in_col)
+                if b_top > top:
+                    bottom = max(top + 1, min(bottom, b_top))
+                skip_bottom = max(bottom, min(interval_end, b_bot))
             bands.append({"i": i, "anchor": a, "top": int(top), "bottom": int(bottom)})
-            top = bottom
+            top = skip_bottom
 
-        comp_pix: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        comp_groups: dict[int, list[tuple[np.ndarray, np.ndarray, bool]]] = {}
         if fallback_band_idxs:
             try:
                 import cv2
                 sub_mask = clean[:, xlo:xhi].astype(np.uint8)
-                num, labels, _stats, cents = cv2.connectedComponentsWithStats(sub_mask, 8)
-                for bi in sorted(fallback_band_idxs):
-                    bd = bands[bi]
-                    sel = [
-                        l for l in range(1, num)
-                        if bd["top"] <= float(cents[l][1]) < bd["bottom"]
-                    ]
-                    if not sel:
+                num, labels, cstats, cents = cv2.connectedComponentsWithStats(sub_mask, 8)
+                text_boxes = []
+                for ln in lines:
+                    if ln.get("_header") or ln.get("_footer") or ln.get("_ignored"):
                         continue
-                    mask = np.isin(labels, sel)
-                    ys, xs_ = np.where(mask)
-                    comp_pix[bi] = (ys, xs_ + xlo)
+                    lb = ln["bbox_px"]
+                    if xlo <= (lb[0] + lb[2]) / 2.0 <= xhi:
+                        text_boxes.append(lb)
+
+                def is_text_comp(l: int) -> bool:
+                    cx = float(cents[l][0]) + xlo
+                    cy = float(cents[l][1])
+                    for lb in text_boxes:
+                        if (lb[0] - 2 <= cx <= lb[2] + 2
+                                and lb[1] - 2 <= cy <= lb[3] + 2):
+                            return True
+                    return False
+
+                fallback_ranges = [
+                    (bands[bi]["top"], bands[bi]["bottom"])
+                    for bi in sorted(fallback_band_idxs)
+                ]
+                fmin = min(t for t, _ in fallback_ranges)
+                fmax = max(b for _, b in fallback_ranges)
+                fig_labels = []
+                for l in range(1, num):
+                    lx, ly, lw, lh, _a = [int(v) for v in cstats[l]]
+                    if ly + lh <= fmin or ly >= fmax:
+                        continue
+                    if not is_text_comp(l):
+                        fig_labels.append(l)
+
+                blob_target: dict[int, int] = {}
+                band_fig_blobs: dict[int, list[list[int]]] = {bi: [] for bi in fallback_band_idxs}
+                if fig_labels:
+                    fig_mask = np.isin(labels, fig_labels).astype(np.uint8)
+                    k = max(9, int(round(0.012 * width)))
+                    if k % 2 == 0:
+                        k += 1
+                    dilated = cv2.dilate(fig_mask, np.ones((k, k), np.uint8), iterations=1)
+                    _n2, lab2, _s2, _c2 = cv2.connectedComponentsWithStats(dilated, 8)
+                    blobs: dict[int, list[int]] = {}
+                    for l in fig_labels:
+                        lx, ly = int(cstats[l][0]), int(cstats[l][1])
+                        bid = int(lab2[ly, lx])
+                        blobs.setdefault(bid, []).append(l)
+                    for bid, members in blobs.items():
+                        by0 = min(int(cstats[l][1]) for l in members)
+                        by1 = max(int(cstats[l][1] + cstats[l][3]) for l in members)
+                        best_bi = None
+                        best_ov = -1
+                        for bi in sorted(fallback_band_idxs):
+                            bd = bands[bi]
+                            ov = max(0, min(by1, bd["bottom"]) - max(by0, bd["top"]))
+                            if ov > best_ov:
+                                best_ov = ov
+                                best_bi = bi
+                        if best_bi is not None:
+                            band_fig_blobs[best_bi].append(members)
+                            for l in members:
+                                blob_target[l] = best_bi
+
+                fig_label_set = set(fig_labels)
+                band_text_labels: dict[int, set[int]] = {bi: set() for bi in fallback_band_idxs}
+                for l in range(1, num):
+                    if l in fig_label_set:
+                        continue
+                    cy = float(cents[l][1])
+                    for bi in fallback_band_idxs:
+                        bd = bands[bi]
+                        if bd["top"] <= cy < bd["bottom"]:
+                            band_text_labels[bi].add(l)
+                            break
+
+                for bi in sorted(fallback_band_idxs):
+                    groups: list[tuple[np.ndarray, np.ndarray, bool]] = []
+                    text_sel = sorted(band_text_labels.get(bi, set()))
+                    if text_sel:
+                        mask = np.isin(labels, text_sel)
+                        ys, xs_ = np.where(mask)
+                        if len(ys):
+                            groups.append((ys, xs_ + xlo, False))
+                    for members in band_fig_blobs.get(bi, []):
+                        mask = np.isin(labels, sorted(members))
+                        ys, xs_ = np.where(mask)
+                        if len(ys):
+                            groups.append((ys, xs_ + xlo, True))
+                    if len(groups) > 1 and any(g[2] for g in groups):
+                        fig_members = sorted({
+                            l for members in band_fig_blobs.get(bi, []) for l in members
+                        })
+                        if fig_members:
+                            groups = [g for g in groups if not g[2]]
+                            mask = np.isin(labels, fig_members)
+                            ys, xs_ = np.where(mask)
+                            if len(ys):
+                                groups.append((ys, xs_ + xlo, True))
+                    comp_groups[bi] = groups
             except Exception:
-                comp_pix = {}
+                comp_groups = {}
 
         def pix_bbox(ys: np.ndarray, xs_: np.ndarray) -> list[int] | None:
             if len(xs_) == 0 or len(ys) == 0:
@@ -916,12 +1047,21 @@ def segment_page_by_anchors(
             qno = a["_anchor"]
             btop, bbot = bd["top"], bd["bottom"]
             pieces: list[tuple[np.ndarray | None, np.ndarray | None, list[int]]] = []
-            if bi in comp_pix:
-                ys, xs_ = comp_pix[bi]
-                for gy, gx in gutter_groups(ys, xs_):
-                    gb = pix_bbox(gy, gx)
-                    if gb is not None:
-                        pieces.append((gy, gx, gb))
+            cgroups = comp_groups.get(bi) or []
+            if cgroups:
+                band_pieces: list[tuple[np.ndarray, np.ndarray, list[int]]] = []
+                for gy, gx, is_fig in cgroups:
+                    if is_fig:
+                        gb = pix_bbox(gy, gx)
+                        if gb is not None:
+                            band_pieces.append((gy, gx, gb))
+                    else:
+                        for sgy, sgx in gutter_groups(gy, gx):
+                            gb = pix_bbox(sgy, sgx)
+                            if gb is not None:
+                                band_pieces.append((sgy, sgx, gb))
+                band_pieces.sort(key=lambda t: t[2][0])
+                pieces.extend(band_pieces)
             else:
                 b = ink_bbox(xlo, xhi, btop, bbot)
                 if b is not None:
@@ -956,7 +1096,21 @@ def segment_page_by_anchors(
                         continue
                     if ay0 < by0 < ay1 and ay0 < by1:
                         ays, axs = A["ys"], A["xs"]
-                        m_up = ays < by0
+                        split_y = by0
+                        present_rows = set(int(v) for v in np.unique(ays))
+                        max_adj = max(4, int(round(0.006 * height)))
+                        lo_y = max(ay0, by0 - max_adj)
+                        yv = by0 - 1
+                        while yv >= lo_y and yv in present_rows:
+                            yv -= 1
+                        if yv >= lo_y:
+                            run_end = yv
+                            while yv >= lo_y and yv not in present_rows:
+                                yv -= 1
+                            run_start = yv + 1
+                            if run_end - run_start + 1 >= 2:
+                                split_y = (run_start + run_end) // 2
+                        m_up = ays < split_y
                         m_dn = ~m_up
                         repl = []
                         for m in (m_up, m_dn):
