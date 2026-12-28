@@ -38,7 +38,7 @@ STRATEGY_ID = "agent_react"
 MODEL_OCR = w2.MODEL
 MODEL_AGENT = "deepseek-flash"
 SOP_FILE = Path(__file__).resolve().parent / "prompts" / "agent_react_skill.md"
-DEFAULT_MAX_STEPS = 24
+DEFAULT_MAX_STEPS = 32
 MAX_DS_TOKENS = 8192
 DEEPSEEK_HOST = "api.deepseek.com"
 DEEPSEEK_PATH = "/chat/completions"
@@ -698,7 +698,6 @@ class ReactAgent:
                 for ln in lns:
                     bucket.append(ln)
             uncovered: list[str] = []
-            partial: list[str] = []
             seen_ln: set[tuple] = set()
             for pg in sorted(merged_by_page):
                 page_boxes = [b for (_n, p, b) in flat if p == pg]
@@ -711,25 +710,68 @@ class ReactAgent:
                     if key in seen_ln:
                         continue
                     seen_ln.add(key)
-                    fully_inside = any(
-                        b[0] >= qb[0] - 4 and b[1] >= qb[1] - 4
-                        and b[2] <= qb[2] + 4 and b[3] <= qb[3] + 4
-                        for qb in page_boxes
-                    )
                     cx, cy = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
                     center_inside = any(qb[0] <= cx <= qb[2] and qb[1] <= cy <= qb[3] for qb in page_boxes)
                     if not center_inside:
                         uncovered.append(f"p{pg} [{int(b[0])},{int(b[1])},{int(b[2])},{int(b[3])}] {text[:80]}")
-                    elif not fully_inside:
-                        partial.append(f"p{pg} [{int(b[0])},{int(b[1])},{int(b[2])},{int(b[3])}] {text[:80]}")
-            if uncovered or partial:
-                summary += "\n\nOCR 文字行覆盖审计（仅使用你已调用 ocr_lines 得到的行；大题标题/注意事项/页眉页脚/页码可保持未覆盖，但选项/题干/题号行若未覆盖或仅部分覆盖说明框不完整）："
-                if uncovered:
-                    summary += f"\n未被任何题目框覆盖的行（{len(uncovered)}）：\n" + "\n".join(uncovered[:80])
-                if partial:
-                    summary += f"\n仅部分被框覆盖的边界行（{len(partial)}）：\n" + "\n".join(partial[:40])
+            if uncovered:
+                summary += (
+                    "\n\nOCR 文字行覆盖审计（仅使用你已调用 ocr_lines 得到的行；大题标题/注意事项/页眉页脚/页码可保持未覆盖，"
+                    "但选项/题干/题号行若未覆盖说明框不完整）：\n"
+                    + "\n".join(uncovered[:80])
+                )
             else:
-                summary += "\nOCR 文字行覆盖审计：所有已缓存的 OCR 文字行均被某个题目框完整覆盖。"
+                summary += "\nOCR 文字行覆盖审计：所有已缓存的 OCR 文字行均被某个题目框覆盖。"
+        # Generic near-boundary ink audit: report unclaimed ink within 6px outside
+        # each candidate fragment border.  It catches clipped braces/answer lines/
+        # options without applying any semantic rule; the Agent decides from crops.
+        if flat:
+            ring_w = 6
+            gray_cache: dict[int, np.ndarray] = {}
+            nearby: list[str] = []
+            for num, pg, b in flat:
+                if pg not in gray_cache:
+                    gray_cache[pg] = np.asarray(Image.open(self.page_paths[pg - 1]).convert("L"))
+                arr = gray_cache[pg]
+                H, W = arr.shape
+                x0, y0, x1, y1 = [int(round(v)) for v in b]
+                x0, y0 = max(0, min(W, x0)), max(0, min(H, y0))
+                x1, y1 = max(0, min(W, x1)), max(0, min(H, y1))
+                page_boxes = [qb for (_n, p, qb) in flat if p == pg]
+                sides = {
+                    "左": (max(0, x0 - ring_w), y0, x0, y1),
+                    "右": (x1, y0, min(W, x1 + ring_w), y1),
+                    "上": (x0, max(0, y0 - ring_w), x1, y0),
+                    "下": (x0, y1, x1, min(H, y1 + ring_w)),
+                }
+                for side, (bx0, by0, bx1, by1) in sides.items():
+                    if bx1 <= bx0 or by1 <= by0:
+                        continue
+                    sub = arr[by0:by1, bx0:bx1]
+                    ys, xs = np.where(sub < 170)
+                    if xs.size < 3:
+                        continue
+                    # Ignore ink that is already inside another candidate box.
+                    pts = []
+                    for xx, yy in zip(xs.tolist(), ys.tolist()):
+                        gx, gy = bx0 + xx, by0 + yy
+                        if any(qb[0] - 0.5 <= gx <= qb[2] + 0.5 and qb[1] - 0.5 <= gy <= qb[3] + 0.5 for qb in page_boxes):
+                            continue
+                        pts.append((gx, gy))
+                    if len(pts) < 3:
+                        continue
+                    xs2 = [p[0] for p in pts]
+                    ys2 = [p[1] for p in pts]
+                    nearby.append(
+                        f"Q{num} p{pg} {side}侧外 {ring_w}px 内有 {len(pts)} 个未归属墨迹像素，"
+                        f"bbox=[{min(xs2)},{min(ys2)},{max(xs2)+1},{max(ys2)+1}]"
+                    )
+            if nearby:
+                summary += (
+                    "\n\n框外近邻墨迹审计（框外 6px 内未被其他题目框覆盖的墨迹；可能是被截断的本题内容，"
+                    "也可能是紧邻标题/页眉页脚/相邻行；请对提示处 crop_page 后判断）：\n"
+                    + "\n".join(nearby[:80])
+                )
         return summary, []
 
     def tool_finish(self, args: dict[str, Any]) -> tuple[str, list[Path]]:
