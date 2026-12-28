@@ -632,6 +632,8 @@ def _build_evidence(task_id: int, run_id: int, order_idx: int, out_dir: Path,
     if scale > 1:
         zoom = zoom.resize((zoom.width * scale, zoom.height * scale), Image.Resampling.NEAREST)
     paths = [out_dir / "1_ref.jpg", out_dir / "2_pred.jpg", out_dir / "3_overview.jpg", out_dir / "4_zoom.jpg"]
+    # 1_ref/2_pred bypass _save_jpg, so create the evidence dir here first.
+    out_dir.mkdir(parents=True, exist_ok=True)
     for img, p in zip([ref_crop, pred_crop, ov, zoom], paths):
         if p.name == "1_ref.jpg":
             img.convert("RGB").save(p, format="JPEG", quality=93)
@@ -1115,7 +1117,8 @@ def _llm_done(res: dict[str, Any] | None) -> bool:
     llm = (res or {}).get("llm") or {}
     return (bool(llm.get("enabled")) and not llm.get("error")
             and int(llm.get("judge_version") or 0) == JUDGE_VERSION
-            and not int(llm.get("pending") or 0))
+            and not int(llm.get("pending") or 0)
+            and not int(llm.get("errors") or 0))
 
 
 def _update_llm_fields(conn, eval_id: int, res: dict[str, Any], duration_ms: int | None = None) -> None:
