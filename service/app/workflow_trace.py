@@ -754,11 +754,11 @@ def build_run_trace(run_id: int) -> dict[str, Any]:
                 "id": "candidates",
                 "index": 3,
                 "label": "候选块",
-                "subtitle": "OCR 文字行 + 残余墨迹连通域 figure",
+                "subtitle": "模型实际输入：candidates/t1/pageN_annot.jpg（原页 + 候选框 + B 编号）",
                 "summary": f"{len(page_blocks)} 块（text {page_text_n} / figure {page_fig_n}）",
                 "badge": f"{len(page_blocks)} 块",
                 "tone": "ok" if page_blocks else "warn",
-                "image_url": f"/api/runs/{run_id}/trace/state?page={pno}&stage=candidates",
+                "image_url": f"/api/runs/{run_id}/trace/state?page={pno}&stage=candidates&src=model_input",
             },
             {
                 "id": "grouping",

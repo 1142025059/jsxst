@@ -91,6 +91,13 @@ def _workflow_dir(run_id: int) -> Path:
     return work
 
 
+def candidate_input_image(run_id: int, page: int) -> Path | None:
+    """Return the exact annotated page image sent to the grouping VLM, if present."""
+    work = _workflow_dir(run_id)
+    path = work / "candidates" / "t1" / f"page{int(page)}_annot.jpg"
+    return path if path.is_file() else None
+
+
 def _find_page_file(work: Path, page: int) -> Path:
     input_dir = work / "input"
     candidates: list[tuple[int, Path]] = []

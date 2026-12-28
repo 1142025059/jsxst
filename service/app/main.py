@@ -359,11 +359,19 @@ async def get_run_trace_state_api(
     page: int = Query(1, ge=1),
     stage: str = Query(..., description="状态图阶段：ocr/candidates/grouping/ownership/delivery"),
 ):
-    """Render a read-only page state image for the workflow Trace state graph."""
-    from .workflow_trace_states import STATE_IDS, render_state_image
+    """Return the exact candidate input image, or render other Trace states."""
+    from .workflow_trace_states import STATE_IDS, candidate_input_image, render_state_image
     if stage not in STATE_IDS:
         raise HTTPException(status_code=400, detail=f"不支持的状态图阶段：{stage}")
     try:
+        if stage == "candidates":
+            actual = await asyncio.to_thread(candidate_input_image, run_id, page)
+            if actual is not None:
+                return FileResponse(
+                    str(actual),
+                    media_type="image/jpeg",
+                    headers={"Cache-Control": "private, max-age=300"},
+                )
         content = await asyncio.to_thread(render_state_image, run_id, page, stage)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
