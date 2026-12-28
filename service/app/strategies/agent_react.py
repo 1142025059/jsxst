@@ -328,7 +328,7 @@ class ReactAgent:
                                  or os.environ.get("JSXST_REACT_MAX_STEPS", DEFAULT_MAX_STEPS))
         except Exception:
             self.max_steps = DEFAULT_MAX_STEPS
-        self.max_steps = max(1, min(30, self.max_steps))
+        self.max_steps = max(1, min(48, self.max_steps))
 
     # ---- qwen wrapper -------------------------------------------------
     def _qwen_call(self, image_path: Path, prompt: str, max_tokens: int,
@@ -820,17 +820,34 @@ class ReactAgent:
                 )
             else:
                 summary += "\nOCR 文字行覆盖审计：所有已缓存的 OCR 文字行均被某个题目框覆盖。"
-        # Generic near-boundary ink audit: report unclaimed ink within 6px outside
-        # each candidate fragment border.  It catches clipped braces/answer lines/
-        # options without applying any semantic rule; the Agent decides from crops.
+        # Generic near-boundary ink audit: report unclaimed ink components within 6px
+        # outside each candidate fragment border.  For each detected component we
+        # report its FULL connected-component bbox, so clipped braces/answer lines/
+        # figures reveal their true extent without applying any semantic rule.
         if flat:
             ring_w = 6
             gray_cache: dict[int, np.ndarray] = {}
+            comp_cache: dict[int, tuple[np.ndarray, np.ndarray, dict[int, tuple[int, int, int, int, int]]]] = {}
             nearby: list[str] = []
+            try:
+                import cv2
+            except Exception:
+                cv2 = None
             for num, pg, b in flat:
                 if pg not in gray_cache:
-                    gray_cache[pg] = np.asarray(Image.open(self.page_paths[pg - 1]).convert("L"))
-                arr = gray_cache[pg]
+                    gray = np.asarray(Image.open(self.page_paths[pg - 1]).convert("L"))
+                    gray_cache[pg] = gray
+                    if cv2 is not None:
+                        mask = (gray < 170).astype(np.uint8)
+                        nlab, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+                        comps = {}
+                        for lid in range(1, nlab):
+                            x, y, w, h, area = [int(v) for v in stats[lid]]
+                            comps[lid] = (x, y, x + w, y + h, area)
+                        comp_cache[pg] = (gray, labels, comps)
+                    else:
+                        comp_cache[pg] = (gray, np.zeros_like(gray, dtype=np.int32), {})
+                arr, labels_map, comps = comp_cache[pg]
                 H, W = arr.shape
                 x0, y0, x1, y1 = [int(round(v)) for v in b]
                 x0, y0 = max(0, min(W, x0)), max(0, min(H, y0))
@@ -849,25 +866,46 @@ class ReactAgent:
                     ys, xs = np.where(sub < 170)
                     if xs.size < 3:
                         continue
-                    # Ignore ink that is already inside another candidate box.
-                    pts = []
-                    for xx, yy in zip(xs.tolist(), ys.tolist()):
-                        gx, gy = bx0 + xx, by0 + yy
-                        if any(qb[0] - 0.5 <= gx <= qb[2] + 0.5 and qb[1] - 0.5 <= gy <= qb[3] + 0.5 for qb in page_boxes):
-                            continue
-                        pts.append((gx, gy))
-                    if len(pts) < 3:
-                        continue
-                    xs2 = [p[0] for p in pts]
-                    ys2 = [p[1] for p in pts]
-                    nearby.append(
-                        f"Q{num} p{pg} {side}侧外 {ring_w}px 内有 {len(pts)} 个未归属墨迹像素，"
-                        f"bbox=[{min(xs2)},{min(ys2)},{max(xs2)+1},{max(ys2)+1}]"
-                    )
+                    found: list[tuple[int, tuple[int, int, int, int, int]]] = []
+                    if cv2 is not None and comps:
+                        sub_labels = labels_map[by0:by1, bx0:bx1]
+                        for lid in np.unique(sub_labels[ys, xs]).tolist():
+                            lid = int(lid)
+                            if lid <= 0 or lid not in comps:
+                                continue
+                            cx0, cy0, cx1, cy1, area = comps[lid]
+                            ccx, ccy = (cx0 + cx1) / 2.0, (cy0 + cy1) / 2.0
+                            # Skip components claimed by another candidate question box.
+                            if any(qb[0] - 0.5 <= ccx <= qb[2] + 0.5 and qb[1] - 0.5 <= ccy <= qb[3] + 0.5
+                                   for qb in page_boxes):
+                                continue
+                            # Only include components actually touching the ring with meaningful ink.
+                            found.append((area, comps[lid]))
+                        found.sort(key=lambda t: -t[0])
+                        for area, (cx0, cy0, cx1, cy1, _a) in found[:3]:
+                            nearby.append(
+                                f"Q{num} p{pg} {side}侧外 {ring_w}px 内检测到未归属墨迹连通域："
+                                f"bbox=[{cx0},{cy0},{cx1},{cy1}] area={area}"
+                            )
+                    else:
+                        # Fallback without OpenCV: report raw ring pixels.
+                        pts = []
+                        for xx, yy in zip(xs.tolist(), ys.tolist()):
+                            gx, gy = bx0 + xx, by0 + yy
+                            if any(qb[0] - 0.5 <= gx <= qb[2] + 0.5 and qb[1] - 0.5 <= gy <= qb[3] + 0.5 for qb in page_boxes):
+                                continue
+                            pts.append((gx, gy))
+                        if len(pts) >= 3:
+                            xs2 = [p[0] for p in pts]
+                            ys2 = [p[1] for p in pts]
+                            nearby.append(
+                                f"Q{num} p{pg} {side}侧外 {ring_w}px 内有 {len(pts)} 个未归属墨迹像素，"
+                                f"bbox=[{min(xs2)},{min(ys2)},{max(xs2)+1},{max(ys2)+1}]"
+                            )
             if nearby:
                 summary += (
-                    "\n\n框外近邻墨迹审计（框外 6px 内未被其他题目框覆盖的墨迹；可能是被截断的本题内容，"
-                    "也可能是紧邻标题/页眉页脚/相邻行；请对提示处 crop_page 后判断）：\n"
+                    "\n\n框外近邻墨迹审计（框外 6px 内未被其他题目框覆盖的墨迹连通域，给出连通域完整 bbox；"
+                    "可能是被截断的本题内容，也可能是紧邻标题/页眉页脚/相邻行；请对提示处 crop_page 后判断）：\n"
                     + "\n".join(nearby[:80])
                 )
         return summary, []
