@@ -106,6 +106,13 @@ STRATEGIES = {
         "cost_hint": "按页计费：每页调用 qwen3.5-ocr 2 次（题目框识别 + 行定位），按 token 估算（输入 ¥0.5/M、输出 ¥2/M）。",
         "config_fields": [],
     },
+    "agent_react": {
+        "id": "agent_react",
+        "name": "切题 ReAct Agent",
+        "description": "先把每页原图和 qwen3.5-ocr 题目区域识别结果作为第一轮输入，交给 deepseek-flash 控制器按 Thought→Action→Observation 循环自主检查、调用 OCR/局部裁剪/渲染/候选修改等工具，直到模型调用 finish 提交最终题目框；不做固定规则后处理。",
+        "cost_hint": "每页先调用 qwen3.5-ocr 题目区域识别 1 次，之后 Agent 可按需调用 qwen3.5-ocr 行定位/区域重识别，并由 deepseek-flash 进行多轮视觉工具决策（按 token 计费）。",
+        "config_fields": [],
+    },
 }
 
 TENCENT_SID_NAMES = ("TENCENTCLOUD_SECRET_ID", "TENCENT_SECRET_ID", "TC_SECRET_ID")
@@ -171,6 +178,11 @@ def missing_credentials(strategy: str) -> list[str]:
     elif strategy == "workflow2":
         if not get_env("DASHSCOPE_API_KEY", "QWEN_API_KEY"):
             missing.append("DASHSCOPE_API_KEY")
+    elif strategy == "agent_react":
+        if not get_env("DASHSCOPE_API_KEY", "QWEN_API_KEY"):
+            missing.append("DASHSCOPE_API_KEY")
+        if not get_env("DEEPSEEK_API_KEY"):
+            missing.append("DEEPSEEK_API_KEY")
     return missing
 
 

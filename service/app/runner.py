@@ -13,6 +13,7 @@ from .strategies.common import StrategyError, StrategyResult
 from .strategies.tencent import run_tencent_async
 from .strategies.workflow import run_workflow
 from .strategies.workflow2 import run_workflow2
+from .strategies.agent_react import run_agent_react
 
 LLM_PROVIDERS = {"dashscope", "deepseek", "openai", "qwen", "tencent_llm"}
 
@@ -66,6 +67,8 @@ def process_run(run_id: int) -> None:
             result = run_workflow(page_rows, run_dir, config)
         elif strategy == "workflow2":
             result = run_workflow2(page_rows, run_dir, config)
+        elif strategy == "agent_react":
+            result = run_agent_react(page_rows, run_dir, config)
         else:
             raise StrategyError(f"未知解析策略: {strategy}")
         usage_records = result.usage
