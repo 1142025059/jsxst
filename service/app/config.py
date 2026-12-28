@@ -99,6 +99,13 @@ STRATEGIES = {
             },
         ],
     },
+"workflow2": {
+        "id": "workflow2",
+        "name": "切题工作流2",
+        "description": "qwen3.5-ocr 直接识别每页题目区域（允许同题多框）→ qwen3.5-ocr 行定位 → 规则后处理：裁掉“一、选择题 / 二、填空题 / 三、解答题”等大题标题，按题号锚点拆分被合并的相邻题，并按题号锚点+阅读顺序把同题多框归并为一道题 → 片段/裁图交付。不调用 deepseek/VLM 分组清洗。",
+        "cost_hint": "按页计费：每页调用 qwen3.5-ocr 2 次（题目框识别 + 行定位），按 token 估算（输入 ¥0.5/M、输出 ¥2/M）。",
+        "config_fields": [],
+    },
 }
 
 TENCENT_SID_NAMES = ("TENCENTCLOUD_SECRET_ID", "TENCENT_SECRET_ID", "TC_SECRET_ID")
@@ -161,6 +168,9 @@ def missing_credentials(strategy: str) -> list[str]:
             missing.append("DASHSCOPE_API_KEY")
         if not get_env("DEEPSEEK_API_KEY"):
             missing.append("DEEPSEEK_API_KEY")
+    elif strategy == "workflow2":
+        if not get_env("DASHSCOPE_API_KEY", "QWEN_API_KEY"):
+            missing.append("DASHSCOPE_API_KEY")
     return missing
 
 

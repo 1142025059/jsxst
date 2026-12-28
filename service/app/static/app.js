@@ -241,7 +241,24 @@ function hyperParamRows(run) {
   const rows = [['切题策略', run.strategy_label || run.strategy || '—']];
   const isWorkflow = run.strategy === 'workflow_7bad'
     || modelsByOp.page_line_ocr || cfg.ocr_split_accel !== undefined || cfg.deepseek_disable_thinking !== undefined;
-  if (isWorkflow) {
+  if (run.strategy === 'workflow2') {
+    rows.push(['OCR 模型', 'qwen3.5-ocr']);
+    rows.push(['调用方式', '每页 2 次：题目框识别 + 行定位（规则后处理，无 DeepSeek 分组/清洗）']);
+    const ruleModes = [];
+    if (meta.anchor_ink_pages) ruleModes.push(`题号锚点+墨迹包围盒 ${meta.anchor_ink_pages} 页`);
+    if (meta.fallback_pages) ruleModes.push(`原始题框规则回退 ${meta.fallback_pages} 页`);
+    if (ruleModes.length) rows.push(['规则切分路径', ruleModes.join('；')]);
+    if (meta.raw_regions != null) rows.push(['原始题目框', `${meta.raw_regions} 个`]);
+    if (meta.headers_excluded != null || meta.headers_trimmed != null || meta.footers_excluded != null) {
+      const headers = meta.headers_excluded != null ? meta.headers_excluded : (meta.headers_trimmed || 0);
+      const footers = meta.footers_excluded != null ? meta.footers_excluded : 0;
+      const dropped = meta.dropped_header_only_regions ? `；丢弃纯标题框 ${meta.dropped_header_only_regions} 个` : '';
+      rows.push(['排除非题目内容', `大题标题 ${headers} 处 / 页码 ${footers} 处${dropped}`]);
+    }
+    if (meta.anchor_questions != null) rows.push(['题号锚点', `${meta.anchor_questions} 个`]);
+    if (meta.boxes_split) rows.push(['拆分合并题框', `${meta.boxes_split} 个（原始题框回退）`]);
+    if (meta.fragment_count != null) rows.push(['题目片段', `${meta.fragment_count} 个 / ${meta.question_count ?? run.question_count ?? '—'} 题`]);
+  } else if (isWorkflow) {
     rows.push(['OCR 模型', modelsByOp.page_line_ocr || 'qwen3.5-ocr']);
     rows.push(['语义分组模型', modelsByOp.semantic_grouping || 'deepseek-flash']);
     rows.push(['VLM 清洗模型', modelsByOp.vlm_cleanup || 'deepseek-flash']);
@@ -1647,8 +1664,9 @@ function renderHistoryList(runs) {
     groups.get(key).runs.push(r);
   }
   const strategyOrder = new Map([
-    ['workflow_7bad', 0],
-    ['tencent_async', 1],
+    ['workflow2', 0],
+    ['workflow_7bad', 1],
+    ['tencent_async', 2],
   ]);
   const orderedGroups = [...groups.entries()].sort(([ka], [kb]) => {
     const oa = strategyOrder.has(ka) ? strategyOrder.get(ka) : Number.MAX_SAFE_INTEGER;

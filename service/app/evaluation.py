@@ -244,7 +244,10 @@ def _delivered_ink_masks(run_row: dict[str, Any], q_pred: dict[str, Any],
         return masks[page]
 
     strategy = str(run_row.get("strategy") or "")
-    if strategy.startswith("workflow"):
+    # workflow_7bad copies A1-64 composed crops (pad=12, gap=12, sorted panels);
+    # other strategies (workflow2 / tencent_async) use runner.crop_image_from_pages
+    # layout (pad=6, stacked at x=10, gap=12).
+    if strategy == "workflow_7bad":
         placements = _a64_placements(frags, pad=12, gap=12)
         for page, x0, y0, x1, y1, px, py in placements:
             m = page_mask(page)

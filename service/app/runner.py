@@ -12,6 +12,7 @@ from .files import crop_image_from_pages, get_page_previews, media_url
 from .strategies.common import StrategyError, StrategyResult
 from .strategies.tencent import run_tencent_async
 from .strategies.workflow import run_workflow
+from .strategies.workflow2 import run_workflow2
 
 LLM_PROVIDERS = {"dashscope", "deepseek", "openai", "qwen", "tencent_llm"}
 
@@ -63,6 +64,8 @@ def process_run(run_id: int) -> None:
             result = run_tencent_async(page_rows, run_dir, config)
         elif strategy == "workflow_7bad":
             result = run_workflow(page_rows, run_dir, config)
+        elif strategy == "workflow2":
+            result = run_workflow2(page_rows, run_dir, config)
         else:
             raise StrategyError(f"未知解析策略: {strategy}")
         usage_records = result.usage
@@ -91,7 +94,7 @@ def process_run(run_id: int) -> None:
                 continue
             crop_rel = None
             if q.get("fragments"):
-                crop_path = crops_dir / f"q_{int(q['order']):03d}.jpg"
+                crop_path = crops_dir / f"q_{int(q['order']):03d}.png"
                 try:
                     crop_image_from_pages(page_preview_paths, q["fragments"], crop_path)
                     if crop_path.exists():

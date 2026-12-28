@@ -213,7 +213,12 @@ def crop_image_from_pages(page_previews: dict[int, Path], fragments: list[dict],
         canvas.paste(part, (10, y))
         y += part.height + 12
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(out_path)
+    if out_path.suffix.lower() in (".jpg", ".jpeg"):
+        # High quality + 4:4:4 chroma avoids shifting anti-aliased ink edges,
+        # keeping delivered crops pixel-aligned for strict evaluation.
+        canvas.save(out_path, "JPEG", quality=100, subsampling=0)
+    else:
+        canvas.save(out_path)
 
 
 def get_page_previews(conn, task_id: int) -> list[dict]:

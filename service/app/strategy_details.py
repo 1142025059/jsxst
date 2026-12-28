@@ -13,6 +13,8 @@ from typing import Any
 
 from .config import STRATEGIES, missing_credentials
 from .strategies.workflow import GROUP_PROMPT_FILE
+from .strategies.workflow2 import LINE_PROMPT_FILE as WORKFLOW2_LINE_PROMPT_FILE
+from .strategies.workflow2 import QUESTION_PROMPT_FILE as WORKFLOW2_QUESTION_PROMPT_FILE
 from .strategies.workflow_pipeline import ARBITER_PROMPT_FILE, CLEAN_PROMPT_FILE
 
 # Prompt descriptors are paired with the exact file constants imported by the runner.
@@ -49,6 +51,86 @@ _WORKFLOW_PROMPTS: list[dict[str, Any]] = [
         "path": ARBITER_PROMPT_FILE,
         "description": "多个题目同时主张同一块时，在原页局部图上逐块裁定唯一归属（A/B… 或 none）。",
         "placeholders": ["{options_desc}", "{blocks_desc}"],
+    },
+]
+
+_WORKFLOW2_PROMPTS: list[dict[str, Any]] = [
+    {
+        "id": "question_regions",
+        "title": "题目区域识别提示词",
+        "role": "OCR VLM · 直接题目框识别",
+        "short_role": "题目框识别",
+        "stage_id": "regions",
+        "model": "qwen3.5-ocr",
+        "path": WORKFLOW2_QUESTION_PROMPT_FILE,
+        "description": "直接把整页试卷图片交给 qwen3.5-ocr，要求返回每道题的边界框；允许同一道题拆成多个框，也允许模型把相邻题合并后再由规则拆分。",
+        "placeholders": [],
+    },
+    {
+        "id": "line_localization",
+        "title": "文字行定位提示词",
+        "role": "OCR VLM · 行定位",
+        "short_role": "行定位",
+        "stage_id": "lines",
+        "model": "qwen3.5-ocr",
+        "path": WORKFLOW2_LINE_PROMPT_FILE,
+        "description": "定位每页文字行（bbox + text），只用于识别大题标题行与题号锚点，不参与分组/清洗。",
+        "placeholders": [],
+    },
+]
+
+_WORKFLOW2_STAGES: list[dict[str, Any]] = [
+    {
+        "id": "regions",
+        "index": 1,
+        "name": "题目区域直接识别",
+        "kind": "vlm",
+        "executor": "模型",
+        "model": "qwen3.5-ocr",
+        "module": "service/app/strategies/workflow2.py",
+        "input": "试卷页面图片",
+        "output": "每页原始题目边界框（bbox_2d，0-1000 归一化坐标）",
+        "description": "用用户给定的题目区域识别提示词直接调用 qwen3.5-ocr，不做候选块构建、VLM 分组或清洗；同题多框原样保留。",
+        "prompt_id": "question_regions",
+    },
+    {
+        "id": "lines",
+        "index": 2,
+        "name": "文字行定位",
+        "kind": "vlm",
+        "executor": "模型",
+        "model": "qwen3.5-ocr",
+        "module": "scripts/A1-75/call_qwen_lines.py",
+        "input": "试卷页面图片",
+        "output": "每页文字行（bbox + text）",
+        "description": "只用于定位“一、选择题 / 二、填空题 / 三、解答题”等大题标题，以及题号锚点（如“11.”、“12.”）来拆分被合并的题框、归并无锚点片段。",
+        "prompt_id": "line_localization",
+    },
+    {
+        "id": "postprocess",
+        "index": 3,
+        "name": "标题裁剪与多框规则归并",
+        "kind": "rule",
+        "executor": "规则",
+        "model": None,
+        "module": "service/app/strategies/workflow2.py",
+        "input": "原始题目框 + 行定位结果",
+        "output": "裁剪/拆分/归并后的题目片段",
+        "description": "裁掉框顶的大题标题；一个框内出现多个题号锚点时按视觉行间隙拆分；无锚点片段按分栏阅读顺序归给前一个题号；按题号汇总同题多片段（支持跨页延续）。",
+        "prompt_id": None,
+    },
+    {
+        "id": "delivery",
+        "index": 4,
+        "name": "片段与裁图交付",
+        "kind": "rule",
+        "executor": "规则",
+        "model": None,
+        "module": "service/app/runner.py",
+        "input": "每题片段 bbox",
+        "output": "题目片段、每题堆叠裁图",
+        "description": "按片段坐标生成最终交付结果；同一道题的多个片段在界面中保留为同一题的多框并按顺序堆叠裁图。",
+        "prompt_id": None,
     },
 ]
 
@@ -202,6 +284,14 @@ _TENCENT_STAGES: list[dict[str, Any]] = [
 ]
 
 _STRATEGY_WORKFLOWS: dict[str, dict[str, Any]] = {
+    "workflow2": {
+        "stages": _WORKFLOW2_STAGES,
+        "models": [
+            {"role": "题目区域识别", "model": "qwen3.5-ocr"},
+            {"role": "文字行定位", "model": "qwen3.5-ocr"},
+        ],
+        "prompts": _WORKFLOW2_PROMPTS,
+    },
     "workflow_7bad": {
         "stages": _WORKFLOW_STAGES,
         "models": [
