@@ -761,25 +761,27 @@ def segment_page_by_anchors(
                 front_tops.append(int(round(b[1])))
         prefix_limit = min(front_tops) if front_tops else None
 
-        # Ink above the first anchor in this column -> previous question fragment.
-        above = np.where(rows[:max(0, first_top)])[0]
-        prefix_end = first_top
-        if len(above):
-            last_ink = int(above[-1])
-            prefix_end = (last_ink + 1 + first_top) // 2
-            if prev_q is not None:
-                pxlo = max(xlo, content_x0 - content_pad)
-                pxhi = min(xhi, content_x1 + content_pad)
-                b = ink_bbox(pxlo, pxhi, 0, prefix_limit if prefix_limit is not None else prefix_end)
-                if b is not None:
-                    frags.append({
-                        "bbox_px": b, "question_no": prev_q, "col": ci,
-                        "src": "column_prefix",
-                    })
-                    audit.append({
-                        "page_col": ci + 1, "kind": "column_prefix",
-                        "assigned_to": prev_q, "bbox_px": b,
-                    })
+        # Split above the first anchor the same way as between adjacent anchors:
+        # scan upward past ink attached to this anchor (superscripts, tall
+        # braces/fractions whose top exceeds the OCR text line bbox), then put
+        # the boundary in the first real blank gap. Anything above that gap is
+        # previous-question continuation; it must not steal the first anchor's
+        # own formula top (nor leave it out of the first question on a page).
+        prefix_end = _split_bottom(rows, 0, first_top)
+        if prev_q is not None:
+            pxlo = max(xlo, content_x0 - content_pad)
+            pxhi = min(xhi, content_x1 + content_pad)
+            limit = prefix_end if prefix_limit is None else min(prefix_limit, prefix_end)
+            b = ink_bbox(pxlo, pxhi, 0, limit)
+            if b is not None:
+                frags.append({
+                    "bbox_px": b, "question_no": prev_q, "col": ci,
+                    "src": "column_prefix",
+                })
+                audit.append({
+                    "page_col": ci + 1, "kind": "column_prefix",
+                    "assigned_to": prev_q, "bbox_px": b,
+                })
 
         top = prefix_end
         for i, a in enumerate(c):
