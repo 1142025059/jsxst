@@ -38,7 +38,7 @@ STRATEGY_ID = "agent_react"
 MODEL_OCR = w2.MODEL
 MODEL_AGENT = "deepseek-flash"
 SOP_FILE = Path(__file__).resolve().parent / "prompts" / "agent_react_skill.md"
-DEFAULT_MAX_STEPS = 16
+DEFAULT_MAX_STEPS = 24
 MAX_DS_TOKENS = 8192
 DEEPSEEK_HOST = "api.deepseek.com"
 DEEPSEEK_PATH = "/chat/completions"
@@ -707,13 +707,14 @@ class ReactAgent:
         for name, spec in TOOL_SPECS.items():
             tool_lines.append(f"- `{name}`: {spec['description']}\n  参数: {json.dumps(spec['input'], ensure_ascii=False)}")
         return sop + "\n\n## 可用工具（Action 必须使用以下名字）\n" + "\n".join(tool_lines) + (
-            "\n\n严格要求：每次只输出一个合法 JSON 对象，包含 thought / action / action_input 三个字段；"
+            f"\n\n本任务最多允许 {self.max_steps} 步（包含最后一次 finish）；请高效规划工具调用。"
+            "\n严格要求：每次只输出一个合法 JSON 对象，包含 thought / action / action_input 三个字段；"
             "不要附带 Markdown 代码块。坐标均为原图像素。"
         )
 
     def _initial_user_content(self) -> list[dict[str, Any]]:
         parts: list[str] = []
-        parts.append("下面是本次任务的页面信息和第一轮 qwen3.5-ocr 题目区域识别结果（供你初始检查，不是最终答案）。")
+        parts.append("下面是本次任务的页面信息和第一轮 qwen3.5-ocr 题目区域识别结果（供你初始检查，不是最终答案；初始框可能是逐行碎片、缺失或格式异常）。")
         for pi in range(1, len(self.page_paths) + 1):
             W, H = self.page_sizes[pi]
             reg = self.initial_regions.get(pi, {})
