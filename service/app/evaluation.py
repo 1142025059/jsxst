@@ -26,7 +26,7 @@ JUDGE_HOST = "api.deepseek.com"
 JUDGE_PATH = "/chat/completions"
 JUDGE_MODEL = "deepseek-flash"
 JUDGE_PROMPT = SERVICE_DIR.parent / "scripts" / "A1-64" / "prompt_judge_v2.txt"
-JUDGE_VERSION = 4  # 4: 复核图2/图1复用人类看到的交付/参考裁图字节；图3/图4只显示参考框/预测框内内容，避免暴露图2外的邻题文字
+JUDGE_VERSION = 5  # 5: 复核只发送1_ref/2_pred两张与人完全一致的裁图；图2边缘不可辨认笔画碎片按噪点 pass，禁止猜成邻题题号
 STRICT_ENGINE_VERSION = 2  # 2: _a64_placements 精确镜像 compose_fragments（修复多 panel 映射错位）
 _STRICT_REFRESH_LOCK = threading.Lock()
 EVAL_DIR = DATA_DIR / "evaluations"
@@ -638,7 +638,9 @@ def _build_evidence(task_id: int, run_id: int, order_idx: int, out_dir: Path,
             p.write_bytes(pred_src.read_bytes())
             continue
         _save_jpg(img, p)
-    return paths
+    # 3_overview/4_zoom are kept for local debugging only; the judge receives ONLY
+    # the exact two images a human sees (reference crop + delivered prediction crop).
+    return paths[:2]
 
 
 def _call_judge(prompt: str, images: list[Path], key: str) -> tuple[dict | None, str | None, dict]:
