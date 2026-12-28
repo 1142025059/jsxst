@@ -1091,6 +1091,9 @@ def run_workflow2(
                     round(max(0.0, min(1.0, float(box[2]) / W)), 6),
                     round(max(0.0, min(1.0, float(box[3]) / H)), 6),
                 ],
+                # White out the delivery pad outside the fragment itself so
+                # adjacent headers / neighbour lines never leak into the crop.
+                "mask_rects": [[float(box[0]), float(box[1]), float(box[2]), float(box[3])]],
             })
         questions.append({
             "order": order_idx,
