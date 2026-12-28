@@ -48,7 +48,15 @@ MAX_TOKENS_LINES = 12000
 HEADER_RE = re.compile(r"^\s*[一二三四五六七八九十]+\s*[、.．]")
 HEADER_KEYWORDS = ("选择题", "填空题", "解答题", "判断题", "计算题", "证明题", "应用题", "综合题", "多选题", "单选题", "选做题")
 ANCHOR_RE = re.compile(r"^\s*(\d{1,3})\s*[.．、](?!\d)\s*")
-FOOTER_RE = re.compile(r"第\s*\d+\s*页|共\s*\d+\s*页|^\s*(?:第\s*)?\d{2,4}\s*(?:页)?\s*$")
+FOOTER_RE = re.compile(r"第\s*\d+\s*页|共\s*\d+\s*页|^\s*(?:第\s*)?\d{1,4}\s*(?:页)?\s*$")
+VOLUME_RE = re.compile(
+    r"^\s*第\s*(?:[ⅠⅡⅢⅣⅤⅥ]|[IVX]+|[一二三四五六七八九十]+|\d+)\s*卷"
+    r"(?:\s*[（(][^）)]*[)）])?\s*$",
+    re.I,
+)
+CN_ANCHOR_RE = re.compile(r"^\s*([一二三四五六七八九十]+)\s*[、.．]\s*")
+CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+TITLE_KEYWORDS = ("试卷", "试题", "考试", "竞赛", "联考", "加试", "附加题")
 INSTRUCTION_KEYWORDS = ("注意事项", "考生须知", "考试说明", "答题须知")
 OPTION_RE = re.compile(r"^\s*[A-D]\s*[.．、]")
 SUBPART_RE = re.compile(r"^\s*[（(]\s*\d+\s*[)）]")
@@ -241,12 +249,85 @@ def parse_lines(raw_text: str, width: int, height: int) -> list[dict]:
         ln["_anchor"] = int(m.group(1)) if m else None
         cy = (ln["bbox_px"][1] + ln["bbox_px"][3]) / 2.0
         ln["_footer"] = bool(FOOTER_RE.search(t)) and cy > 0.85 * height
+        if VOLUME_RE.match(t):
+            ln["_ignored"] = True
     _mark_non_question_blocks(deduped, width, height)
+    _mark_cn_question_anchors(deduped, height)
     return deduped
 
 
 def _ends_sentence(text: str) -> bool:
     return text.strip().endswith(("。", "；", "！", "？"))
+
+
+def _cn_to_int(text: str) -> int | None:
+    s = (text or "").strip()
+    if not s:
+        return None
+    if s == "十":
+        return 10
+    if "十" in s:
+        left, _, right = s.partition("十")
+        tens = CN_DIGITS.get(left, 1 if not left else None)
+        ones = CN_DIGITS.get(right, 0 if not right else None)
+        if tens is None or ones is None:
+            return None
+        return tens * 10 + ones
+    return CN_DIGITS.get(s)
+
+
+def _looks_like_document_title(ln: dict, height: int) -> bool:
+    t = str(ln.get("text") or "").strip()
+    if not t or len(t) > 90:
+        return False
+    yc = (ln["bbox_px"][1] + ln["bbox_px"][3]) / 2.0
+    if yc > 0.35 * height:
+        return False
+    return bool(VOLUME_RE.match(t)) or any(k in t for k in TITLE_KEYWORDS)
+
+
+def _mark_cn_question_anchors(lines: list[dict], height: int) -> None:
+    """Recognize Chinese-numeral questions such as 一、（本题满分 40 分）... .
+
+    Section headers (一、选择题 / 二、解答题 ...) are already marked _header and
+    skipped; only lines carrying an explicit score annotation (满分/本小题...) are
+    treated as standalone questions. If the page title above them contains 加试
+    or 附加题, label them 加试1... / 附加题1...; otherwise keep the Chinese numeral.
+    """
+    ordered = sorted(lines, key=lambda ln: (ln["bbox_px"][1], ln["bbox_px"][0]))
+    candidates: list[tuple[dict, int, str]] = []
+    for ln in ordered:
+        if ln.get("_header") or ln.get("_footer") or ln.get("_ignored"):
+            continue
+        if ln.get("_anchor") is not None:
+            continue
+        t = str(ln.get("text") or "").strip()
+        m = CN_ANCHOR_RE.match(t)
+        if not m:
+            continue
+        head = t[:60]
+        if not re.search(r"满\s*分|本\s*小\s*题|本\s*大\s*题", head):
+            continue
+        n = _cn_to_int(m.group(1))
+        if n is None:
+            continue
+        candidates.append((ln, n, m.group(1)))
+    if not candidates:
+        return
+    first_y = candidates[0][0]["bbox_px"][1]
+    prefix = ""
+    for ln in ordered:
+        if ln["bbox_px"][3] > first_y:
+            break
+        t = str(ln.get("text") or "").strip()
+        if len(t) <= 90:
+            if "加试" in t:
+                prefix = "加试"
+            elif "附加题" in t:
+                prefix = "附加题"
+    for ln, n, raw in candidates:
+        ln["_anchor"] = f"{prefix}{n}" if prefix else raw
+        ln["_anchor_kind"] = "cn"
 
 
 def _mark_non_question_blocks(lines: list[dict], width: int, height: int) -> None:
@@ -639,6 +720,15 @@ def segment_page_by_anchors(
     frags: list[dict[str, Any]] = []
     audit: list[dict[str, Any]] = []
     prev_q = initial_prev_q
+    title_lines = [
+        ln for ln in lines
+        if not ln.get("_header") and not ln.get("_ignored")
+        and _looks_like_document_title(ln, height)
+    ]
+    content_lines = [ln for ln in lines if not ln.get("_footer")] or lines
+    content_x0 = min(int(round(ln["bbox_px"][0])) for ln in content_lines)
+    content_x1 = max(int(round(ln["bbox_px"][2])) for ln in content_lines)
+    content_pad = max(20, int(round(0.025 * width)))
 
     def ink_bbox(xlo: int, xhi: int, ylo: int, yhi: int) -> list[int] | None:
         y0 = max(0, int(ylo))
@@ -661,6 +751,16 @@ def segment_page_by_anchors(
         rows = clean[:, xlo:xhi].any(axis=1)
         first_top = int(round(c[0]["bbox_px"][1]))
 
+        # Column front matter (multi-line header, ignored volume label / title /
+# instruction block) blocks ink above the first anchor from blindly attaching
+# to the previous question.
+        front_tops = []
+        for ln in headers + ignored + title_lines:
+            b = ln["bbox_px"]
+            if b[3] <= first_top + 2 and b[0] < xhi and b[2] > xlo:
+                front_tops.append(int(round(b[1])))
+        prefix_limit = min(front_tops) if front_tops else None
+
         # Ink above the first anchor in this column -> previous question fragment.
         above = np.where(rows[:max(0, first_top)])[0]
         prefix_end = first_top
@@ -668,7 +768,9 @@ def segment_page_by_anchors(
             last_ink = int(above[-1])
             prefix_end = (last_ink + 1 + first_top) // 2
             if prev_q is not None:
-                b = ink_bbox(xlo, xhi, 0, prefix_end)
+                pxlo = max(xlo, content_x0 - content_pad)
+                pxhi = min(xhi, content_x1 + content_pad)
+                b = ink_bbox(pxlo, pxhi, 0, prefix_limit if prefix_limit is not None else prefix_end)
                 if b is not None:
                     frags.append({
                         "bbox_px": b, "question_no": prev_q, "col": ci,
