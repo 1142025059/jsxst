@@ -80,8 +80,8 @@ STRATEGIES = {
     "workflow_7bad": {
         "id": "workflow_7bad",
         "name": "切题工作流",
-        "description": "A1-67 + A1-68：qwen3.5-ocr 全页行级 OCR → 不分栏候选块与伪图示过滤 → deepseek-flash thinking 语义分组 → 空间聚类片段与全块 VLM 清洗 → 全局重复墨迹校验与擦除。",
-        "cost_hint": "按页计费：qwen3.5-ocr 按 token 估算（输入 ¥0.5/M、输出 ¥2/M）；deepseek-flash 分组与清洗按 token 估算。",
+        "description": "qwen3.5-ocr 全页行级 OCR → 不分栏候选块与伪图示过滤 → deepseek-flash 语义分组（分类 VLM）→ 逐题 VLM 清洗（清洗 VLM）→ 唯一归属解析与跨题冲突仲裁 → 最终片段/裁图交付 → 跨题重叠只读审计。",
+        "cost_hint": "按页计费：qwen3.5-ocr 按 token 估算（输入 ¥0.5/M、输出 ¥2/M）；deepseek-flash 分组、清洗与冲突仲裁按 token 估算。",
         "config_fields": [
             {
                 "key": "deepseek_disable_thinking",

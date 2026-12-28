@@ -4,8 +4,9 @@ Stages:
   1. extract_qwen35_ocr.py       qwen3.5-ocr line-level OCR (parallel DashScope calls)
   2. no-column candidate blocks  whole-page OCR lines + residual figure blocks (A1-67)
   3. run_grouping_v32.py         deepseek-flash thinking semantic grouping (no column table)
-  4. no-column spatial clean     spatial fragment clustering + deepseek-flash all-block VLM cleanup
-  5. global duplicate check      conservative cross-question duplicate-ink erase (A1-68, no reference)
+  4. no-column spatial clean     spatial fragment clustering + deepseek-flash all-block VLM cleanup,
+                                 unique-ownership resolution + cross-question conflict arbitration
+  5. global overlap audit        conservative read-only cross-question overlap audit (A1-68, no reference)
 
 Each run gets its own workspace under service/data/runs/run_<id>/workflow so runs cannot
 overwrite each other's predictions/freeze files.
