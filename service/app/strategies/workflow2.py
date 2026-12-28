@@ -672,11 +672,17 @@ def segment_page_by_anchors(
             clean.astype(np.uint8), 8
         )
         drop_labels = []
+        thin_x = max(2, int(round(0.002 * width)))
+        thin_y = max(2, int(round(0.002 * height)))
         for l in range(1, num):
             lx, ly, lw, lh, area = [int(v) for v in cstats[l]]
             in_margin = (lx + lw <= edge_x or lx >= width - edge_x
                          or ly + lh <= edge_y or ly >= height - edge_y)
-            if in_margin or area <= 4:
+            thin_edge = (
+                (lw <= thin_x and lh >= max(8, lw * 3))
+                or (lh <= thin_y and lw >= max(8, lh * 3))
+            )
+            if (in_margin and thin_edge) or area <= 4:
                 drop_labels.append(l)
         if drop_labels:
             clean[np.isin(labels, drop_labels)] = False
