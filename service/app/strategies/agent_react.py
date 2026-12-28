@@ -38,7 +38,7 @@ STRATEGY_ID = "agent_react"
 MODEL_OCR = w2.MODEL
 MODEL_AGENT = "deepseek-flash"
 SOP_FILE = Path(__file__).resolve().parent / "prompts" / "agent_react_skill.md"
-DEFAULT_MAX_STEPS = 32
+DEFAULT_MAX_STEPS = 36
 MAX_DS_TOKENS = 8192
 DEEPSEEK_HOST = "api.deepseek.com"
 DEEPSEEK_PATH = "/chat/completions"
@@ -246,8 +246,14 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                   "labels": "optional [str, ...] 与 boxes 对应"},
     },
     "crop_page": {
-        "description": "裁剪并适当放大页面区域，返回图片用于查看细节（标题、配图、截断边缘、跨栏处等）。",
-        "input": {"page": "int, 1-based", "bbox": "[x0,y0,x1,y1] 原图像素区域", "scale": "optional float 放大倍数（默认自动）"},
+        "description": "裁剪并适当放大页面区域，返回图片用于查看细节（标题、配图、截断边缘、跨栏处等）。可传 show_candidates=true 把当前候选框叠加在裁剪图上检查边界。",
+        "input": {"page": "int, 1-based", "bbox": "[x0,y0,x1,y1] 原图像素区域", "scale": "optional float 放大倍数（默认自动）",
+                  "show_candidates": "optional bool 默认 false"},
+    },
+    "ink_profile": {
+        "description": "查看指定页面区域在 y 方向（逐行）或 x 方向（逐列）的墨迹空白带，用于在相邻题非常接近时选择不切到墨迹的边界线；返回 ROI 内墨迹总范围与空白带列表。",
+        "input": {"page": "int, 1-based", "bbox": "optional [x0,y0,x1,y1] 原图像素区域，省略=整页",
+                  "axis": "optional 'y' 或 'x'，默认 'y'", "min_gap": "optional int 最小空白带长度，默认 3"},
     },
     "set_candidates": {
         "description": "用你整理后的完整题目列表替换当前候选结果。题号按阅读顺序；同一题多个片段放同一个 fragments 数组。",
@@ -270,6 +276,26 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         "input": {"questions": "optional 最终题目列表；省略使用当前候选", "reason": "str 简述确认依据"},
     },
 }
+
+
+def _draw_box_label(dr: ImageDraw.ImageDraw, W: int, H: int, lab: str, box: tuple[int, int, int, int],
+                    col: tuple[int, int, int], font: ImageFont.ImageFont) -> None:
+    """Draw a label outside the box horizontally (left/right) when possible so it never hides
+    content in a neighboring question or header above the box."""
+    x0, y0, x1, y1 = box
+    tl = dr.textbbox((0, 0), lab, font=font)
+    tw, th = tl[2] - tl[0], tl[3] - tl[1]
+    bw, bh = tw + 8, th + 6
+    ty = max(0, min(H - bh, y0))
+    if x0 - bw - 3 >= 0:
+        tx = x0 - bw - 3
+    elif x1 + bw + 3 <= W:
+        tx = x1 + 3
+    else:
+        # fall back inside top-left; still better than covering a header/question above
+        tx, ty = x0 + 1, y0 + 1
+    dr.rectangle([tx, ty, tx + bw, ty + bh], fill=col)
+    dr.text((tx + 4, ty + 2), lab, fill=(255, 255, 255), font=font)
 
 
 class ReactAgent:
@@ -562,11 +588,7 @@ class ReactAgent:
             col = palette[i % len(palette)]
             x0, y0, x1, y1 = [int(round(v)) for v in b]
             dr.rectangle([x0, y0, x1, y1], outline=col, width=lw)
-            tl = dr.textbbox((0, 0), lab, font=font)
-            tw, th = tl[2] - tl[0], tl[3] - tl[1]
-            ty = max(0, y0 - th - 8)
-            dr.rectangle([x0, ty, x0 + tw + 10, ty + th + 8], fill=col)
-            dr.text((x0 + 5, ty + 3), lab, fill=(255, 255, 255), font=font)
+            _draw_box_label(dr, W, H, lab, (x0, y0, x1, y1), col, font)
         out_path = self.obs_dir / f"step{step:02d}_overlay_p{page}.jpg"
         im.save(out_path, quality=90)
         text = f"已渲染 page={page} 共 {len(items)} 个框：" + "; ".join(
@@ -584,7 +606,26 @@ class ReactAgent:
         if b is None:
             raise ValueError("bbox 非法")
         x0, y0, x1, y1 = [int(round(v)) for v in b]
-        crop = Image.open(self.page_paths[page - 1]).convert("RGB").crop((x0, y0, x1, y1))
+        base_img = Image.open(self.page_paths[page - 1]).convert("RGB")
+        crop = base_img.crop((x0, y0, x1, y1))
+        if bool(args.get("show_candidates")):
+            dr = ImageDraw.Draw(crop)
+            font = _load_font(max(14, min(34, int(crop.width / 45))))
+            palette = [(220, 30, 30), (30, 110, 220), (20, 160, 60), (200, 120, 0),
+                       (150, 40, 200), (0, 160, 160), (200, 40, 120), (90, 90, 90)]
+            for qi, q in enumerate(self.candidates):
+                num = str(q.get("number"))
+                col = palette[qi % len(palette)]
+                frags = [f for f in q.get("fragments", []) if int(f.get("page")) == page]
+                for fi, f in enumerate(frags, 1):
+                    qb = _clip_box(f["bbox"], W, H)
+                    rx0, ry0, rx1, ry1 = [int(round(v)) for v in qb]
+                    if rx1 < x0 or rx0 > x1 or ry1 < y0 or ry0 > y1:
+                        continue
+                    lab = f"Q{num}" if len(frags) == 1 else f"Q{num}.{fi}"
+                    dr.rectangle([rx0 - x0, ry0 - y0, rx1 - x0, ry1 - y0], outline=col, width=3)
+                    _draw_box_label(dr, crop.width, crop.height, lab,
+                                    (rx0 - x0, ry0 - y0, rx1 - x0, ry1 - y0), col, font)
         cw, ch = crop.size
         if args.get("scale") is not None:
             scale = float(args.get("scale"))
@@ -602,6 +643,63 @@ class ReactAgent:
         crop.save(out_path, quality=92)
         return (f"已裁剪 page={page} bbox=[{x0},{y0},{x1},{y1}] "
                 f"原图尺寸 {W}x{H}，裁剪后显示尺寸 {crop.width}x{crop.height}"), [out_path]
+
+    def tool_ink_profile(self, args: dict[str, Any]) -> tuple[str, list[Path]]:
+        page = int(args.get("page"))
+        if page not in self.page_sizes:
+            raise ValueError(f"page 必须在 1..{len(self.page_sizes)} 之间")
+        W, H = self.page_sizes[page]
+        roi = None
+        if args.get("bbox") is not None:
+            roi = _parse_box(args.get("bbox"), W, H)
+            if roi is None:
+                raise ValueError("bbox 非法")
+        axis = str(args.get("axis") or "y").strip().lower()
+        if axis not in ("x", "y"):
+            raise ValueError("axis 只能是 'x' 或 'y'")
+        try:
+            min_gap = max(1, int(args.get("min_gap") or 3))
+        except Exception:
+            min_gap = 3
+        arr = np.asarray(Image.open(self.page_paths[page - 1]).convert("L"))
+        if roi is None:
+            rx0, ry0, rx1, ry1 = 0, 0, W, H
+        else:
+            rx0, ry0, rx1, ry1 = [int(round(v)) for v in roi]
+            rx0, ry0 = max(0, rx0), max(0, ry0)
+            rx1, ry1 = min(W, rx1), min(H, ry1)
+        sub = arr[ry0:ry1, rx0:rx1] < 170
+        if axis == "y":
+            proj = sub.any(axis=1)
+            origin, limit = ry0, ry1
+        else:
+            proj = sub.any(axis=0)
+            origin, limit = rx0, rx1
+        ink_idx = np.where(proj)[0]
+        if ink_idx.size == 0:
+            return f"ink_profile page={page} bbox=[{rx0},{ry0},{rx1},{ry1}] axis={axis}: 该区域没有墨迹。", []
+        span_a, span_b = int(origin + ink_idx.min()), int(origin + ink_idx.max() + 1)
+        gaps: list[str] = []
+        run_start = None
+        for i, has_ink in enumerate(proj.tolist()):
+            if not has_ink:
+                if run_start is None:
+                    run_start = i
+            else:
+                if run_start is not None:
+                    glen = i - run_start
+                    if glen >= min_gap:
+                        gaps.append(f"{axis}={origin + run_start}..{origin + i} (长度 {glen})")
+                    run_start = None
+        if run_start is not None:
+            glen = len(proj) - run_start
+            if glen >= min_gap:
+                gaps.append(f"{axis}={origin + run_start}..{origin + len(proj)} (长度 {glen})")
+        head = (f"ink_profile page={page} bbox=[{rx0},{ry0},{rx1},{ry1}] axis={axis} "
+                f"min_gap={min_gap}：墨迹范围 {axis}={span_a}..{span_b}。")
+        if gaps:
+            return head + "\n空白带（可把两题切分线放在空白带内，避免切到墨迹）：\n" + "\n".join(gaps[:80]), []
+        return head + "\n未发现长度 >= min_gap 的空白带。", []
 
     def tool_set_candidates(self, args: dict[str, Any]) -> tuple[str, list[Path]]:
         qs = _normalize_questions(args.get("questions"), self.page_sizes)
@@ -867,6 +965,8 @@ class ReactAgent:
             return self.tool_render_overlay(args, step)
         if action == "crop_page":
             return self.tool_crop_page(args, step)
+        if action == "ink_profile":
+            return self.tool_ink_profile(args)
         if action == "set_candidates":
             return self.tool_set_candidates(args)
         if action == "get_candidates":
