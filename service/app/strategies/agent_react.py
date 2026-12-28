@@ -852,7 +852,7 @@ class ReactAgent:
                 x0, y0, x1, y1 = [int(round(v)) for v in b]
                 x0, y0 = max(0, min(W, x0)), max(0, min(H, y0))
                 x1, y1 = max(0, min(W, x1)), max(0, min(H, y1))
-                page_boxes = [qb for (_n, p, qb) in flat if p == pg]
+                page_boxes = [qb for (_n, p, qb) in flat if p == pg and qb is not b]
                 sides = {
                     "左": (max(0, x0 - ring_w), y0, x0, y1),
                     "右": (x1, y0, min(W, x1 + ring_w), y1),
