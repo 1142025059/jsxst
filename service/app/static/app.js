@@ -656,8 +656,11 @@ async function loadStrategiesPage() {
     const list = await api('/api/strategies');
     el.innerHTML = list.map(s => {
       const modelLine = s.id === 'workflow_7bad'
-        ? 'qwen3.5-ocr · deepseek-flash（分类 / 清洗 / 仲裁）'
+        ? 'qwen3.5-ocr · deepseek-flash'
         : (s.id === 'tencent_async' ? '腾讯云试卷切题 QuestionSplitJob' : '');
+      const priceLine = s.id === 'workflow_7bad'
+        ? '按 token 计费'
+        : (s.id === 'tencent_async' ? '¥0.24/页' : '');
       return `
       <button type="button" class="strategy-info-card" onclick="openStrategyDetail('${escapeHtml(s.id)}')">
         <div class="strategy-info-card-top">
@@ -665,10 +668,9 @@ async function loadStrategiesPage() {
           <span class="strategy-info-open">查看工作流程与提示词 →</span>
         </div>
         ${s.available ? '' : `<div class="unavailable">缺少环境变量：${escapeHtml((s.missing_env || []).join(', '))}</div>`}
-        <p>${escapeHtml(s.description || '')}</p>
         <div class="strategy-info-meta">
           ${modelLine ? `<span class="strategy-info-tag">${escapeHtml(modelLine)}</span>` : ''}
-          ${s.cost_hint ? `<span class="strategy-info-tag strategy-info-tag-soft">${escapeHtml(s.cost_hint)}</span>` : ''}
+          ${priceLine ? `<span class="strategy-info-tag strategy-info-tag-soft">${escapeHtml(priceLine)}</span>` : ''}
         </div>
       </button>`;
     }).join('');
