@@ -46,9 +46,12 @@ MAX_TOKENS_QUESTION = 15000
 MAX_TOKENS_LINES = 12000
 
 HEADER_RE = re.compile(r"^\s*[一二三四五六七八九十]+\s*[、.．]")
-HEADER_KEYWORDS = ("选择题", "填空题", "解答题", "判断题", "计算题", "证明题", "应用题", "综合题")
+HEADER_KEYWORDS = ("选择题", "填空题", "解答题", "判断题", "计算题", "证明题", "应用题", "综合题", "多选题", "单选题", "选做题")
 ANCHOR_RE = re.compile(r"^\s*(\d{1,3})\s*[.．、](?!\d)\s*")
-FOOTER_RE = re.compile(r"^\s*(?:第\s*)?\d{2,4}\s*(?:页)?\s*$")
+FOOTER_RE = re.compile(r"第\s*\d+\s*页|共\s*\d+\s*页|^\s*(?:第\s*)?\d{2,4}\s*(?:页)?\s*$")
+INSTRUCTION_KEYWORDS = ("注意事项", "考生须知", "考试说明", "答题须知")
+OPTION_RE = re.compile(r"^\s*[A-D]\s*[.．、]")
+SUBPART_RE = re.compile(r"^\s*[（(]\s*\d+\s*[)）]")
 INK_THRESHOLD = 170
 
 QWEN_OPERATION_REGIONS = "question_region_detection"
@@ -231,11 +234,99 @@ def parse_lines(raw_text: str, width: int, height: int) -> list[dict]:
         ln["_idx"] = idx
         t = ln["text"].strip()
         ln["_header"] = bool(HEADER_RE.match(t)) and any(k in t for k in HEADER_KEYWORDS)
+        ln["_header_start"] = bool(ln["_header"])
+        ln["_header_cont"] = False
+        ln["_ignored"] = False
         m = ANCHOR_RE.match(t)
         ln["_anchor"] = int(m.group(1)) if m else None
         cy = (ln["bbox_px"][1] + ln["bbox_px"][3]) / 2.0
-        ln["_footer"] = bool(FOOTER_RE.match(t)) and cy > 0.9 * height
+        ln["_footer"] = bool(FOOTER_RE.search(t)) and cy > 0.85 * height
+    _mark_non_question_blocks(deduped, width, height)
     return deduped
+
+
+def _ends_sentence(text: str) -> bool:
+    return text.strip().endswith(("。", "；", "！", "？"))
+
+
+def _mark_non_question_blocks(lines: list[dict], width: int, height: int) -> None:
+    """Tag non-question exam boilerplate without hardcoding a specific paper.
+
+    1. Multi-line section headers (e.g. "一、选择题：...只" + "有一项是符合题目要求的。")
+       are merged into one header block and masked.
+    2. A "注意事项/考生须知/考试说明/答题须知" block before the first section header is
+       marked ignored (its numbered items must not become question anchors).
+    3. As a fallback, any anchor above the first section header whose number repeats
+       below that header is treated as a numbered instruction item, not a question.
+    """
+    ordered = sorted(lines, key=lambda ln: (ln["bbox_px"][1], ln["bbox_px"][0]))
+    hs = sorted(max(1.0, ln["bbox_px"][3] - ln["bbox_px"][1]) for ln in ordered)
+    line_h = hs[len(hs) // 2] if hs else 24.0
+    max_gap = max(2.0 * line_h, 36.0 * (width / 2400.0))
+
+    for i, ln in enumerate(ordered):
+        if not ln.get("_header") or ln.get("_header_cont"):
+            continue
+        ln["_header_start"] = True
+        cur = ln
+        if _ends_sentence(str(cur.get("text") or "")):
+            continue
+        for nxt in ordered[i + 1:i + 4]:
+            if nxt.get("_header") or nxt.get("_footer"):
+                break
+            if nxt.get("_anchor") is not None:
+                break
+            gap = nxt["bbox_px"][1] - cur["bbox_px"][3]
+            if gap < -4 or gap > max_gap:
+                break
+            t = str(nxt.get("text") or "").strip()
+            if not t or OPTION_RE.match(t) or SUBPART_RE.match(t):
+                break
+            cx = (nxt["bbox_px"][0] + nxt["bbox_px"][2]) / 2.0
+            if not (ln["bbox_px"][0] - 0.05 * width <= cx <= ln["bbox_px"][2] + 0.05 * width):
+                break
+            nxt["_header"] = True
+            nxt["_header_cont"] = True
+            cur = nxt
+            if _ends_sentence(t):
+                break
+
+    header_tops = [
+        ln["bbox_px"][1] for ln in ordered
+        if ln.get("_header") and ln.get("_header_start")
+    ]
+    # Instruction block under 注意事项 / 考生须知 before the first section header.
+    for ln in ordered:
+        t = str(ln.get("text") or "").strip()
+        if len(t) > 24 or not any(k in t for k in INSTRUCTION_KEYWORDS):
+            continue
+        below_headers = [hy for hy in header_tops if hy > ln["bbox_px"][3]]
+        if not below_headers or ln["bbox_px"][1] > 0.6 * height:
+            continue
+        stop_y = min(below_headers)
+        for other in ordered:
+            if other.get("_header"):
+                continue
+            if ln["bbox_px"][1] - 2 <= other["bbox_px"][1] < stop_y:
+                other["_ignored"] = True
+
+    # Fallback: repeated numbered items above the first section header are instructions.
+    if header_tops:
+        first_header_top = min(header_tops)
+        below_nums = {
+            ln["_anchor"] for ln in ordered
+            if ln.get("_anchor") is not None
+            and not ln.get("_ignored")
+            and ln["bbox_px"][1] >= first_header_top
+        }
+        for ln in ordered:
+            if (
+                ln.get("_anchor") is not None
+                and not ln.get("_ignored")
+                and ln["bbox_px"][1] < first_header_top
+                and ln["_anchor"] in below_nums
+            ):
+                ln["_ignored"] = True
 
 
 # ---------------------------------------------------------------------------
@@ -279,20 +370,25 @@ def postprocess_page(
         inside = [ln for ln in lines if _center_in(ln, box, pad)]
         headers = sorted([ln for ln in inside if ln["_header"]],
                          key=lambda ln: ln["bbox_px"][1])
-        anchors_all = sorted([ln for ln in inside if ln["_anchor"] is not None],
-                             key=lambda ln: _cy(ln))
+        ignored_lines = sorted([ln for ln in inside if ln.get("_ignored")],
+                               key=lambda ln: ln["bbox_px"][1])
+        cut_lines = sorted(headers + ignored_lines, key=lambda ln: ln["bbox_px"][1])
+        anchors_all = sorted([
+            ln for ln in inside
+            if ln["_anchor"] is not None and not ln.get("_ignored")
+        ], key=lambda ln: _cy(ln))
         info: dict[str, Any] = {
             "region": r_idx,
             "orig_bbox": box,
-            "headers": [ln["text"].strip() for ln in headers],
+            "headers": [ln["text"].strip() for ln in cut_lines],
             "anchors": [ln["_anchor"] for ln in anchors_all],
         }
-        if headers:
+        if cut_lines:
             if not anchors_all:
                 stats["dropped_regions"] += 1
                 audit.append({**info, "dropped": "header_only_no_anchor"})
                 continue
-            hb = headers[-1]["bbox_px"]
+            hb = cut_lines[-1]["bbox_px"]
             first_anchor = anchors_all[0]
             if hb[3] <= first_anchor["bbox_px"][1]:
                 y0 = int(round((hb[3] + first_anchor["bbox_px"][1]) / 2.0))
@@ -303,7 +399,7 @@ def postprocess_page(
         anchors = [a for a in anchors_all
                    if a["bbox_px"][3] > box[1] and _cy(a) < box[3]]
         contained = [ln for ln in lines
-                     if _center_in(ln, box, pad) and not ln["_header"]]
+                     if _center_in(ln, box, pad) and not ln["_header"] and not ln.get("_ignored")]
 
         if len(anchors) <= 1:
             segs = [(box, anchors[0]["_anchor"] if anchors else None)]
@@ -464,10 +560,11 @@ def segment_page_by_anchors(
     ink = gray < INK_THRESHOLD
     mask = np.ones_like(ink, dtype=bool)
 
-    pad = max(1, int(round(2.0 * scale)))
+    pad = max(3, int(round(6.0 * scale)))
     headers = [ln for ln in lines if ln.get("_header")]
     footers = [ln for ln in lines if ln.get("_footer")]
-    for ln in headers + footers:
+    ignored = [ln for ln in lines if ln.get("_ignored")]
+    for ln in headers + footers + ignored:
         b = [int(round(float(v))) for v in ln["bbox_px"]]
         mask[max(0, b[1] - pad):min(height, b[3] + pad),
              max(0, b[0] - pad):min(width, b[2] + pad)] = False
@@ -475,14 +572,19 @@ def segment_page_by_anchors(
 
     anchors = [
         ln for ln in lines
-        if ln.get("_anchor") is not None and not ln.get("_header") and not ln.get("_footer")
+        if ln.get("_anchor") is not None
+        and not ln.get("_header")
+        and not ln.get("_footer")
+        and not ln.get("_ignored")
     ]
+    header_block_count = sum(1 for ln in lines if ln.get("_header_start"))
     stats: dict[str, Any] = {
         "method": "anchor_ink",
         "anchors": len(anchors),
         "columns": 0,
-        "headers_excluded": len(headers),
+        "headers_excluded": header_block_count or len(headers),
         "footers_excluded": len(footers),
+        "ignored_lines_excluded": len(ignored),
     }
     if not anchors:
         return [], [], initial_prev_q, stats
@@ -777,7 +879,10 @@ def run_workflow2(
         raw_boxes = parse_question_boxes(r_res["raw_text"], W, H)
         lines = parse_lines(l_res["raw_text"], W, H)
         has_anchor = any(
-            ln.get("_anchor") is not None and not ln.get("_header") and not ln.get("_footer")
+            ln.get("_anchor") is not None
+            and not ln.get("_header")
+            and not ln.get("_footer")
+            and not ln.get("_ignored")
             for ln in lines
         )
         if not raw_boxes and not has_anchor:
@@ -795,11 +900,15 @@ def run_workflow2(
     page_stats_out: list[dict[str, Any]] = []
     prev_q: int | str | None = None
     total_headers = total_footers = total_dropped = total_split = total_anchor_q = 0
+    total_ignored_lines = 0
     anchor_pages = fallback_pages = 0
     for p in pages:
         anchors_here = [
             ln for ln in p["lines"]
-            if ln.get("_anchor") is not None and not ln.get("_header") and not ln.get("_footer")
+            if ln.get("_anchor") is not None
+            and not ln.get("_header")
+            and not ln.get("_footer")
+            and not ln.get("_ignored")
         ]
         if anchors_here:
             method = "anchor_ink"
@@ -811,6 +920,7 @@ def run_workflow2(
             total_headers += int(stats.get("headers_excluded", 0))
             total_footers += int(stats.get("footers_excluded", 0))
             total_anchor_q += int(stats.get("anchors", 0))
+            total_ignored_lines += int(stats.get("ignored_lines_excluded", 0))
         else:
             method = "raw_region_fallback"
             frags, audit, prev_q, stats = postprocess_page(
@@ -849,6 +959,8 @@ def run_workflow2(
             inside = [ln for ln in lines if _center_in(ln, box, 1.0)]
             inside.sort(key=lambda ln: (_cy(ln), ln["bbox_px"][0]))
             for ln in inside:
+                if ln.get("_header") or ln.get("_footer") or ln.get("_ignored"):
+                    continue
                 key = (page_no, ln.get("_idx"))
                 if key in seen:
                     continue
@@ -929,6 +1041,7 @@ def run_workflow2(
             "headers_trimmed": total_headers,
             "headers_excluded": total_headers,
             "footers_excluded": total_footers,
+            "non_question_lines_excluded": total_ignored_lines,
             "anchor_questions": total_anchor_q,
             "anchor_ink_pages": anchor_pages,
             "fallback_pages": fallback_pages,
@@ -942,7 +1055,8 @@ def run_workflow2(
             "config": {},
             "strategy_note": (
                 "切题工作流2：qwen3.5-ocr 直接识别每页题目框 + qwen3.5-ocr 行定位 "
-                "→ 规则后处理：优先用题号锚点+页面墨迹包围盒切分（屏蔽“一、选择题”等大题标题和页码，"
+                "→ 规则后处理：优先用题号锚点+页面墨迹包围盒切分（屏蔽“一、选择题”等可能跨行的大题标题、"
+                "页码，以及首个大题标题前的“注意事项/考生须知”说明块，不把说明编号当题号；"
                 "按空白间隙拆开相邻题，公式/配图上沿随下一题，跨栏/跨页前缀归上一题）；"
                 "无题号锚点的页回退到原始题目框裁标题/拆分/归并 → 片段/裁图交付。"
             ),

@@ -252,8 +252,10 @@ function hyperParamRows(run) {
     if (meta.headers_excluded != null || meta.headers_trimmed != null || meta.footers_excluded != null) {
       const headers = meta.headers_excluded != null ? meta.headers_excluded : (meta.headers_trimmed || 0);
       const footers = meta.footers_excluded != null ? meta.footers_excluded : 0;
+      const ignored = meta.non_question_lines_excluded || 0;
       const dropped = meta.dropped_header_only_regions ? `；丢弃纯标题框 ${meta.dropped_header_only_regions} 个` : '';
-      rows.push(['排除非题目内容', `大题标题 ${headers} 处 / 页码 ${footers} 处${dropped}`]);
+      const ignoredPart = ignored ? ` / 注意事项等说明 ${ignored} 行` : '';
+      rows.push(['排除非题目内容', `大题标题 ${headers} 处 / 页码 ${footers} 处${ignoredPart}${dropped}`]);
     }
     if (meta.anchor_questions != null) rows.push(['题号锚点', `${meta.anchor_questions} 个`]);
     if (meta.boxes_split) rows.push(['拆分合并题框', `${meta.boxes_split} 个（原始题框回退）`]);
