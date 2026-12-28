@@ -353,6 +353,23 @@ async def get_run_trace_artifact_api(run_id: int, path: str = Query(..., descrip
     return FileResponse(str(artifact))
 
 
+@app.get("/api/runs/{run_id}/trace/state")
+async def get_run_trace_state_api(
+    run_id: int,
+    page: int = Query(1, ge=1),
+    stage: str = Query(..., description="状态图阶段：ocr/candidates/grouping/ownership/delivery"),
+):
+    """Render a read-only page state image for the workflow Trace state graph."""
+    from .workflow_trace_states import STATE_IDS, render_state_image
+    if stage not in STATE_IDS:
+        raise HTTPException(status_code=400, detail=f"不支持的状态图阶段：{stage}")
+    try:
+        content = await asyncio.to_thread(render_state_image, run_id, page, stage)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return Response(content=content, media_type="image/png", headers={"Cache-Control": "private, max-age=300"})
+
+
 # ---------- standard annotations + one-click evaluation ----------
 @app.get("/api/tasks/{task_id}/reference")
 async def get_task_reference_api(task_id: int):

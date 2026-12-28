@@ -686,6 +686,141 @@ def build_run_trace(run_id: int) -> dict[str, Any]:
         },
     ]
 
+    # ---------- visual state graph metadata (per page) ----------
+    surface_map = {
+        "input": "原始输入页",
+        "ocr": "原始 OCR 行框",
+        "candidates": "候选块（text + 残余墨迹 figure）",
+        "grouping": "分组结果（按题着色，ignored 标红）",
+        "ownership": "清洗 + 唯一归属（未归属标红）",
+        "delivery": "最终交付片段",
+    }
+    final_owner_fallback: dict[str, str] = {}
+    for q in c_questions:
+        number = str(q.get("number") or q.get("id"))
+        for bid in q.get("final_block_ids") or []:
+            final_owner_fallback[str(bid)] = number
+    state_pages: list[dict[str, Any]] = []
+    for p in pages:
+        pno = int(p.get("page") or 1)
+        page_blocks = [b for b in blocks if int(b.get("page") or 1) == pno]
+        page_text_n = sum(1 for b in page_blocks if str(b.get("kind")) == "text")
+        page_fig_n = sum(1 for b in page_blocks if str(b.get("kind")) == "figure")
+        page_ignored = [bid for bid in g_ignored if blocks_by_id.get(bid) and int(blocks_by_id[bid].get("page") or 1) == pno]
+        page_ignored.sort(key=_bid_key)
+        page_assigned = 0
+        page_unassigned: list[str] = []
+        for b in page_blocks:
+            bid = str(b.get("id"))
+            o = own_blocks.get(bid) or {}
+            owner_no = o.get("final_owner_number")
+            if owner_no is None:
+                owner_no = final_owner_fallback.get(bid)
+            if owner_no is not None and str(owner_no) != "":
+                page_assigned += 1
+            else:
+                page_unassigned.append(bid)
+        page_unassigned.sort(key=_bid_key)
+        ocr_lines_on_page = len((_load_json(work / f"ocr_qwen35/t1_p{pno}_loc.json", {}) or {}).get("lines") or [])
+        page_frag_q: set[str] = set()
+        page_frag_n = 0
+        for q in c_questions:
+            for frag in q.get("fragments") or []:
+                if isinstance(frag, dict) and int(frag.get("page") or 1) == pno:
+                    page_frag_n += 1
+                    page_frag_q.add(str(q.get("number") or q.get("id")))
+        page_surface_states = [
+            {
+                "id": "input",
+                "index": 1,
+                "label": "输入原页",
+                "subtitle": "原始输入（未处理 · 无标注）",
+                "summary": f"{p.get('width') or '?'}×{p.get('height') or '?'} 原图，无任何标注",
+                "badge": "原图",
+                "tone": "ok",
+                "image_url": p.get("url"),
+            },
+            {
+                "id": "ocr",
+                "index": 2,
+                "label": "OCR 原始行",
+                "subtitle": "qwen3.5-ocr 原始输出（未后处理）",
+                "summary": f"{ocr_lines_on_page} 行原始 OCR 行框（L1…L{ocr_lines_on_page}）",
+                "badge": f"{ocr_lines_on_page} 行",
+                "tone": "ok" if ocr_lines_on_page else "warn",
+                "image_url": f"/api/runs/{run_id}/trace/state?page={pno}&stage=ocr",
+            },
+            {
+                "id": "candidates",
+                "index": 3,
+                "label": "候选块",
+                "subtitle": "OCR 文字行 + 残余墨迹连通域 figure",
+                "summary": f"{len(page_blocks)} 块（text {page_text_n} / figure {page_fig_n}）",
+                "badge": f"{len(page_blocks)} 块",
+                "tone": "ok" if page_blocks else "warn",
+                "image_url": f"/api/runs/{run_id}/trace/state?page={pno}&stage=candidates",
+            },
+            {
+                "id": "grouping",
+                "index": 4,
+                "label": "VLM 语义分组",
+                "subtitle": "deepseek-flash：块按题目分组，未归属写入 ignored_blocks",
+                "summary": (
+                    f"{len(g_questions)} 题 · ignored {len(page_ignored)} 块"
+                    + (f"：{' '.join(page_ignored[:14])}" + (" …" if len(page_ignored) > 14 else "") if page_ignored else "")
+                ),
+                "badge": f"ignored {len(page_ignored)}" if page_ignored else f"{len(g_questions)} 题",
+                "tone": "warn" if page_ignored or g_missing else "ok",
+                "image_url": f"/api/runs/{run_id}/trace/state?page={pno}&stage=grouping",
+            },
+            {
+                "id": "ownership",
+                "index": 5,
+                "label": "清洗 + 归属",
+                "subtitle": "逐题 VLM 清洗 → 唯一归属解析（ownership ledger）",
+                "summary": (
+                    f"清洗 removed {clean_removed_total} / adopted {clean_adopted_total}（全卷） · "
+                    f"本页归属 {page_assigned}/{len(page_blocks)} 块 · 未归属 {len(page_unassigned)} 块"
+                    + (f"：{' '.join(page_unassigned[:14])}" + (" …" if len(page_unassigned) > 14 else "") if page_unassigned else "")
+                ),
+                "badge": f"未归属 {len(page_unassigned)}" if page_unassigned else "已归属",
+                "tone": "warn" if page_unassigned else "ok",
+                "image_url": f"/api/runs/{run_id}/trace/state?page={pno}&stage=ownership",
+            },
+            {
+                "id": "delivery",
+                "index": 6,
+                "label": "最终切题结果",
+                "subtitle": "交付片段框（clean/predictions.json）",
+                "summary": f"{len(page_frag_q)} 题 · {page_frag_n} 个片段（第 {pno} 页）；各题裁图见下方",
+                "badge": f"{page_frag_n} 片段",
+                "tone": "ok" if page_frag_n else "fail",
+                "image_url": f"/api/runs/{run_id}/trace/state?page={pno}&stage=delivery",
+            },
+        ]
+        state_pages.append({
+            "page": pno,
+            "width": p.get("width"),
+            "height": p.get("height"),
+            "states": page_surface_states,
+        })
+    crops = []
+    for qt in sorted(questions_trace, key=lambda x: (int(x.get("qi") or 0), str(x.get("number") or ""))):
+        url = (qt.get("final") or {}).get("crop_url")
+        if url:
+            crops.append({
+                "qi": qt.get("qi"),
+                "number": qt.get("number"),
+                "url": url,
+                "fragments": (qt.get("final") or {}).get("fragments") or [],
+            })
+    state_graph = {
+        "stage_ids": list(surface_map.keys()),
+        "stages": [{"id": k, "label": v} for k, v in surface_map.items()],
+        "pages": state_pages,
+        "crops": crops,
+    }
+
     # blocks that are ignored or unassigned, for quick digging
     ignored_blocks: list[dict[str, Any]] = []
     for bid in g_ignored:
@@ -739,6 +874,7 @@ def build_run_trace(run_id: int) -> dict[str, Any]:
         },
         "stages": stages,
         "signals": signals,
+        "state_graph": state_graph,
         "pages": pages,
         "questions": questions_trace,
         "blocks": blocks_trace,

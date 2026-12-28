@@ -305,7 +305,7 @@
             <span class="current-result-label">当前显示</span>
             <span id="resultCurrentText" class="current-result-text">—</span>
           </div>
-          <button type="button" class="btn btn-ghost-blue btn-sm" id="traceBtn" onclick="openTraceModal()" title="分阶段 Trace：查看 OCR → 候选块 → 分组 → 清洗 → 归属 → 交付，定位问题出在哪一步">Trace</button>
+          <button type="button" class="btn btn-ghost-blue btn-sm" id="traceBtn" onclick="openTraceModal()" title="工作流状态图 Trace：输入原页 → OCR → 候选块 → 分组 → 清洗/归属 → 最终切题结果">Trace</button>
           <button type="button" class="btn btn-ghost btn-sm" onclick="openReferenceGallery()" title="在原页上查看标准标注绿框">标准标注</button>
           <button type="button" class="btn btn-ghost btn-sm" id="singleEvalBtn" onclick="openEvaluateModal('run')" title="对当前显示的结果进行严格评测">评测</button>
           <button type="button" class="btn btn-ghost btn-sm" onclick="openParamsModal()" title="查看本次运行的模型与超参数配置">超参数</button>
@@ -523,27 +523,41 @@
     </div>
   </div>
 
-  <!-- 工作流分阶段 Trace：从 OCR 到候选块、分组、清洗、归属、交付逐步追踪 -->
+  <!-- 工作流状态图 Trace：输入原页 → OCR → 候选块 → 分组 → 清洗/归属 → 最终切题结果 -->
   <div id="traceModal" class="modal hidden">
     <div class="modal-card modal-trace">
       <div class="trace-head">
         <div>
-          <h2>工作流 Trace · <span id="traceRunLabel"></span></h2>
-          <p class="muted small">按阶段追踪每个候选块/题目的流转：1 OCR → 2 候选块 → 3 语义分组 → 4 VLM 清洗 → 5 归属解析 → 6 最终交付</p>
+          <h2>工作流状态图 · <span id="traceRunLabel"></span></h2>
+          <p class="muted small">从输入原页到最终切题结果，每一步的中间状态都是一张可对照的图；点击任意状态图可放大查看</p>
         </div>
         <button type="button" class="btn btn-ghost btn-sm" onclick="closeModal('#traceModal')">✕</button>
       </div>
       <div class="trace-toolbar">
-        <input id="traceSearch" class="question-search trace-search" type="search" placeholder="输入题号（如 5 / Q5）或候选块 ID（如 B2 / B15）…" oninput="onTraceSearchInput(this.value)" />
-        <div id="traceQuickChips" class="trace-quick-chips"></div>
+        <div id="tracePageTabs" class="trace-page-tabs"></div>
+        <div id="traceSignalChips" class="trace-signal-chips"></div>
       </div>
       <div id="traceBody" class="trace-body">
-        <div class="list-loading muted">加载 Trace 中…</div>
+        <div class="list-loading muted">加载状态图…</div>
+      </div>
+    </div>
+  </div>
+
+  <div id="traceLightbox" class="trace-lightbox hidden" onclick="traceCloseLightbox()">
+    <div class="trace-lightbox-inner" onclick="event.stopPropagation()">
+      <div class="trace-lightbox-head">
+        <div class="trace-lightbox-titles"><b id="traceLightboxTitle"></b><span id="traceLightboxSubtitle" class="muted small"></span></div>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="traceCloseLightbox()">✕</button>
+      </div>
+      <div class="trace-lightbox-scroll"><img id="traceLightboxImg" src="" alt="" /></div>
+      <div class="trace-lightbox-foot">
+        <div id="traceLightboxSummary" class="trace-lightbox-summary"></div>
+        <div id="traceLightboxLinks" class="trace-stage-artifacts"></div>
       </div>
     </div>
   </div>
 
   <script src="/static/app.js?v=20261228a"></script>
-  <script src="/static/trace.js?v=20261228a"></script>
+  <script src="/static/trace.js?v=20261228b"></script>
 </body>
 </html>
