@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>jsxst 试卷切题工作台</title>
   <link rel="icon" href="/static/favicon.ico" />
-  <link rel="stylesheet" href="/static/style.css?v=20261229a" />
+  <link rel="stylesheet" href="/static/style.css?v=20261229b" />
 </head>
 <body>
   <aside class="sidebar">
@@ -306,7 +306,7 @@
             <span class="current-result-label">当前显示</span>
             <span id="resultCurrentText" class="current-result-text">—</span>
           </div>
-          <button type="button" class="btn btn-ghost-blue btn-sm" id="traceBtn" onclick="openTraceModal()" title="工作流状态图 Trace：输入原页 → OCR → 候选块 → 分组 → 清洗/归属 → 最终切题结果">Trace</button>
+          <button type="button" class="btn btn-ghost-blue btn-sm" id="traceBtn" onclick="openTraceModal()" title="Trace：工作流状态图（原页 → OCR → 候选块 → 分组 → 清洗/归属 → 交付）/ 切题 Agent 执行时间线 / 腾讯云 API 切题调用链与归一化状态图">Trace</button>
           <button type="button" class="btn btn-ghost btn-sm" onclick="openReferenceGallery()" title="在原页上查看标准标注绿框">标准标注</button>
           <button type="button" class="btn btn-ghost btn-sm" id="singleEvalBtn" onclick="openEvaluateModal('run')" title="对当前显示的结果进行严格评测">评测</button>
           <button type="button" class="btn btn-ghost btn-sm" onclick="openParamsModal()" title="查看本次运行的模型与超参数配置">超参数</button>
@@ -540,12 +540,12 @@
     </div>
   </div>
 
-  <!-- 工作流状态图 Trace：输入原页 → OCR → 候选块 → 分组 → 清洗/归属 → 最终切题结果 -->
+  <!-- 切题 Trace：工作流状态图 / 切题 Agent 时间线 / 腾讯云 API 调用链与归一化 -->
   <div id="traceModal" class="modal hidden">
     <div class="modal-card modal-trace">
       <div class="trace-head">
         <div>
-          <h2>工作流状态图 · <span id="traceRunLabel"></span></h2>
+          <h2>切题 Trace · <span id="traceRunLabel"></span></h2>
           <p class="muted small">从输入原页到最终切题结果，每一步的中间状态都是一张可对照的图；点击任意状态图可放大查看</p>
         </div>
         <button type="button" class="btn btn-ghost btn-sm" onclick="closeModal('#traceModal')">✕</button>
@@ -575,6 +575,6 @@
   </div>
 
   <script src="/static/app.js?v=20261228c"></script>
-  <script src="/static/trace.js?v=20261229a"></script>
+  <script src="/static/trace.js?v=20261229b"></script>
 </body>
 </html>

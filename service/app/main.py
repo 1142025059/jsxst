@@ -375,6 +375,13 @@ async def get_run_trace_state_api(
 ):
     """Return the exact candidate input image, or render other Trace states."""
     from .workflow_trace_states import STATE_IDS, candidate_input_image, render_state_image
+    from .tencent_trace_states import TENCENT_STATE_IDS, render_tencent_state_image
+    if stage in TENCENT_STATE_IDS:
+        try:
+            content = await asyncio.to_thread(render_tencent_state_image, run_id, page, stage)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        return Response(content=content, media_type="image/png", headers={"Cache-Control": "private, max-age=300"})
     if stage not in STATE_IDS:
         raise HTTPException(status_code=400, detail=f"不支持的状态图阶段：{stage}")
     try:

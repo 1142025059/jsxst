@@ -70,7 +70,11 @@ def resolve_trace_artifact(run_id: int, rel_path: str) -> Path:
     raw = str(rel_path or "").replace("\\", "/").strip()
     if not raw or raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
         raise ValueError("非法 Trace 产物路径")
-    if raw.startswith("agent_react/") or raw.startswith("crops/"):
+    if (
+        raw.startswith("agent_react/")
+        or raw.startswith("crops/")
+        or raw.startswith("tencent_")
+    ):
         base = run_dir
     else:
         base = (run_dir / "workflow").resolve()
@@ -125,8 +129,12 @@ def build_run_trace(run_id: int) -> dict[str, Any]:
         from .agent_trace import build_agent_run_trace
 
         return build_agent_run_trace(run_id, row)
+    if strategy == "tencent_async":
+        from .tencent_trace import build_tencent_run_trace
+
+        return build_tencent_run_trace(run_id, row)
     if strategy != "workflow_7bad":
-        return {**base_out, "reason": f"当前仅 workflow_7bad / agent_react 策略支持 Trace（本次策略：{strategy or '未知'}）"}
+        return {**base_out, "reason": f"当前仅 workflow_7bad / agent_react / tencent_async 策略支持 Trace（本次策略：{strategy or '未知'}）"}
 
     run_dir = RUN_DIR / f"run_{run_id}"
     work = run_dir / "workflow"
