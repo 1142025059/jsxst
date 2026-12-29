@@ -1148,6 +1148,25 @@ button, input, textarea { font: inherit; }
 
 .monitor-cell-sub { display: block; margin-top: 1px; color: var(--muted); font-size: 11px; font-weight: 400; }
 
+.monitor-pager {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap;
+  padding: 10px 2px 2px; margin-top: 2px; border-top: 1px solid #f1f3f8;
+}
+.monitor-pager-info { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.monitor-pager-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.monitor-page-btn {
+  border: 1px solid var(--border); background: #fff; color: #4b5565; border-radius: 7px;
+  padding: 4px 9px; font-size: 12px; font-weight: 600; line-height: 1.4; cursor: pointer;
+  font-variant-numeric: tabular-nums; transition: background .12s, border-color .12s, color .12s;
+}
+.monitor-page-btn:hover:not(:disabled):not(.is-current) { background: #f4f6fd; border-color: #c9d5fb; color: var(--primary); }
+.monitor-page-btn.is-current {
+  background: var(--primary); border-color: var(--primary); color: #fff; cursor: default;
+  box-shadow: 0 2px 6px rgba(59, 91, 253, .25);
+}
+.monitor-page-btn:disabled { opacity: .45; cursor: not-allowed; }
+.monitor-page-ellipsis { color: var(--muted); font-size: 12px; padding: 0 3px; user-select: none; }
+
 /* ---------- per-task annotation button & editor ---------- */
 .btn-annotate-none { background: #f8fafc; color: #64748b; border-color: #cbd5e1; }
 .btn-annotate-none:hover:not(:disabled) { background: #f1f5f9; }

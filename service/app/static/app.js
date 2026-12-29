@@ -48,6 +48,9 @@ const state = {
   pricingRows: null,
   monitorTimer: null,
   monitorData: null,
+  monitorPage: 1,
+  monitorPageSize: 20,
+  monitorRequestId: 0,
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -193,6 +196,7 @@ async function navigate(view) {
     setRoute('#/monitor');
     setActiveNav('monitor');
     showView('monitorView');
+    state.monitorPage = 1;
     await loadMonitor();
     if (state.view === 'monitor') startMonitorAutoRefresh();
   }
@@ -4454,11 +4458,14 @@ function renderMonitor(data) {
     }
   }
 
+  const runsPage = data.runs_pagination || { page: 1, page_size: state.monitorPageSize, total: 0, total_pages: 1 };
   const recentSub = $('#monitorRecentSub');
-  if (recentSub) recentSub.textContent = `最近 ${(data.recent_runs || []).length} 次切题运行，包含排队中与运行中的任务`;
+  if (recentSub) {
+    recentSub.textContent = `全部切题运行记录，按开始时间从新到旧排列，包含排队中与运行中的任务（共 ${fmtNum(runsPage.total)} 次）`;
+  }
   const recentWrap = $('#monitorRecentRuns');
   if (recentWrap) {
-    const runs = data.recent_runs || [];
+    const runs = data.runs || [];
     if (!runs.length) {
       recentWrap.innerHTML = '<div class="monitor-empty">暂无执行记录</div>';
     } else {
@@ -4514,16 +4521,77 @@ function renderMonitor(data) {
       </table>`;
     }
   }
+  renderMonitorPager(runsPage);
+}
+
+function monitorPagerItems(page, totalPages) {
+  const wanted = new Set([1, totalPages, page - 1, page, page + 1]);
+  if (page <= 3) { wanted.add(2); wanted.add(3); wanted.add(4); }
+  if (page >= totalPages - 2) { wanted.add(totalPages - 1); wanted.add(totalPages - 2); wanted.add(totalPages - 3); }
+  const nums = [...wanted].filter(n => n >= 1 && n <= totalPages).sort((a, b) => a - b);
+  const items = [];
+  nums.forEach((n, idx) => {
+    if (idx && n - nums[idx - 1] > 1) items.push('…');
+    items.push(n);
+  });
+  return items;
+}
+
+function renderMonitorPager(runsPage) {
+  const wrap = $('#monitorRecentPager');
+  if (!wrap) return;
+  const total = Number(runsPage.total || 0);
+  if (!total) {
+    wrap.innerHTML = '';
+    return;
+  }
+  const page = Math.max(1, Number(runsPage.page || 1));
+  const totalPages = Math.max(1, Number(runsPage.total_pages || 1));
+  const pageSize = Number(runsPage.page_size || state.monitorPageSize);
+  const pageBtn = (label, target, opts = {}) => (
+    `<button type="button" class="monitor-page-btn${opts.current ? ' is-current' : ''}"`
+    + `${opts.disabled ? ' disabled' : ''}`
+    + `${opts.title ? ` title="${escapeHtml(opts.title)}"` : ''}`
+    + ` onclick="monitorGoPage(${target})">${label}</button>`
+  );
+  const numbers = monitorPagerItems(page, totalPages).map(item => (
+    item === '…'
+      ? '<span class="monitor-page-ellipsis">…</span>'
+      : pageBtn(String(item), item, { current: item === page, title: `第 ${item} 页` })
+  )).join('');
+  wrap.innerHTML = `<div class="monitor-pager">
+    <span class="monitor-pager-info">第 ${page} / ${totalPages} 页 · 共 ${fmtNum(total)} 条 · 每页 ${pageSize} 条 · 按开始时间从新到旧</span>
+    <div class="monitor-pager-actions">
+      ${pageBtn('« 首页', 1, { disabled: page <= 1, title: '首页' })}
+      ${pageBtn('‹ 上一页', page - 1, { disabled: page <= 1, title: '上一页' })}
+      ${numbers}
+      ${pageBtn('下一页 ›', page + 1, { disabled: page >= totalPages, title: '下一页' })}
+      ${pageBtn('末页 »', totalPages, { disabled: page >= totalPages, title: '末页' })}
+    </div>
+  </div>`;
+}
+
+function monitorGoPage(page) {
+  const totalPages = Math.max(1, Number(state.monitorData?.runs_pagination?.total_pages || 1));
+  const target = Math.min(Math.max(1, Number(page) || 1), totalPages);
+  if (target === (Number(state.monitorPage) || 1)) return;
+  state.monitorPage = target;
+  loadMonitor(false);
 }
 
 async function loadMonitor(manual = false) {
   if (state.view !== 'monitor') return;
+  const page = Math.max(1, Number(state.monitorPage) || 1);
+  const requestId = (state.monitorRequestId || 0) + 1;
+  state.monitorRequestId = requestId;
   try {
-    const data = await api('/api/monitor/overview?days=7&recent=20');
-    if (state.view !== 'monitor') return;
+    const data = await api(`/api/monitor/overview?days=7&page=${page}&page_size=${state.monitorPageSize}`);
+    if (state.view !== 'monitor' || requestId !== state.monitorRequestId) return;
     state.monitorData = data;
+    state.monitorPage = Number(data.runs_pagination?.page || page);
     renderMonitor(data);
   } catch (e) {
+    if (requestId !== state.monitorRequestId) return;
     if (!state.monitorData) {
       const summary = $('#monitorSummary');
       if (summary) summary.innerHTML = `<div class="monitor-error">监控数据加载失败：${escapeHtml(e.message)}</div>`;

@@ -208,9 +208,13 @@ async def pricing():
 
 
 @app.get("/api/monitor/overview")
-async def monitor_overview(days: int = Query(7, ge=1, le=90), recent: int = Query(20, ge=1, le=100)):
+async def monitor_overview(
+    days: int = Query(7, ge=1, le=90),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+):
     from .monitor import get_monitor_overview
-    return await asyncio.to_thread(get_monitor_overview, days, recent)
+    return await asyncio.to_thread(get_monitor_overview, days, page, page_size)
 
 
 # ---------- tasks ----------

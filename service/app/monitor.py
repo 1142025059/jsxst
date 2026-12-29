@@ -66,7 +66,7 @@ _ACTIVE_RUN_FILTER = """
 """
 
 
-def _query_overview(days: int, recent: int) -> dict[str, Any]:
+def _query_overview(days: int, page: int, page_size: int) -> dict[str, Any]:
     today = datetime.now().astimezone().date()
     today_text = today.isoformat()
     first_day = today - timedelta(days=max(0, days - 1))
@@ -114,7 +114,13 @@ def _query_overview(days: int, recent: int) -> dict[str, Any]:
             """
         ).fetchall()
 
-        recent_rows = conn.execute(
+        runs_total = _safe_int(conn.execute(
+            f"SELECT COUNT(*) AS n FROM parsing_runs WHERE {_ACTIVE_RUN_FILTER}"
+        ).fetchone()["n"])
+        total_pages = max(1, (runs_total + page_size - 1) // page_size)
+        # Clamp an out-of-range page (e.g. after deleting runs) to the last page.
+        page_no = max(1, min(page, total_pages))
+        run_rows = conn.execute(
             f"""
             SELECT
                 r.id AS run_id,
@@ -142,10 +148,10 @@ def _query_overview(days: int, recent: int) -> dict[str, Any]:
                 r.strategy = 'agent_vision'
                 OR (r.strategy = 'workflow_7bad' AND COALESCE(r.strategy_label, '') LIKE '%7 bad case%')
             )
-            ORDER BY COALESCE(r.queued_at, r.started_at, r.finished_at) DESC, r.id DESC
-            LIMIT ?
+            ORDER BY COALESCE(r.started_at, r.queued_at, r.finished_at) DESC, r.id DESC
+            LIMIT ? OFFSET ?
             """,
-            (recent,),
+            (page_size, (page_no - 1) * page_size),
         ).fetchall()
 
         eval_total = conn.execute("SELECT COUNT(*) AS n FROM run_evaluations").fetchone()["n"]
@@ -180,8 +186,8 @@ def _query_overview(days: int, recent: int) -> dict[str, Any]:
         })
         strategies.append(item)
 
-    recent_runs = []
-    for row in recent_rows:
+    runs = []
+    for row in run_rows:
         item = dict(row)
         item["api_calls"] = _safe_int(item.get("api_calls"))
         item["llm_calls"] = _safe_int(item.get("llm_calls"))
@@ -191,7 +197,7 @@ def _query_overview(days: int, recent: int) -> dict[str, Any]:
         item["total_pages"] = _safe_int(item.get("total_pages"))
         item["duration_ms"] = _safe_int(item.get("duration_ms")) if item.get("duration_ms") is not None else None
         item["cost_cny"] = round(_safe_float(item.get("cost_cny")), 6)
-        recent_runs.append(item)
+        runs.append(item)
 
     completed = total["success"] + total["failed"]
     success_rate = round(total["success"] / completed * 100, 1) if completed else None
@@ -220,9 +226,19 @@ def _query_overview(days: int, recent: int) -> dict[str, Any]:
         },
         "daily": daily,
         "strategies": strategies,
-        "recent_runs": recent_runs,
+        "runs": runs,
+        "runs_pagination": {
+            "page": page_no,
+            "page_size": page_size,
+            "total": runs_total,
+            "total_pages": total_pages,
+        },
     }
 
 
-def get_monitor_overview(days: int = 7, recent: int = 20) -> dict[str, Any]:
-    return _query_overview(days=max(1, min(90, int(days))), recent=max(1, min(100, int(recent))))
+def get_monitor_overview(days: int = 7, page: int = 1, page_size: int = 20) -> dict[str, Any]:
+    return _query_overview(
+        days=max(1, min(90, int(days))),
+        page=max(1, int(page)),
+        page_size=max(1, min(100, int(page_size))),
+    )
