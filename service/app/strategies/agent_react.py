@@ -256,7 +256,7 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                   "axis": "optional 'y' 或 'x'，默认 'y'", "min_gap": "optional int 最小空白带长度，默认 3"},
     },
     "set_candidates": {
-        "description": "用你整理后的完整题目列表替换当前候选结果。题号按阅读顺序；同一题多个片段放同一个 fragments 数组。",
+        "description": "用你整理后的完整题目列表替换当前候选结果。题号按阅读顺序；同一题多个片段放同一个 fragments 数组。执行后会自动返回受影响页面的当前切题结果叠加图，供你观察实际框选效果。",
         "input": {"questions": [{"number": "题号", "fragments": [{"page": 1, "bbox": "[x0,y0,x1,y1]"}]}]},
     },
     "get_candidates": {
@@ -264,7 +264,7 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         "input": {},
     },
     "snap_candidates_to_ink": {
-        "description": "将当前候选结果的每个片段框收紧到该框内（按 gray<170 口径）的墨迹外接矩形；只调整框边缘，不改变题目归属。可传 pad 像素可选扩张（默认 0）。",
+        "description": "将当前候选结果的每个片段框收紧到该框内（按 gray<170 口径）的墨迹外接矩形；只调整框边缘，不改变题目归属。可传 pad 像素可选扩张（默认 0）。执行后会自动返回发生变化页面的收紧结果叠加图，供你继续观察。",
         "input": {"pad": "optional int, 默认 0"},
     },
     "geometry_check": {
@@ -272,7 +272,7 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         "input": {"questions": "optional 同 set_candidates；省略检查当前候选"},
     },
     "finish": {
-        "description": "当你确认当前结果完全正确时调用，结束 Agent。可同时传入最终 questions；省略则使用当前候选结果。",
+        "description": "当你已经观察过当前候选结果的最新叠加图/局部裁剪图，并确认当前结果完全正确时调用，结束 Agent。可同时传入最终 questions；省略则使用当前候选结果。",
         "input": {"questions": "optional 最终题目列表；省略使用当前候选", "reason": "str 简述确认依据"},
     },
 }
@@ -316,6 +316,7 @@ class ReactAgent:
         self.qwen_usage_events: list[dict[str, Any]] = []
         self.ds_usage_events: list[dict[str, Any]] = []
         self.initial_regions: dict[int, dict[str, Any]] = {}
+        self.initial_overlay_paths: dict[int, Path] = {}
         self.candidates: list[dict[str, Any]] = []
         self.final_questions: list[dict[str, Any]] | None = None
         self.finish_reason = ""
@@ -428,6 +429,14 @@ class ReactAgent:
                 seq += 1
                 boxes_all.append({"number": f"C{seq}", "fragments": [{"page": pi, "bbox": [float(v) for v in b]}]})
         self.candidates = boxes_all
+        for pi in range(1, len(self.page_paths) + 1):
+            items: list[tuple[str, list[float]]] = []
+            for i, b in enumerate(self.initial_regions[pi].get("boxes") or [], 1):
+                items.append((f"C{i}", [float(v) for v in b]))
+            if items:
+                out_path = self.obs_dir / f"initial_overlay_p{pi}.jpg"
+                self._draw_overlay_to_file(pi, items, out_path)
+                self.initial_overlay_paths[pi] = out_path
 
     # ---- tool implementations -----------------------------------------
     def tool_ocr_lines(self, args: dict[str, Any], step: int) -> tuple[str, list[Path]]:
@@ -571,12 +580,8 @@ class ReactAgent:
                 out.append((str(lab) if lab else f"B{i}", b))
         return out
 
-    def tool_render_overlay(self, args: dict[str, Any], step: int) -> tuple[str, list[Path]]:
-        page = int(args.get("page"))
-        if page not in self.page_sizes:
-            raise ValueError(f"page 必须在 1..{len(self.page_sizes)} 之间")
+    def _draw_overlay_to_file(self, page: int, items: list[tuple[str, list[float]]], out_path: Path) -> Path:
         W, H = self.page_sizes[page]
-        items = self._resolve_boxes_for_render(args, page)
         im = Image.open(self.page_paths[page - 1]).convert("RGB")
         dr = ImageDraw.Draw(im)
         palette = [(220, 30, 30), (30, 110, 220), (20, 160, 60), (200, 120, 0),
@@ -589,8 +594,43 @@ class ReactAgent:
             x0, y0, x1, y1 = [int(round(v)) for v in b]
             dr.rectangle([x0, y0, x1, y1], outline=col, width=lw)
             _draw_box_label(dr, W, H, lab, (x0, y0, x1, y1), col, font)
-        out_path = self.obs_dir / f"step{step:02d}_overlay_p{page}.jpg"
         im.save(out_path, quality=90)
+        return out_path
+
+    def _candidate_page_signature(self) -> dict[int, list[tuple]]:
+        sig: dict[int, list[tuple]] = {}
+        for q in self.candidates:
+            num = str(q.get("number"))
+            for f in q.get("fragments", []):
+                pg = int(f["page"])
+                sig.setdefault(pg, []).append(
+                    (num, tuple(round(float(v), 1) for v in f["bbox"])))
+        return {pg: sorted(v) for pg, v in sig.items()}
+
+    def _auto_overlay_candidates(self, changed_pages: list[int], step: int
+                                 ) -> tuple[list[Path], list[int]]:
+        """Render current candidates for pages whose candidate state changed.
+        This is returned as the observation image of a state-changing action so the
+        Agent always sees the current cut result it just produced."""
+        paths: list[Path] = []
+        rendered: list[int] = []
+        for pg in sorted(changed_pages):
+            items = self._resolve_boxes_for_render({}, pg)
+            if not items:
+                continue
+            out_path = self.obs_dir / f"step{step:02d}_overlay_p{pg}.jpg"
+            self._draw_overlay_to_file(pg, items, out_path)
+            paths.append(out_path)
+            rendered.append(pg)
+        return paths, rendered
+
+    def tool_render_overlay(self, args: dict[str, Any], step: int) -> tuple[str, list[Path]]:
+        page = int(args.get("page"))
+        if page not in self.page_sizes:
+            raise ValueError(f"page 必须在 1..{len(self.page_sizes)} 之间")
+        items = self._resolve_boxes_for_render(args, page)
+        out_path = self.obs_dir / f"step{step:02d}_overlay_p{page}.jpg"
+        self._draw_overlay_to_file(page, items, out_path)
         text = f"已渲染 page={page} 共 {len(items)} 个框：" + "; ".join(
             f"{lab}=[{int(round(b[0]))},{int(round(b[1]))},{int(round(b[2]))},{int(round(b[3]))}]"
             for lab, b in items
@@ -701,18 +741,29 @@ class ReactAgent:
             return head + "\n空白带（可把两题切分线放在空白带内，避免切到墨迹）：\n" + "\n".join(gaps[:80]), []
         return head + "\n未发现长度 >= min_gap 的空白带。", []
 
-    def tool_set_candidates(self, args: dict[str, Any]) -> tuple[str, list[Path]]:
+    def tool_set_candidates(self, args: dict[str, Any], step: int = 0) -> tuple[str, list[Path]]:
+        before = self._candidate_page_signature()
         qs = _normalize_questions(args.get("questions"), self.page_sizes)
         self.candidates = qs
-        return (f"已更新当前候选结果：共 {len(qs)} 道题，"
-                f"{sum(len(q['fragments']) for q in qs)} 个片段。\n{_questions_to_text(qs)}"), []
+        after = self._candidate_page_signature()
+        changed_pages = sorted(
+            pg for pg in set(before) | set(after) if before.get(pg) != after.get(pg))
+        imgs, rendered = self._auto_overlay_candidates(changed_pages, step)
+        text = (f"已更新当前候选结果：共 {len(qs)} 道题，"
+                f"{sum(len(q['fragments']) for q in qs)} 个片段。\n{_questions_to_text(qs)}")
+        if imgs:
+            text += (f"\n\n已自动附带当前切题结果叠加图（第 {'、'.join(map(str, rendered))} 页）。"
+                     "请观察图中实际框选效果：题目内容是否完整、题号是否对应、是否有选项/题干错位或混入邻题/标题；"
+                     "若发现问题，继续调整后再次观察。")
+        return text, imgs
 
     def tool_get_candidates(self, args: dict[str, Any]) -> tuple[str, list[Path]]:
         return f"当前候选结果（{len(self.candidates)} 道题）：\n{_questions_to_text(self.candidates)}", []
 
-    def tool_snap_candidates_to_ink(self, args: dict[str, Any]) -> tuple[str, list[Path]]:
+    def tool_snap_candidates_to_ink(self, args: dict[str, Any], step: int = 0) -> tuple[str, list[Path]]:
         if not self.candidates:
             raise ValueError("当前没有候选结果")
+        before = self._candidate_page_signature()
         try:
             pad = int(args.get("pad", 0) or 0)
         except Exception:
@@ -740,8 +791,16 @@ class ReactAgent:
                 if nb != [round(v, 1) for v in f["bbox"]]:
                     changed += 1
                 f["bbox"] = nb
-        return (f"已将 {changed} 个片段框收紧到框内墨迹外接矩形（gray<170, pad={pad}）。"
-                + ("\n" + "；".join(notes[:12]) if notes else "")), []
+        after = self._candidate_page_signature()
+        changed_pages = sorted(
+            pg for pg in set(before) | set(after) if before.get(pg) != after.get(pg))
+        imgs, rendered = self._auto_overlay_candidates(changed_pages, step)
+        text = (f"已将 {changed} 个片段框收紧到框内墨迹外接矩形（gray<170, pad={pad}）。"
+                + ("\n" + "；".join(notes[:12]) if notes else ""))
+        if imgs:
+            text += (f"\n\n已自动附带收紧后的当前切题结果叠加图（第 {'、'.join(map(str, rendered))} 页）。"
+                     "请继续观察当前框选是否完整合理，再决定下一步。")
+        return text, imgs
 
     def tool_geometry_check(self, args: dict[str, Any]) -> tuple[str, list[Path]]:
         if args.get("questions") is not None:
@@ -935,6 +994,7 @@ class ReactAgent:
     def _initial_user_content(self) -> list[dict[str, Any]]:
         parts: list[str] = []
         parts.append("下面是本次任务的页面信息和第一轮 qwen3.5-ocr 题目区域识别结果（供你初始检查，不是最终答案；初始框可能是逐行碎片、缺失或格式异常）。")
+        parts.append("初始候选框叠加图展示当前环境的初始切题结果；请你实际观察图像中的框选效果（如题目错位、选项缺失、混入邻题等），再决定下一步如何调整，不要仅凭坐标文本就结束。")
         for pi in range(1, len(self.page_paths) + 1):
             W, H = self.page_sizes[pi]
             reg = self.initial_regions.get(pi, {})
@@ -953,10 +1013,18 @@ class ReactAgent:
                     parts.append(f"- 初始页内框 {i}: [{int(round(b[0]))},{int(round(b[1]))},{int(round(b[2]))},{int(round(b[3]))}]")
             else:
                 parts.append("解析出的初始候选框：无。")
-        parts.append("\n图片顺序：接下来依次附带第 1 页到第 %d 页的页面图片。" % len(self.page_paths))
+        img_plan: list[str] = []
+        for pi in range(1, len(self.page_paths) + 1):
+            img_plan.append(f"第{pi}页原图")
+            if pi in self.initial_overlay_paths:
+                img_plan.append(f"第{pi}页初始候选框叠加图（标签 C 为初始候选编号）")
+        parts.append("\n图片顺序：接下来依次附带 " + "；".join(img_plan) + "。")
         content: list[dict[str, Any]] = [{"type": "text", "text": "\n".join(parts)}]
-        for p in self.page_paths:
+        for pi, p in enumerate(self.page_paths, 1):
             content.append({"type": "image_url", "image_url": {"url": _img_data_uri(p)}})
+            ov = self.initial_overlay_paths.get(pi)
+            if ov is not None:
+                content.append({"type": "image_url", "image_url": {"url": _img_data_uri(ov)}})
         return content
 
     def _append_observation(self, messages: list[dict[str, Any]], text: str, images: list[Path],
@@ -1006,11 +1074,11 @@ class ReactAgent:
         if action == "ink_profile":
             return self.tool_ink_profile(args)
         if action == "set_candidates":
-            return self.tool_set_candidates(args)
+            return self.tool_set_candidates(args, step)
         if action == "get_candidates":
             return self.tool_get_candidates(args)
         if action == "snap_candidates_to_ink":
-            return self.tool_snap_candidates_to_ink(args)
+            return self.tool_snap_candidates_to_ink(args, step)
         if action == "geometry_check":
             return self.tool_geometry_check(args)
         if action == "finish":
